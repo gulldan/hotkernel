@@ -1,8 +1,5 @@
 """Candidate for the rmsnorm target: a fused single-pass Triton kernel.
 
-It was hand-written during tool bring-up, 2026-10-14; the autonomous loop later converged on
-the same design.
-
 This is the kind of file the agent edits: it defines one function with the baseline's
 signature and hands it to the baseline's run(), which owns the shape, dtype, reference,
 tolerances, rotation and timer. Baseline (plain eager bf16): x.pow(2) -> mean -> rsqrt -> mul

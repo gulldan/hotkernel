@@ -13,8 +13,8 @@ K > 2 * L2 / bytes per call, cycled call after call; the last K outputs are held
 allocator gives every call a different output block (K + 1 blocks in a ring). Each call reads
 a cold input and evicts the previous call's dirty output: exactly its own bytes of DRAM
 traffic, the steady-state cost a real pipeline pays. Earlier protocols flushed L2 with a 256 MB
-zero fill (protocol 2) or did nothing (protocol 1); both reported wrong bandwidths on a card
-with a 96 MB L2. See docs/platform-matrix.md in the hotkernel repository for the calibration.
+zero fill (protocol 2) or did nothing (protocol 1); both reported wrong bandwidths once the
+L2 held part of the working set.
 """
 
 from __future__ import annotations

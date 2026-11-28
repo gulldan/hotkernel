@@ -269,8 +269,8 @@ def _scaled_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def _calibrate(contract: str) -> dict[str, Any]:
     """Measure what this card reaches under the contract's timer.
 
-    Bandwidth: a device memcpy rotated over buffers larger than twice the L2, as
-    examples/copy_calibration.py does. Throughput: one square GEMM per dtype, FP32 with TF32 off.
+    Bandwidth: a device memcpy rotated over buffers larger than twice the L2. Throughput: one
+    square GEMM per dtype, FP32 with TF32 off.
     """
     timer = runpy.run_path(contract)
     time_kernel = timer["time_kernel"]

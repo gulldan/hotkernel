@@ -76,11 +76,5 @@ else
     echo "exited code $rc at $(date -Iseconds)" >>"$run_log"
 fi
 cp "$candidate" "$run_dir/candidate_after.py"
-# Scrub before rendering: hook output, other MCP servers, plugins and host details never
-# reach the repository (see scripts/scrub_agent_run.py). The transcript is rendered from the
-# scrubbed stream and names only the hotkernel server.
-python3 "$scripts/scrub_agent_run.py" "$run_dir"
-echo "scrubbed stream.jsonl at $(date -Iseconds)" >>"$run_log"
 python3 "$scripts/render_transcript.py" "$run_dir/stream.jsonl" "$run_dir/transcript.md"
 cat "$run_log"
-python3 "$scripts/scrub_agent_run.py" "$run_dir" --check

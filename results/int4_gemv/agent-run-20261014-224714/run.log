@@ -1,3 +1,0 @@
-﻿started 2026-10-14T22:47:14.0822324+02:00 target=int4_gemv time_limit_s=1800 verify_limit=20 max_turns=200 from_blank=True model=claude-opus-5-5 commit=9c3d623
-exited code  at 2026-10-14T22:58:34.4554369+02:00
-scrubbed stream.jsonl at 2026-10-14T22:58:34.5387128+02:00

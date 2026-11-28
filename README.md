@@ -15,14 +15,6 @@ English | [中文](./README_zh.md)
 
 Ask Claude to "make this kernel faster" today and it guesses: it cannot see the Nsight report, does not know which kernel eats 60% of the step, has never read the SASS the compiler produced, and cannot benchmark its own rewrite on your card. hotkernel is the missing pair of hands. Its tools wrap `nsys`, `ncu`, `cuobjdump`, `torch.profiler`, `trtexec` and a strict verify-and-record contract; one skill turns them into a loop: profile, pick the hot kernel, read its SASS, check it against the roofline, rewrite it in Triton, verify against the baseline, record the verdict, keep or revert, repeat.
 
-**Five targets, five autonomous agent runs, one RTX 5090: rmsnorm 3.2× faster than eager PyTorch, softmax 1.2× faster than `torch.softmax`, gemv level with cuBLAS. Every kernel the agent kept runs at 95–105% of the card's measured streaming bandwidth. Where the library already sat near that ceiling (cuDNN decode attention, tinygemm int4 GEMV), the agent found nothing, stopped on its own, and the board says so.**¹
-
-> ¹ Each range comes from three independent `verify()` calls of the agent's final kernel against the baseline, n=7 interleaved runs each, on one RTX 5090 at 575 W under WSL2. Speedups are relative to the baseline scripts in `examples/`: eager PyTorch for rmsnorm, `torch.softmax` for softmax, `torch.mv` (cuBLAS) for gemv. "Measured streaming bandwidth" is device memcpy on the same card under the same timer, 1501 GB/s (84% of the 1792 GB/s spec), see [the calibration](./docs/platform-matrix.md). Raw logs for every number are in [`results/`](./results).
-
-![hotkernel: an agent profiling, rewriting and verifying a softmax kernel](./docs/images/demo.gif)
-
-<sub>Replay of a real run, rendered from its log: [`results/softmax/agent-run-20261014-200625`](./results/softmax/agent-run-20261014-200625). The 1.22× on screen was measured under timing protocol 2; the same kernel re-measured under protocol 3 is 1.17–1.21×.</sub>
-
 ## Install
 
 Claude Code, one command (Claude Code 2.1.275 or later): it adds this repository as a plugin marketplace and installs the plugin, which is the MCP server plus the kernel-speedrun skill.
@@ -49,7 +41,7 @@ or `{"command": "uvx", "args": ["--from", "git+https://github.com/gulldan/hotker
 hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf16 --out targets
 ```
 
-writes `targets/gelu_baseline.py`, `targets/gelu_candidate.py` (starts as the baseline; this is the file the loop edits) and `targets/_hotkernel_contract.py`. A function of your own works the same way, with extra inputs in call order: `--from ./mykernels.py:fused --extra w:8192`. Then `bench` the baseline for the number to beat, and `verify` the untouched candidate against it, which must come back `inconclusive` before anything changed. Agents get the same through the `new_target` tool. On the reference card the untouched gelu candidate benched at 0.0952 ms and verified `inconclusive`; a deliberately wrong one came back `incorrect`.
+writes `targets/gelu_baseline.py`, `targets/gelu_candidate.py` (starts as the baseline; this is the file the loop edits) and `targets/_hotkernel_contract.py`. A function of your own works the same way, with extra inputs in call order: `--from ./mykernels.py:fused --extra w:8192`. Then `bench` the baseline for the number to beat, and `verify` the untouched candidate against it, which must come back `inconclusive` before anything changed. Agents get the same through the `new_target` tool.
 
 ## Analyze a model
 
@@ -125,24 +117,6 @@ checkout. The Hub tool runs in `HOTKERNEL_PYTHON`.
 script can export `prepare_profile()` returning a no-argument callable to prepare a model or
 pipeline before tracing. Use `verify()` for the standalone timings.
 
-## Before / after
-
-All rows: RTX 5090 @ 575 W, bf16, timing protocol 3, n=7 per `verify()`; rows with a win are three independent reproductions.
-
-| Target | Baseline | Baseline mean | Agent's kernel mean | Speedup | Share of measured bandwidth | Agent time | What the agent wrote |
-|---|---|---|---|---|---|---|---|
-| rmsnorm 4096×8192 | eager PyTorch (5 kernels) | 0.287–0.300 ms | 0.088–0.095 ms | **3.17–3.32×** | 95–101% | 10 min, 7 experiments (a second 3-minute run found the same kernel) | one Triton program per row, row in registers, one read and one write |
-| softmax 4096×8192 | `torch.softmax` | 0.107–0.111 ms | 0.090–0.093 ms | **1.17–1.21×** | 96–99% | 6 min, 4 experiments | one program per row, max, exp and sum in registers, 8 warps |
-| gemv 8192×8192 | `torch.mv` (cuBLAS) | 0.088–0.091 ms | 0.085–0.088 ms | **1.03–1.05×**, 2 of 3 runs significant: level with cuBLAS | 101–105%² | 7 min, 3 experiments | autotuned row-block GEMV, 2 rows × 1024 columns per program |
-| decode attention, 1 token, 32K context, GQA 32/8, d=128 | `F.scaled_dot_product_attention`, cuDNN backend (fastest of the four SDPA backends on sm_120) | 0.100–0.103 ms | 0.104–0.107 ms | **no gain**, 5 of 5 runs inconclusive³ | baseline at ~91% | 10 min, 5 experiments (stopped early) | split-KV Triton decode; the kernel itself beat cuDNN, the combine step ate the gain |
-| int4 GEMV 8192×8192, group 128 | `torch._weight_int4pack_mm` (tinygemm, fastest int4 path that runs on sm_120) | 0.032–0.037 ms | 0.036–0.039 ms | **no gain**, 4 of 4 runs inconclusive³ | baseline at 64–76% | 11 min, 4 experiments (stopped on its own) | Triton GEMV on packed nibbles; about even on medians, behind on means |
-
-> ² gemv is almost all reads; the copy ceiling is half reads and half writes, so a read-only kernel can sit slightly above it.
->
-> ³ Rows without a win were not reproduced; the ranges are over the agent's own `verify()` calls. Baselines for these two were picked by measuring every library path that runs on this card; the choice is logged in `results/<target>/baseline_choice.json`.
-
-Every row on [LEADERBOARD.md](./LEADERBOARD.md) was written by `record()`, including the runs that did not win and a deliberately wrong candidate that `verify()` rejected as `incorrect`. Each agent run's full transcript is in `results/<target>/agent-run-*/`.
-
 ## What the agent gets
 
 | Tool | What it does | Needs |
@@ -185,15 +159,14 @@ It is [autoresearch](https://github.com/karpathy/autoresearch) with kernel wall-
 LLMs writing CUDA kernels have a credibility problem: the AI CUDA Engineer claimed 10 to 100× in 2025 and was found to be bypassing its own correctness checks, and KernelBench exists because "the kernel compiles" and "the kernel is correct and faster" are different things. hotkernel's answer is structural:
 
 - **The contract lives in the baseline.** Shape, dtype, seed, reference, tolerances and the timer are in the baseline file the agent cannot edit; the candidate only supplies a function. `verify` returns `invalid` if anything in the contract differs.
-- **The timer was wrong twice and fixed in the open.** Version 1 reused one input and let the 96 MB L2 pose as DRAM. Version 2 flushed L2 by zeroing a buffer and charged every call ~45 µs of someone else's write-backs; the softmax agent noticed that Nsight and `verify` disagreed by 2×. Version 3 rotates buffers larger than twice the L2 and was calibrated against five streaming kernels, which all land at 79–84% of the spec sheet, matching ncu's hardware counters. Old rows are kept and marked as not counted.
+- **The timer was wrong twice and fixed in the open.** Version 1 reused one input, so the L2 kept part of it between calls and posed as DRAM. Version 2 flushed L2 by zeroing a buffer before every call, and the write-back of those dirty lines landed inside the next timed call. Version 3 rotates input and output buffers larger than twice the L2: each call reads a cold input and pays exactly its own DRAM traffic, the steady-state cost of a real pipeline. `verify` returns `invalid` when the baseline and the candidate report different protocols.
 - **Wrong is loud.** `verify` reports no speedup for a run whose `ok` is false, every row carries n and std, and the baseline is in the repo so anyone can rerun it.
 
 ## Platforms
 
 - **CUDA architecture.** PyTorch and Triton target the active CUDA device. `gpu_info()` reports its compute capability as an SM target, such as `sm_89` or `sm_121`. Profiling and timing work with devices outside the roofline table when the installed workload libraries support their architecture.
-- **Roofline estimates.** `roofline()` detects the device. Known cards (5090, 4090, 3090, H100) use their spec sheets; any other card gets bandwidth and FP32 from the CUDA driver's attributes. Run `calibrate` (or `hotkernel calibrate`) once per device: it measures the copy bandwidth and GEMM peaks that `roofline` and `analyze_model` report as `*_measured`, and `sources` says where each number came from. For an offline calculation, pass `arch="sm_121"` and optionally the device's `peak_tflops` for the chosen dtype and its `mem_gbs`; the same SM can have different peaks on different GPU models. The baseline selection scripts accept a measured rate as `--measured-mem-gbs`, and the workload's `ROOFLINE` dictionary accepts the same rates.
-- **Linux only.** Windows and WSL2 are not supported. All nine tools were verified on an RTX 5090 with driver 617.42 (Ubuntu 24.04, then under WSL2): `nsys` 2026.1.3 and `ncu` 2026.2.1 extracted into user space from NVIDIA's apt repo (no sudo), `cuobjdump` and `nvdisasm` straight from the Triton wheel (no CUDA toolkit needed). `ncu` needs GPU performance-counter access once: `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/`, then reboot, or run `ncu` as root. Versions, commands and raw outputs: [`docs/platform-matrix.md`](./docs/platform-matrix.md).
-- **Kernel backends.** The decode attention and int4 GEMV baseline selection scripts probe and time the implementations available for the chosen device, input shape and installed libraries.
+- **Roofline estimates.** `roofline()` detects the device. Known cards (5090, 4090, 3090, H100) use their spec sheets; any other card gets bandwidth and FP32 from the CUDA driver's attributes. Run `calibrate` (or `hotkernel calibrate`) once per device: it measures the copy bandwidth and GEMM peaks that `roofline` and `analyze_model` report as `*_measured`, and `sources` says where each number came from. For an offline calculation, pass `arch="sm_121"` and optionally the device's `peak_tflops` for the chosen dtype and its `mem_gbs`; the same SM can have different peaks on different GPU models. The workload's `ROOFLINE` dictionary accepts the same rates.
+- **Linux only.** Windows and WSL2 are not supported. `nsys` and `ncu` come from NVIDIA's CUDA apt repo; extracting their .deb packages with `dpkg-deb -x` under `~/opt/nvidia` needs no sudo, and the server finds them there. Triton wheels bundle `cuobjdump` and `nvdisasm`, so reading SASS needs no CUDA toolkit. `ncu` needs GPU performance-counter access once: `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/`, then reboot, or run `ncu` as root.
 
 ## License
 

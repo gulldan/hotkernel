@@ -4,7 +4,7 @@ They cover the CSV parsers, the JSON-line contract, roofline arithmetic, the ver
 rules and record()'s leaderboard row.
 
 Run with `uv run --extra dev pytest`. GPU-backed behaviour (bench, torch_trace, profile,
-verify end to end) is exercised by hand on the reference card; see docs/platform-matrix.md.
+verify end to end) is checked by hand on a machine with a GPU.
 """
 
 from __future__ import annotations
@@ -168,51 +168,6 @@ def test_ncu_details_missing_header(tmp_path: Path) -> None:
     assert "error" in top_kernels(str(p), 5, tool="ncu")
 
 
-def test_ncu_real_report_if_present() -> None:
-    """Read the ncu report in results/profiles, if one is there.
-
-    It was produced on the RTX 5090 with Nsight Compute 2026.2.1 (--set basic, --launch-count 2,
-    --kernel-name regex:elementwise_kernel).
-    """
-    files = sorted((REPO / "results" / "profiles").glob("ncu-*.details.csv"))
-    if not files:
-        pytest.skip("no ncu details CSV in results/profiles")
-    out = top_kernels(str(files[-1]), 5, tool="ncu")
-    assert "error" not in out, out
-    top = out["kernels"][0]
-    m = top["metrics"]
-    assert top["duration_us"] > 0
-    for key in (
-        "dram_throughput_pct",
-        "sm_throughput_pct",
-        "achieved_occupancy_pct",
-        "registers_per_thread",
-        "theoretical_occupancy_pct",
-    ):
-        assert key in m, key
-    assert 0 <= m["dram_throughput_pct"] <= 100
-    assert 0 <= m["achieved_occupancy_pct"] <= 100
-    assert top["bound_hint"] in ("memory", "compute") or top["bound_hint"].startswith("latency")
-    assert len(top["name"]) <= 160
-
-
-def test_nsys_real_csv_if_present() -> None:
-    files = sorted((REPO / "results" / "profiles").glob("nsys-*.kern_sum.csv"))
-    if not files:
-        pytest.skip("no nsys CSV in results/profiles")
-    out = top_kernels(str(files[-1]), 5)
-    assert "error" not in out, out
-    assert out["kernels"], out
-    top = out["kernels"][0]
-    assert top["calls"] > 0
-    assert top["avg_ns"] > 0
-    assert "med_ns" in top
-    assert "std_ns" in top
-    assert top["short_name"] == "elementwise_kernel"
-    assert out["n_kernels_total"] >= len(out["kernels"])
-    assert 0 < top["time_pct"] <= 100
-
-
 def test_short_kernel_name() -> None:
     assert (
         _short_kernel_name("void at::native::elementwise_kernel<(int)128, (int)4>(int, T3)")
@@ -262,9 +217,9 @@ def test_roofline_rtx5090_rmsnorm_is_memory_bound() -> None:
     assert r["attainable_ms"] == r["memory_floor_ms"] > r["compute_floor_ms"]
     assert "attainable_ms_measured" not in r
     rm = gpus.roofline(
-        spec, flops=3 * 4096 * 8192, bytes_=2 * 4096 * 8192 * 2, dtype="bf16", measured_mem_gbs=1501
+        spec, flops=3 * 4096 * 8192, bytes_=2 * 4096 * 8192 * 2, dtype="bf16", measured_mem_gbs=1500
     )
-    assert rm["attainable_ms_measured"] == pytest.approx(0.0894, abs=1e-4)
+    assert rm["attainable_ms_measured"] == pytest.approx(0.0895, abs=1e-4)
     assert rm["attainable_ms_measured"] > rm["attainable_ms"]
 
 

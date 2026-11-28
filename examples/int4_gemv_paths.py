@@ -1,8 +1,6 @@
 """4-bit weight-only matvec paths for the int4_gemv target, the quantizer and the reference.
 
-Plain torch only, so the target runs in any interpreter with a CUDA PyTorch;
-torchao is used once, by scripts/choose_int4_gemv_baseline.py, to confirm the quantizer
-follows its tinygemm convention and to probe its own int4 paths.
+Plain torch only, so the target runs in any interpreter with a CUDA PyTorch.
 
 Quantization: asymmetric 4-bit, groups of 128 along K, per-group bf16 scale and zero,
 dequant(q) = (q - 8) * scale + zero (torchao's groupwise-affine "float zero" convention, the
@@ -28,7 +26,6 @@ if TYPE_CHECKING:
 
 N, K, GROUP = 8192, 8192, 128
 QMAX, QMID = 15, 8
-INNER_K_TILES_OPTIONS = (2, 4, 8)
 # The raw weight is drawn as randn and scaled to N(0, 0.02^2), the magnitude of a trained
 # LLM's projection weights; activations stay N(0, 1), so outputs are O(1) and the bf16 default
 # tolerances mean what they say. With unit-scale weights the outputs are ~90 in size and the
