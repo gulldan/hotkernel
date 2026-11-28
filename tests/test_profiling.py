@@ -182,7 +182,7 @@ def test_ncu_details_missing_header(tmp_path: Path) -> None:
 
 
 def _fake_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Stand in for Nsight Compute 2026.3, which writes .ncu-repz reports; log each argv."""
+    """Stand in for Nsight Compute 2025.4+, which writes .ncu-repz reports; log each argv."""
     log = tmp_path / "ncu_argv.jsonl"
     script = tmp_path / "fake_ncu.py"
     script.write_text(
@@ -507,8 +507,51 @@ def test_sass_summary_counts_tensor_core_ops_types_and_spills(
         ("IMMA.16832.S8.S8", "int8"),
         ("IMMA.16864.S4.S4", "int4"),
         ("DMMA.884", "fp64"),
-        ("UTCQMMA", "unknown"),  # the types live in the instruction descriptor
+        ("OMMA.SF.16864.F32.E2M1.E2M1.E8", "mxfp4"),  # sm_120: E8 scales are mx
+        # sm_100: the types live in the instruction descriptor, the family names the kind
+        ("UTCHMMA", "fp16/bf16/tf32"),
+        ("UTCQMMA", "fp8/fp6/fp4"),
+        ("UTCIMMA", "int8"),
+        ("UTCOMMA.4X", "nvfp4"),
+        ("UTCOMMA", "mxfp4"),
+        ("BMMA.88128.AND.POPC", "unknown"),
     ],
 )
 def test_mma_opcode_suffix_names_the_input_type(opcode: str, dtype: str) -> None:
     assert disasm_module._mma_type(opcode) == dtype
+
+
+# Opcodes from Triton 3.9 kernels built for sm_100 and sm_120 and read with cuobjdump 13.4.
+# Only the UTCHMMA operands are a real line's; the other operands are placeholders.
+_SM100_SASS = "\n".join(
+    f"        /*{i * 16:04x}*/                   {op} ;"
+    for i, op in enumerate(
+        (
+            "UTCHMMA gdesc[UR10], gdesc[UR32], tmem[UR7], tmem[UR46], idesc[UR47], !UPT",
+            "UTCQMMA gdesc[UR10], gdesc[UR32], tmem[UR7], tmem[UR46], idesc[UR47], !UPT",
+            "UTCIMMA gdesc[UR10], gdesc[UR32], tmem[UR7], tmem[UR46], idesc[UR47], !UPT",
+            "UTCOMMA.4X gdesc[UR10], gdesc[UR32], tmem[UR7], tmem[UR46], idesc[UR47], !UPT",
+            "UTCOMMA gdesc[UR10], gdesc[UR32], tmem[UR7], tmem[UR46], idesc[UR47], !UPT",
+            "OMMA.SF.16864.F32.E2M1.E2M1.E8 R4, R8, R12, R4, R20, R21, URZ",
+        )
+    )
+)
+
+
+def test_sass_summary_types_tcgen05_by_family_and_never_calls_unknown_emulation() -> None:
+    out = sass_summary(_SM100_SASS)
+    assert out["tensor_core_types"] == {
+        "fp16/bf16/tf32": 1,
+        "fp8/fp6/fp4": 1,
+        "int8": 1,
+        "nvfp4": 1,
+        "mxfp4": 2,
+    }
+    assert out["note"].startswith("UTC*MMA opcodes keep their types in the instruction descriptor")
+    assert "emulated" not in out["note"]
+    binary = sass_summary(
+        "        /*0010*/                   BMMA.88128.AND.POPC R4, R8, R12, R4 ;"
+    )
+    assert binary["tensor_core_types"] == {"unknown": 1}
+    assert binary["note"].startswith("unknown:")
+    assert "not emulation" in binary["note"]
