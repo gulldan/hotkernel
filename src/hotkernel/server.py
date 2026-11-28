@@ -46,7 +46,12 @@ from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hotkernel import __version__, gpus
+from hotkernel import __version__
+from hotkernel.device import calibration, info, specs
+from hotkernel.device.calibration import calibrate
+from hotkernel.device.info import gpu_info
+from hotkernel.roofline import floors
+from hotkernel.roofline.tool import roofline
 from hotkernel.runtime import interpreter, parsing, process, toolchain
 from hotkernel.targets import scaffold
 from hotkernel.targets.scaffold import new_target
@@ -94,215 +99,6 @@ _MIN_RUNS = 2  # timed runs a sample std needs
 
 
 # --------------------------------------------------------------------------- tools
-
-
-def gpu_info() -> dict[str, Any]:
-    """Identify the GPU(s) in this machine via nvidia-smi and the CUDA driver.
-
-    nvidia-smi gives name, driver, memory, power limit, compute capability (as an SM target)
-    and max SM clock. The driver adds the SM count, clocks, bus width and L2, and the bandwidth
-    and FP32 peaks that follow from them. tensor_types lists the types the SM's tensor cores
-    take, each with its accumulate types. Known cards also get their roofline table entry.
-    """
-    q = "name,driver_version,memory.total,power.limit,compute_cap,clocks.max.sm,uuid"
-    r = process.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"])
-    if "error" in r or r["returncode"] != 0:
-        return {"error": "nvidia-smi failed", "detail": r}
-    facts = {f["uuid"]: f for f in gpus.device_facts()}
-    gpus_out = []
-    for row in csv.reader(io.StringIO(r["stdout"].strip())):
-        if len(row) < len(q.split(",")) - 1:  # uuid, the last field, may be missing
-            continue
-        name, sm = row[0].strip(), gpus.cuda_arch(row[4])
-        uuid = row[6].strip() if row[6:] else None
-        spec = gpus.lookup(name)
-        fact = facts.get(uuid or "", {})
-        gpus_out.append(
-            {
-                "name": name,
-                "driver": row[1].strip(),
-                "memory_mib": parsing.num(row[2]),
-                "power_limit_w": parsing.num(row[3]),
-                "compute_cap": row[4].strip(),
-                "sm": sm,
-                "max_sm_clock_mhz": parsing.num(row[5]),
-                "uuid": uuid,
-                **{k: v for k, v in fact.items() if k != "uuid"},
-                "derived_peaks": gpus.derived_peaks({**fact, "sm": sm}) if fact else None,
-                "tensor_types": gpus.tensor_types(sm),
-                "roofline_entry": spec.as_dict() if spec else None,
-            }
-        )
-    return {"gpus": gpus_out, "platform": sys.platform}
-
-
-def _workload_device() -> dict[str, Any]:
-    cards = gpu_info().get("gpus", [])
-    masked = "CUDA_VISIBLE_DEVICES" in os.environ
-    if len(cards) == 1 and cards[0].get("sm") and not masked:
-        return cards[0]
-    # CUDA ordinals can be reordered by the driver and by CUDA_VISIBLE_DEVICES.
-    py = interpreter.python_or_error()
-    if isinstance(py, str):
-        probe = (
-            "import json, torch; "
-            "p = torch.cuda.get_device_properties(torch.cuda.current_device()); "
-            "print(json.dumps({'name': p.name, 'sm': f'sm_{p.major}{p.minor}', "
-            "'uuid': f'GPU-{p.uuid}'}))"
-        )
-        run = process.run([py, "-c", probe], timeout=30)
-        if run.get("returncode") == 0:
-            device = parsing.last_json_line(run["stdout"])
-            if device is not None and device.get("name") and device.get("sm"):
-                uuid = device.get("uuid")
-                return next((c for c in cards if uuid and c.get("uuid") == uuid), device)
-    if len(cards) == 1 and not masked:
-        return cards[0]
-    return {"error": "Cannot identify the active CUDA device. Pass arch='sm_...' or a GPU name."}
-
-
-# torch.__version__ without importing torch; the wheel metadata drops the +cuXXX build tag.
-_TORCH_VERSION = (
-    "import importlib.util, pathlib, re; spec = importlib.util.find_spec('torch'); "
-    "text = (pathlib.Path(spec.origin).parent / 'version.py').read_text(); "
-    "print(re.search(r\"__version__ = '([^']+)'\", text)[1])"
-)
-
-
-# Raised whenever calibrate() measures something an older cache lacks, so it measures again.
-_CALIBRATION_FORMAT = 2
-
-
-def _calibration_file(row: dict[str, Any], py: str) -> Path | None:
-    """Return where calibrate() caches this GPU's peaks, or None if py has no torch.
-
-    One file per GPU UUID, driver, torch version and power limit, under XDG_CACHE_HOME or
-    ~/.cache.
-    """
-    r = process.run([py, "-c", _TORCH_VERSION], timeout=60)
-    if "error" in r or r["returncode"] != 0 or not r["stdout"].strip():
-        return None
-    key = f"{row['uuid']}_{row['driver']}_torch{r['stdout'].strip()}_{row['power_limit_w']}W"
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return cache / "hotkernel" / ("calibration_" + re.sub(r"[^\w.+-]", "_", key) + ".json")
-
-
-def _cached_calibration(row: dict[str, Any] | None) -> tuple[dict[str, Any] | None, Path | None]:
-    """Return calibrate()'s cached result for this GPU and its file, or (None, None)."""
-    if row is None or not row.get("uuid") or "driver" not in row:
-        return None, None
-    py = interpreter.python_or_error()
-    path = _calibration_file(row, py) if isinstance(py, str) else None
-    if path is None or not path.is_file():
-        return None, None
-    return json.loads(path.read_text()), path
-
-
-def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
-    gpu: str = "",
-    flops: float | None = None,
-    bytes: float | None = None,  # noqa: A002 -- the MCP argument name
-    *,
-    dtype: str = "bf16",
-    measured_mem_gbs: float | None = None,
-    arch: str = "",
-    peak_tflops: float | None = None,
-    mem_gbs: float | None = None,
-) -> dict[str, Any]:
-    """Estimate time from work and traffic on the active CUDA device.
-
-    Pass the kernel's flops and bytes moved (bench()/verify() return them as roofline_inputs)
-    to get the bound, the attainable TFLOPS and attainable_ms. Rates come from peak_tflops (for
-    dtype) and mem_gbs when passed, else the spec sheet for known cards, else the device
-    attributes (bandwidth and FP32). After calibrate() has run on the active device, its copy
-    bandwidth and GEMM TFLOPS give attainable_ms_measured, the floor a kernel can realistically
-    get within 10% of; measured_mem_gbs overrides the measured bandwidth. `sources` says where
-    each number came from. For offline estimates pass a GPU name or arch such as 'sm_89' or
-    '12.1'; an SM identifies an instruction set, not a model's peaks. dtype: fp64 | fp32 | tf32
-    | fp16 | bf16 | fp8 | mxfp8 | fp6 | mxfp6 | nvfp4 | mxfp4 | int8 | int4. `precisions` gives
-    every type the device runs, with its peak, its source and, for the given flops and bytes,
-    the floors and attainable_ms the same work would have in it (traffic scaled by element
-    width, block scales included): what lowering the precision could win.
-    """
-    gpu_arch = gpus.cuda_arch(gpu)
-    sm = gpus.cuda_arch(arch) if arch else gpu_arch
-    if arch and sm is None:
-        return {"error": f"Invalid CUDA architecture {arch!r}. Use 'sm_89' or '8.9'."}
-    if gpu_arch is not None:
-        if sm != gpu_arch:
-            return {"error": f"Conflicting CUDA architectures: {sm} and {gpu_arch}"}
-        gpu = ""
-    device = None
-    if not gpu and sm is None:
-        device = _workload_device()
-        if "error" in device:
-            return device
-        gpu, sm = str(device["name"]), device.get("sm")
-    measured, calibration = _cached_calibration(device)
-    try:
-        out = gpus.roofline(
-            gpus.lookup(gpu),
-            flops,
-            bytes,
-            dtype,
-            measured_mem_gbs,
-            gpu=gpu or None,
-            sm=sm,
-            peak_tflops=peak_tflops,
-            mem_gbs=mem_gbs,
-            derived=device and device.get("derived_peaks"),
-            measured=measured,
-        )
-    except ValueError as e:
-        return {"error": str(e)}
-    if measured is not None:
-        out["calibration_file"] = str(calibration)
-    return out
-
-
-def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- each early return is an error
-    """Measure what this card reaches under the repo's timer and cache it for roofline().
-
-    Times a streaming device copy and a large GEMM in every type torch runs on the active CUDA
-    device in HOTKERNEL_PYTHON: fp64, fp32 (TF32 off), tf32, fp16, bf16, int8, fp8, and the
-    block-scaled mxfp8, nvfp4 and mxfp4. Each low-precision result is checked against the fp32
-    product of its exact inputs before its rate counts; a type this torch or GPU cannot run is
-    reported as unsupported with the reason. A cached result for the same GPU, driver, torch
-    version and power limit is returned unless force=True or it predates these types.
-    """
-    py = interpreter.python_or_error()
-    if isinstance(py, dict):
-        return py
-    row = _workload_device()
-    if "error" in row:
-        return row
-    if not row.get("uuid") or "driver" not in row:
-        return {"error": "nvidia-smi does not list the active CUDA device", "device": row}
-    path = _calibration_file(row, py)
-    if path is None:
-        return {"error": f"{py} cannot report its torch version. " + interpreter.PYTHON_HELP}
-    cached = json.loads(path.read_text()) if path.is_file() and not force else {}
-    if cached.get("format") == _CALIBRATION_FORMAT:
-        return {**cached, "cached": True, "calibration_file": str(path)}
-    result = interpreter.run_torch_worker(
-        "calibrate",
-        str(scaffold.CONTRACT_TEMPLATE),
-        0,
-        args=None,
-        cwd=None,
-        timeout=process.DEFAULT_TIMEOUT,
-    )
-    if "error" in result:
-        return result
-    result.update(
-        format=_CALIBRATION_FORMAT,
-        driver=row["driver"],
-        power_limit_w=row["power_limit_w"],
-        measured_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(result, indent=2))
-    return {**result, "cached": False, "calibration_file": str(path)}
 
 
 def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
@@ -958,39 +754,6 @@ def disasm(
 # --------------------------------------------------------------------------- verify / record
 
 
-def _nvidia_smi_state(gpu: str | None = None, gpu_uuid: str | None = None) -> dict[str, Any]:
-    """Read what a LEADERBOARD row has to cite from nvidia-smi.
-
-    Card, driver, power limit, and the clock/temperature at the moment of the measurement.
-    """
-    q = "name,driver_version,power.limit,clocks.sm,temperature.gpu,uuid,compute_cap"
-    r = process.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], timeout=30)
-    unknown = {"gpu": gpu, "driver": None, "power_limit_w": None}
-    if "error" in r or r["returncode"] != 0:
-        return unknown
-    rows = [
-        [c.strip() for c in row]
-        for row in csv.reader(io.StringIO(r["stdout"]))
-        if len(row) >= len(q.split(","))
-    ]
-    if gpu_uuid is not None and gpu_uuid != "":
-        wanted = gpu_uuid.lower().removeprefix("gpu-")
-        rows = [row for row in rows if row[5].lower().removeprefix("gpu-") == wanted]
-    elif gpu is not None and gpu != "":
-        rows = [row for row in rows if row[0] == gpu]
-    if len(rows) != 1:
-        return unknown
-    row = rows[0]
-    return {
-        "gpu": row[0],
-        "sm": gpus.cuda_arch(row[6]),
-        "driver": row[1],
-        "power_limit_w": parsing.num(row[2]),
-        "sm_clock_mhz": parsing.num(row[3]),
-        "temperature_c": parsing.num(row[4]),
-    }
-
-
 def _run_target(cmd: list[str], cwd: str | None, timeout: int) -> dict[str, Any]:
     """Run a contract script once.
 
@@ -1201,7 +964,7 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
             "note": "speedup = this call's baseline mean / candidate mean and moves with the "
             "baseline's run-to-run noise (a few %); to rank hypotheses against each other "
             "compare candidate mean_ms, which is what record() uses for keep",
-            **_nvidia_smi_state(b_json.get("gpu"), b_json.get("gpu_uuid")),
+            **info.nvidia_smi_state(b_json.get("gpu"), b_json.get("gpu_uuid")),
             **{k: b_json[k] for k in ("sm", "gpu_uuid") if k in b_json},
         }
     )
@@ -1296,17 +1059,17 @@ def _model_roofline(
     uuid: str | None = None,
 ) -> dict[str, Any]:
     """Peaks for the device the workload ran on, resolved as roofline() resolves them."""
-    spec = gpus.lookup(device)
-    rows = gpu_info().get("gpus", []) if uuid is not None and uuid != "" else []
+    spec = specs.lookup(device)
+    rows = info.gpu_info().get("gpus", []) if uuid is not None and uuid != "" else []
     row = next((r for r in rows if r.get("uuid") == uuid), None)
-    measured, calibration = _cached_calibration(row)
+    measured, cache_file = calibration.cached_calibration(row)
     result = {
         "device_peaks": spec.as_dict() if spec else None,
         "sm": sm or (spec.sm if spec else None),
         "estimated_flops_for_profiled_ops": flops_per_call,
     }
-    if calibration:
-        result["calibration_file"] = str(calibration)
+    if cache_file:
+        result["calibration_file"] = str(cache_file)
     if not isinstance(assumptions, dict):
         return {**result, "error": "ROOFLINE must be a dict"}
     dtype = assumptions.get("dtype")
@@ -1322,7 +1085,7 @@ def _model_roofline(
             ):
                 result["error"] = "ROOFLINE requires both nonnegative flops and positive bytes"
                 return result
-        estimate = gpus.roofline(
+        estimate = floors.estimate(
             spec,
             flops,
             min_bytes,

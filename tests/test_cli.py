@@ -5,12 +5,13 @@ from typing import Any
 
 import pytest
 
-from hotkernel import gpus, server
+from hotkernel import server
+from hotkernel.device import arch, driver
 from hotkernel.runtime import interpreter, process
 
 GB10_UUID = "GPU-e744c973-81fc-8b8f-7baf-2c0c4d8fceb2"
 GB10_ROW = f"NVIDIA GB10, 580.178.04, [N/A], [N/A], 12.1, 3003, {GB10_UUID}\n"
-# gpus.device_facts() on a DGX Spark, driver 580.178.04.
+# driver.device_facts() on a DGX Spark, driver 580.178.04.
 GB10_FACTS = {
     "uuid": GB10_UUID,
     "sms": 48,
@@ -52,7 +53,7 @@ def gb10(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(process, "run", run)
-    monkeypatch.setattr(server.gpus, "device_facts", lambda: [GB10_FACTS])
+    monkeypatch.setattr(driver, "device_facts", lambda: [GB10_FACTS])
     monkeypatch.setattr(interpreter, "python_or_error", lambda: "workload-python")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
 
@@ -70,7 +71,7 @@ def test_gpu_info_reads_gb10_unknown_fields() -> None:
     )
     assert (gpu["sm"], gpu["sms"], gpu["roofline_entry"]) == ("sm_121", 48, None)
     assert gpu["derived_peaks"] == {"mem_gbs": None, "fp32_tflops": 29.7}
-    assert gpu["tensor_types"] == gpus.tensor_types("sm_121")
+    assert gpu["tensor_types"] == arch.tensor_types("sm_121")
     assert gpu["tensor_types"]["nvfp4"] == ("fp32",)
 
 

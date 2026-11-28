@@ -1,0 +1,233 @@
+"""Roofline arithmetic: ridge point, floors, bound and attainable time, per number type."""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING, Any
+
+from hotkernel.device import arch, driver
+
+if TYPE_CHECKING:
+    from hotkernel.device.specs import GpuSpec
+
+
+def _positive_rate(value: float | str) -> float:
+    """Parse a rate and reject zero, negative and non-finite values."""
+    rate = float(value)
+    if not math.isfinite(rate) or rate <= 0:
+        msg = "expected a positive finite rate"
+        raise ValueError(msg)
+    return rate
+
+
+def _floors(
+    peak: float | None, mem: float | None, flops: float | None, bytes_: float | None
+) -> dict[str, Any]:
+    """Ridge, floors and bound for one pair of rates; whatever needs a missing one is left out."""
+    out: dict[str, Any] = {}
+    if driver.nonzero(peak) and driver.nonzero(mem):
+        out["ridge_arithmetic_intensity_flop_per_byte"] = round(peak * 1e3 / mem, 2)
+    if flops is not None and driver.nonzero(peak):
+        out["compute_floor_ms"] = round(flops / (peak * 1e9), 5)
+    if bytes_ is not None and driver.nonzero(mem):
+        out["memory_floor_ms"] = round(bytes_ / (mem * 1e6), 5)
+    if flops is not None and bytes_ is not None and driver.nonzero(peak) and driver.nonzero(mem):
+        ai = flops / bytes_
+        out["bound"] = "memory" if ai * mem < peak * 1e3 else "compute"
+        out["attainable_tflops"] = round(min(peak, ai * mem / 1e3), 2)
+        # What the loop compares against: the best possible time for this traffic and work
+        # on this device. Within 10% of it is the stop condition.
+        out["attainable_ms"] = max(out["compute_floor_ms"], out["memory_floor_ms"])
+    return out
+
+
+def _check(
+    spec: GpuSpec | None, sm: str | None, dtype: str, flops: float | None, bytes_: float | None
+) -> None:
+    if dtype not in arch.BITS:
+        msg = f"unknown roofline dtype: {dtype}; use one of {', '.join(arch.BITS)}"
+        raise ValueError(msg)
+    if spec and sm is not None and sm.rstrip("af") != spec.sm:
+        msg = f"{spec.name} uses {spec.sm}, incompatible with {sm}"
+        raise ValueError(msg)
+    if flops is not None and (not math.isfinite(flops) or flops < 0):
+        msg = "flops must be finite and nonnegative"
+        raise ValueError(msg)
+    if bytes_ is not None and (not math.isfinite(bytes_) or bytes_ <= 0):
+        msg = "bytes must be finite and positive"
+        raise ValueError(msg)
+
+
+def _precisions(  # noqa: PLR0913 -- estimate() hands over its resolved rates and the work
+    spec: GpuSpec | None,
+    dtype: str,
+    *,
+    flops: float | None,
+    bytes_: float | None,
+    peaks: dict[str, tuple[float | None, str | None]],
+    mem: tuple[float | None, str | None],
+) -> dict[str, Any]:
+    """Peak and floors of every type the device runs, for the same work in each type."""
+    rows = {}
+    for name, (peak, source) in peaks.items():
+        row: dict[str, Any] = {"bits": arch.BITS[name], "peak_tflops": peak, "source": source}
+        if spec and name in spec.tensor_tflops:
+            # Kept beside a measured peak too: GeForce doubles fp16 and fp8 with fp16 accumulate.
+            row["spec_by_accumulate"] = spec.tensor_tflops[name]
+        traffic = None if bytes_ is None else bytes_ * arch.BITS[name] / arch.BITS[dtype]
+        floors = _floors(peak, mem[0], flops, traffic)
+        row.update(
+            {
+                k: floors[k]
+                for k in ("compute_floor_ms", "memory_floor_ms", "attainable_ms")
+                if k in floors
+            }
+        )
+        rows[name] = row
+    return {
+        "assumption": (
+            f"the same work in each type, with all traffic scaled by its bits relative to {dtype} "
+            f"({arch.BITS[dtype]:g}); block scales count: nvfp4 = 4 bits + one e4m3 per 16 = 4.5, "
+            "mx* = one e8m0 per 32 on top; peak: manual for the dtype, else measured, else spec"
+        ),
+        "mem_gbs": mem[0],
+        "mem_source": mem[1],
+        "types": rows,
+    }
+
+
+def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name each one
+    spec: GpuSpec | None,
+    flops: float | None = None,
+    bytes_: float | None = None,
+    dtype: str = "bf16",
+    measured_mem_gbs: float | None = None,
+    *,
+    gpu: str | None = None,
+    sm: str | None = None,
+    peak_tflops: float | None = None,
+    mem_gbs: float | None = None,
+    derived: dict[str, Any] | None = None,
+    measured: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the ridge point and, if flops/bytes are given, where a kernel sits.
+
+    arithmetic intensity (AI) = flops / bytes. Below the ridge the kernel is memory bound,
+    above it compute bound. attainable = min(peak_compute, AI * bandwidth). Each rate comes
+    from the first source that has it, and `sources` names it: peak_tflops / mem_gbs passed
+    by hand (manual), the spec sheet when the card is in SPECS (spec), then derived_peaks()
+    (derived: bandwidth and FP32 only). measured is a calibrate() result, what a streaming
+    copy and a large GEMM reach on this device under the repo's timer; measured_mem_gbs
+    (manual) overrides its bandwidth. GDDR parts stream at 80-90% of the spec sheet, so the
+    *_measured floors are the ones a kernel can get within 10% of.
+
+    When the SM is in TENSOR_TYPES, `precisions` repeats the floors for fp32 and every type
+    its tensor cores take, as if the same work ran in that type: what a lower precision could
+    win, before anyone checks whether the result still passes.
+    """
+    _check(spec, sm, dtype, flops, bytes_)
+    derived, measured = derived or {}, measured or {}
+    options = {
+        "peak_tflops": (
+            ("manual", peak_tflops),
+            ("spec", spec.peak(dtype) if spec else None),
+            ("derived", derived.get("fp32_tflops") if dtype == "fp32" else None),
+        ),
+        "mem_gbs": (
+            ("manual", mem_gbs),
+            ("spec", spec.mem_gbs if spec else None),
+            ("derived", derived.get("mem_gbs")),
+        ),
+        "peak_tflops_measured": (("measured", measured.get(f"{dtype}_tflops")),),
+        "mem_gbs_measured": (("manual", measured_mem_gbs), ("measured", measured.get("mem_gbs"))),
+    }
+    rates: dict[str, float | None] = {}
+    sources: dict[str, str | None] = {}
+    for key, choices in options.items():
+        source, value = next(((s, v) for s, v in choices if v is not None), (None, None))
+        rates[key] = _positive_rate(value) if source == "manual" and value is not None else value
+        sources[key] = source
+    peak, mem = rates["peak_tflops"], rates["mem_gbs"]
+    sm = sm or (spec.sm if spec else None)
+    types = arch.tensor_types(sm)
+    if peak is None and types is not None and dtype != "fp32" and dtype not in types:
+        msg = f"{sm} has no {dtype} tensor cores; it runs {', '.join(types)}"
+        raise ValueError(msg)
+    out: dict[str, Any] = {
+        "gpu": spec.name if spec else gpu,
+        "sm": sm,
+        "dtype": dtype,
+        "peak_tflops": peak,
+        "mem_gbs": mem,
+    }
+    if spec and "spec" in (sources["peak_tflops"], sources["mem_gbs"]):
+        out["source"] = spec.source
+    missing = [key for key in ("peak_tflops", "mem_gbs") if out[key] is None]
+    if missing:
+        out["missing_peaks"] = missing
+    if flops is not None and bytes_ is not None:
+        out["kernel_arithmetic_intensity"] = round(flops / bytes_, 3)
+    out.update(_floors(peak, mem, flops, bytes_))
+    peak_m, mem_m = rates["peak_tflops_measured"], rates["mem_gbs_measured"]
+    if driver.nonzero(peak_m) or driver.nonzero(mem_m):
+        sources["peak_tflops_measured"] = sources["peak_tflops_measured"] or sources["peak_tflops"]
+        sources["mem_gbs_measured"] = sources["mem_gbs_measured"] or sources["mem_gbs"]
+        out.update({"peak_tflops_measured": peak_m or peak, "mem_gbs_measured": mem_m or mem})
+        out.update(
+            {
+                f"{k}_measured": v
+                for k, v in _floors(peak_m or peak, mem_m or mem, flops, bytes_).items()
+            }
+        )
+        out["measured_note"] = (
+            "floors from what a streaming copy and a large GEMM reach under "
+            "the repo's timer; this is the number to be within 10% of"
+        )
+    else:
+        del sources["peak_tflops_measured"], sources["mem_gbs_measured"]
+    gaps = [
+        (what, m)
+        for what, t, m in ((f"{dtype} peak", peak, peak_m), ("memory bandwidth", mem, mem_m))
+        if not driver.nonzero(t)
+    ]
+    if gaps:
+        out["note"] = (
+            f"no {' and no '.join(what for what, _ in gaps)} for this device from the arguments, "
+            "the spec table or its device attributes (tensor-core rates differ between cards "
+            "with the same SM; integrated GPUs report their memory clock differently), so the "
+            "floors that need it are left out. "
+            + (
+                "The *_measured fields fill the gap from calibrate()."
+                if all(m for _, m in gaps)
+                else "Run calibrate() on the device, or pass the rate by hand."
+            )
+        )
+    if types is not None:
+        manual = peak if sources["peak_tflops"] == "manual" else None
+        peaks: dict[str, tuple[float | None, str | None]] = {
+            name: next(
+                (
+                    (rate, source)
+                    for source, rate in (
+                        ("manual", manual if name == dtype else None),
+                        ("measured", measured.get(f"{name}_tflops")),
+                        ("spec", spec.peak(name) if spec else None),
+                        ("derived", derived.get("fp32_tflops") if name == "fp32" else None),
+                    )
+                    if rate is not None
+                ),
+                (None, None),
+            )
+            for name in arch.BITS
+            if name == "fp32" or name in types
+        }
+        bandwidth = (
+            (mem_m, sources.get("mem_gbs_measured"))
+            if driver.nonzero(mem_m)
+            else (mem, sources["mem_gbs"])
+        )
+        out["precisions"] = _precisions(
+            spec, dtype, flops=flops, bytes_=bytes_, peaks=peaks, mem=bandwidth
+        )
+    out["sources"] = sources
+    return out

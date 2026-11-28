@@ -23,7 +23,9 @@ from typing import Any
 
 import pytest
 
-from hotkernel import gpus, server
+from hotkernel import server
+from hotkernel.device import arch, driver, info, specs
+from hotkernel.roofline import floors
 from hotkernel.runtime import interpreter, parsing, process, toolchain
 from hotkernel.server import (
     _decide,
@@ -358,17 +360,17 @@ def test_last_json_line() -> None:
 
 
 def test_roofline_rtx5090_rmsnorm_is_memory_bound() -> None:
-    spec = gpus.lookup("NVIDIA GeForce RTX 5090")
+    spec = specs.lookup("NVIDIA GeForce RTX 5090")
     assert spec is not None
     assert spec.sm == "sm_120"
-    r = gpus.roofline(spec, flops=3 * 4096 * 8192, bytes_=2 * 4096 * 8192 * 2, dtype="bf16")
+    r = floors.estimate(spec, flops=3 * 4096 * 8192, bytes_=2 * 4096 * 8192 * 2, dtype="bf16")
     assert r["ridge_arithmetic_intensity_flop_per_byte"] == pytest.approx(116.91, abs=0.01)
     assert r["bound"] == "memory"
     assert r["attainable_tflops"] < 2
     assert r["memory_floor_ms"] == pytest.approx(0.0749, abs=1e-4)  # 134 MB at 1792 GB/s
     assert r["attainable_ms"] == r["memory_floor_ms"] > r["compute_floor_ms"]
     assert "attainable_ms_measured" not in r
-    rm = gpus.roofline(
+    rm = floors.estimate(
         spec, flops=3 * 4096 * 8192, bytes_=2 * 4096 * 8192 * 2, dtype="bf16", measured_mem_gbs=1500
     )
     assert rm["attainable_ms_measured"] == pytest.approx(0.0895, abs=1e-4)
@@ -392,7 +394,7 @@ _REFERENCE_ATTRIBUTES = {
 @pytest.mark.parametrize("key", sorted(_REFERENCE_ATTRIBUTES))
 def test_derived_peaks_match_spec_sheets(key: str) -> None:
     sm, sms, clock, memory_clock, bus = _REFERENCE_ATTRIBUTES[key]
-    derived = gpus.derived_peaks(
+    derived = driver.derived_peaks(
         {
             "sm": sm,
             "sms": sms,
@@ -401,32 +403,34 @@ def test_derived_peaks_match_spec_sheets(key: str) -> None:
             "bus_width_bits": bus,
         }
     )
-    spec = gpus.SPECS[key]
+    spec = specs.SPECS[key]
     assert spec.sm == sm
     assert derived["fp32_tflops"] == pytest.approx(spec.fp32_tflops, rel=0.01)
     assert derived["mem_gbs"] == pytest.approx(spec.mem_gbs, rel=0.01)
 
 
 def test_lookup_aliases_and_unknown() -> None:
-    rtx4090, h100, rtx3090 = (gpus.lookup(n) for n in ("rtx 4090", "NVIDIA H100 80GB HBM3", "3090"))
+    rtx4090, h100, rtx3090 = (
+        specs.lookup(n) for n in ("rtx 4090", "NVIDIA H100 80GB HBM3", "3090")
+    )
     assert rtx4090 is not None
     assert rtx4090.sm == "sm_89"
     assert h100 is not None
     assert h100.sm == "sm_90"
     assert rtx3090 is not None
     assert rtx3090.peak("fp8") is None
-    assert gpus.lookup("some other card") is None
+    assert specs.lookup("some other card") is None
     with pytest.raises(ValueError, match="fp8"):
-        gpus.roofline(gpus.lookup("3090"), dtype="fp8")
+        floors.estimate(specs.lookup("3090"), dtype="fp8")
     with pytest.raises(ValueError, match="sm_90 has no int4"):
-        gpus.roofline(h100, dtype="int4")
+        floors.estimate(h100, dtype="int4")
     with pytest.raises(ValueError, match="unknown roofline dtype"):
-        gpus.roofline(rtx4090, dtype="fp12")
+        floors.estimate(rtx4090, dtype="fp12")
 
 
 def test_tensor_types_follow_the_ptx_isa() -> None:
     ada, hopper, b300, gb10 = (
-        gpus.tensor_types(s) for s in ("sm_89", "sm_90a", "sm_103a", "sm_121")
+        arch.tensor_types(s) for s in ("sm_89", "sm_90a", "sm_103a", "sm_121")
     )
     assert ada is not None
     assert hopper is not None
@@ -439,22 +443,22 @@ def test_tensor_types_follow_the_ptx_isa() -> None:
     assert {"int8", "fp64"}.isdisjoint(b300)
     assert b300["nvfp4"] == ("fp32",)
     assert {"mxfp8", "fp6", "nvfp4", "mxfp4", "int8"} <= set(gb10)
-    assert gpus.tensor_types("sm_70") is None
-    assert gpus.tensor_types(None) is None
-    for spec in gpus.SPECS.values():
-        assert set(spec.tensor_tflops) <= set(gpus.tensor_types(spec.sm) or ())
+    assert arch.tensor_types("sm_70") is None
+    assert arch.tensor_types(None) is None
+    for spec in specs.SPECS.values():
+        assert set(spec.tensor_tflops) <= set(arch.tensor_types(spec.sm) or ())
 
 
-@pytest.mark.parametrize("dtype", sorted(gpus.BITS))
+@pytest.mark.parametrize("dtype", sorted(arch.BITS))
 def test_roofline_takes_every_type(dtype: str) -> None:
-    r = gpus.roofline(None, 1e9, 1e6, dtype, peak_tflops=10, mem_gbs=100)
+    r = floors.estimate(None, 1e9, 1e6, dtype, peak_tflops=10, mem_gbs=100)
     assert (r["dtype"], r["attainable_ms"]) == (dtype, 0.1)
     assert "precisions" not in r
 
 
 def test_precisions_scale_traffic_by_bits_and_block_scales() -> None:
     flops, traffic = 2 * 8192**3, 3 * 8192 * 8192 * 2
-    r = gpus.roofline(gpus.lookup("rtx5090"), flops, traffic, "bf16")
+    r = floors.estimate(specs.lookup("rtx5090"), flops, traffic, "bf16")
     rows = r["precisions"]["types"]
     assert list(rows) == [
         *("fp32", "tf32", "fp16", "bf16", "fp8", "mxfp8", "fp6", "mxfp6", "nvfp4", "mxfp4"),
@@ -481,7 +485,9 @@ def test_precisions_scale_traffic_by_bits_and_block_scales() -> None:
 
 def test_precisions_take_manual_then_measured_then_spec() -> None:
     measured = {"mem_gbs": 900.0, "bf16_tflops": 160.0, "fp8_tflops": 320.0}
-    r = gpus.roofline(gpus.lookup("rtx4090"), 1e12, 1e8, "fp8", peak_tflops=300, measured=measured)
+    r = floors.estimate(
+        specs.lookup("rtx4090"), 1e12, 1e8, "fp8", peak_tflops=300, measured=measured
+    )
     precisions = r["precisions"]
     rows = precisions["types"]
     assert (r["peak_tflops"], r["peak_tflops_measured"]) == (300, 320.0)
@@ -513,7 +519,7 @@ def test_offline_architecture_does_not_borrow_another_models_peaks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        server, "_workload_device", lambda: pytest.fail("offline target probed hardware")
+        info, "workload_device", lambda: pytest.fail("offline target probed hardware")
     )
     assert server.roofline(arch="8.9")["peak_tflops"] is None
     report = server.roofline(
@@ -532,9 +538,7 @@ def test_default_architecture_follows_visible_cuda_device(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
-    monkeypatch.setattr(
-        server, "gpu_info", lambda: {"gpus": [{"name": "first"}, {"name": "second"}]}
-    )
+    monkeypatch.setattr(info, "gpu_info", lambda: {"gpus": [{"name": "first"}, {"name": "second"}]})
     monkeypatch.setattr(interpreter, "python_or_error", lambda: "workload-python")
     monkeypatch.setattr(
         process,
@@ -557,8 +561,8 @@ def test_telemetry_matches_target_device_even_with_identical_names(
 ) -> None:
     rows = "GPU, 1, 250, 1200, 40, GPU-first, 8.9\nGPU, 2, 150, 1100, 35, GPU-second, 8.9"
     monkeypatch.setattr(process, "run", lambda *_args, **_kwargs: {"returncode": 0, "stdout": rows})
-    assert server._nvidia_smi_state("GPU", "second")["power_limit_w"] == 150
-    assert server._nvidia_smi_state("GPU")["power_limit_w"] is None
+    assert info.nvidia_smi_state("GPU", "second")["power_limit_w"] == 150
+    assert info.nvidia_smi_state("GPU")["power_limit_w"] is None
 
 
 # ----------------------------------------------------------------------------- verify / record
