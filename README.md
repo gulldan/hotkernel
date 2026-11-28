@@ -12,7 +12,7 @@ hotkernel is an MCP server and one skill, `kernel-speedrun`, for coding agents s
 
 1. **Analyze the model.** `analyze_model` runs your script and reports latency p50/p95, peak memory, CPU and GPU hotspots, the top kernels and ops, a compute floor for the profiled ops, and Hugging Face kernels that could replace an op. `--try-compile` adds a `torch.compile` comparison. For a TensorRT engine, `profile_tensorrt` does the same job.
 2. **Isolate a hot op.** `new_target` turns any PyTorch function into a target: a fixed baseline, a candidate to edit, and the contract both import. For `silu_and_mul` and `rmsnorm`, `compare_hub` first tries ready-made Hub kernels.
-3. **Learn this GPU.** `gpu_info` gives the architecture, tensor-core types and the limits a tile must fit. `calibrate` measures copy bandwidth and library GEMM peaks per type, which `roofline` uses as a realistic reference next to the spec sheet. It is a reference, not a hard floor: a read-heavy or well-tuned kernel can beat it.
+3. **Learn this GPU.** `gpu_info` gives the architecture, tensor-core types and the limits a tile must fit. `calibrate` measures read, write and copy bandwidth with kernels on the SMs and library GEMM peaks per type, which `roofline` uses as a realistic reference next to the spec sheet: a call's read and write bytes each count at their own measured rate. It is a reference, not a hard floor: a well-tuned kernel can beat it.
 4. **Look.** `torch_trace` or `profile` (nsys, ncu) finds the dominant kernel. `roofline` says if it is memory- or compute-bound, and its `precisions` show what fp8, int8 or nvfp4 could win. `disasm` reads the SASS: which tensor-core instructions run and whether registers spill.
 5. **Change one thing** in the candidate.
 6. **Verify** it. `verify` runs baseline and candidate interleaved and returns `faster`, `slower`, `inconclusive`, `incorrect` or `invalid`.
@@ -63,9 +63,9 @@ Your own model and kernels:
 | `compare_hub` | `hotkernel hub` | Check and time pinned Hugging Face kernels for `silu_and_mul` and `rmsnorm` against your baseline |
 | `new_target` | `hotkernel new` | Make a baseline, a candidate and the contract from any PyTorch function |
 | `gpu_info` | | Architecture, tensor-core types, shared-memory, register and thread limits, L2 |
-| `calibrate` | `hotkernel calibrate` | Measure copy bandwidth and GEMM peaks for every type torch runs on this GPU, and cache them |
+| `calibrate` | `hotkernel calibrate` | Measure read, write and copy bandwidth and GEMM peaks for every type torch runs on this GPU, and cache them |
 | `roofline` | | Bound and attainable time for given flops and bytes; `precisions` repeats it for every tensor-core type |
-| `bench` | | Run a target n times: mean, std, min, achieved TFLOPS |
+| `bench` | | Run a target n times: mean, std, min, achieved TFLOPS and GB/s, and whether the GPU throttled |
 | `torch_trace` | | Top CUDA kernels and ops by device time, via `torch.profiler` |
 | `profile` | | Run a command under Nsight Systems or Nsight Compute and parse the result |
 | `top_kernels` | | Re-read a saved nsys or ncu CSV |

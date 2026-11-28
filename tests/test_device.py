@@ -198,3 +198,94 @@ def test_gpu_info_reads_gb10_unknown_fields() -> None:
     assert gpu["tensor_types"] == arch.tensor_types("sm_121")
     assert gpu["tensor_types"]["nvfp4"] == ("fp32",)
     assert (gpu["shared_per_block_optin_bytes"], gpu["registers_per_sm"]) == (101376, 65536)
+
+
+_RTX4090 = "GPU-a919b0b7-637f-fec0-ee88-19aa6788ca03"
+# gpu_readings()'s two queries on an RTX 4090 (driver 615.78.08) and a GB10 (580.178.04).
+_STATE_4090 = (
+    f"{_RTX4090}, NVIDIA GeForce RTX 4090, 615.78.08, 450.00, 255, 59.99, 30, Disabled, "
+    "0x0000000000000001, 581905997, 0, 0, 0, 0\n"
+)
+_APPS_4090 = f"{_RTX4090}, 1759959, 7922, VLLM::EngineCore\n{_RTX4090}, 7928, 198, /a,b/python\n"
+_STATE_GB10 = (
+    "GPU-e744c973-81fc-8b8f-7baf-2c0c4d8fceb2, NVIDIA GB10, 580.178.04, [N/A], 2411, 10.77, 42, "
+    "Enabled, 0x0000000000000000, 0, 0, 339921987, 19053430, 0\n"
+)
+
+
+def _readings(monkeypatch: pytest.MonkeyPatch, state: str, apps: str = "") -> list[dict[str, Any]]:
+    def run(cmd: list[str], **_: object) -> dict[str, object]:
+        return {"returncode": 0, "stdout": state if cmd[1].startswith("--query-gpu") else apps}
+
+    monkeypatch.setattr(process, "run", run)
+    return info.gpu_readings()
+
+
+def test_gpu_readings_parse_both_drivers(monkeypatch: pytest.MonkeyPatch) -> None:
+    (rtx,) = _readings(monkeypatch, _STATE_4090, _APPS_4090)
+    assert (rtx["power_limit_w"], rtx["sm_clock_mhz"], rtx["reasons"]) == (
+        450.0,
+        255.0,
+        ["gpu_idle"],
+    )
+    assert rtx["counters_us"]["sw_power_cap"] == 581905997.0
+    assert rtx["processes"] == [
+        {"pid": 1759959, "name": "VLLM::EngineCore", "used_memory_mib": 7922.0},
+        {"pid": 7928, "name": "/a,b/python", "used_memory_mib": 198.0},
+    ]
+    (gb10,) = _readings(monkeypatch, _STATE_GB10)
+    assert (gb10["power_limit_w"], gb10["reasons"], gb10["processes"]) == (None, [], [])
+    assert gb10["counters_us"]["hw_thermal_slowdown"] == 19053430.0
+    unknown_bits = _STATE_GB10.replace("0x0000000000000000", "0x0000000000001404")
+    assert _readings(monkeypatch, unknown_bits)[0]["reasons"] == [
+        "sw_power_cap",
+        "reliability",
+        "0x1000",
+    ]
+    assert (
+        _readings(monkeypatch, _STATE_GB10.replace("0x0000000000000000", "[N/A]"))[0]["reasons"]
+        is None
+    )
+    monkeypatch.setattr(process, "run", lambda *_, **__: {"error": "executable not found"})
+    assert info.gpu_readings() == []
+
+
+def _state(
+    before: list[dict[str, Any]], after: list[dict[str, Any]], line: dict[str, str]
+) -> dict[str, Any]:
+    state = info.gpu_state(before, after, line)
+    assert state is not None
+    return state
+
+
+def test_only_thermal_or_power_brake_growth_is_throttling(monkeypatch: pytest.MonkeyPatch) -> None:
+    before = _readings(monkeypatch, _STATE_4090, _APPS_4090)
+    capped = _STATE_4090.replace("0x0000000000000001, 581905997", "0x0000000000000004, 595475997")
+    state = _state(before, _readings(monkeypatch, capped), {"gpu_uuid": _RTX4090[4:]})
+    assert (state["throttled"], state["counter_growth_us"]) == (False, {"sw_power_cap": 13570000})
+    assert state["before"] == {
+        "sm_clock_mhz": 255.0,
+        "power_w": 59.99,
+        "temperature_c": 30.0,
+        "reasons": ["gpu_idle"],
+    }
+    assert state["other_processes"] == before[0]["processes"]
+    assert state["persistence_mode"] == "Disabled"
+    for counters in (", 0, 0, 2500, 0", ", 0, 0, 0, 10"):  # HW thermal, HW power brake
+        after = _readings(monkeypatch, _STATE_4090.replace(", 0, 0, 0, 0", counters))
+        assert _state(before, after, {"gpu": "NVIDIA GeForce RTX 4090"})["throttled"] is True
+    reset = _readings(monkeypatch, _STATE_4090.replace("581905997", "12"))
+    assert _state(before, reset, {})["counter_growth_us"] == {}
+    gb10 = _readings(monkeypatch, _STATE_GB10)
+    assert _state(gb10, gb10, {})["throttled"] is False
+    assert info.gpu_state(gb10, gb10, {"gpu_uuid": "another-gpu"}) is None
+    blank = _readings(
+        monkeypatch, _STATE_GB10.replace(", 0, 0, 339921987, 19053430, 0", ", [N/A]" * 5)
+    )
+    assert (
+        _state(blank, blank, {})["throttled"],
+        _state(blank, blank, {})["counter_growth_us"],
+    ) == (
+        None,
+        None,
+    )

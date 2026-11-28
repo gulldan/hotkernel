@@ -12,7 +12,7 @@ hotkernel 是一个 MCP server 加一个 skill（`kernel-speedrun`），给 Clau
 
 1. **分析模型。** `analyze_model` 运行你的脚本，报告 p50/p95 延迟、峰值显存、CPU 和 GPU 热点、最耗时的 kernel 和算子、已剖析算子的计算下限，以及可以替换某个算子的 Hugging Face kernel。`--try-compile` 额外对比 `torch.compile`。TensorRT 引擎用 `profile_tensorrt` 做同样的事。
 2. **隔离一个热点算子。** `new_target` 把任意 PyTorch 函数变成一个目标：固定的基线、要修改的候选，以及两者共同导入的契约。对 `silu_and_mul` 和 `rmsnorm`，`compare_hub` 先试现成的 Hub kernel。
-3. **了解这块 GPU。** `gpu_info` 给出架构、tensor core 支持的类型，以及 tile 必须满足的上限。`calibrate` 按类型实测拷贝带宽和库 GEMM 峰值，`roofline` 把它们作为规格表之外更现实的参考。这是参考值，不是硬性下限：读多写少或调得好的 kernel 可以超过它。
+3. **了解这块 GPU。** `gpu_info` 给出架构、tensor core 支持的类型，以及 tile 必须满足的上限。`calibrate` 用 SM 上的 kernel 实测读、写和拷贝带宽，并按类型实测库 GEMM 峰值，`roofline` 把它们作为规格表之外更现实的参考：一次调用读和写的字节各按自己的实测速率计算。这是参考值，不是硬性下限：调得好的 kernel 可以超过它。
 4. **观察。** `torch_trace` 或 `profile`（nsys、ncu）找出占主导的 kernel。`roofline` 判断它受带宽还是算力限制，它的 `precisions` 显示改用 fp8、int8 或 nvfp4 能赢多少。`disasm` 读 SASS：跑的是哪些 tensor core 指令，寄存器有没有溢出。
 5. **只改一处**候选代码。
 6. **验证。** `verify` 交替运行基线和候选，给出 `faster`、`slower`、`inconclusive`、`incorrect` 或 `invalid`。
@@ -63,9 +63,9 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 | `compare_hub` | `hotkernel hub` | 针对你的基线，核对并计时固定版本的 Hugging Face `silu_and_mul` 和 `rmsnorm` kernel |
 | `new_target` | `hotkernel new` | 从任意 PyTorch 函数生成基线、候选和契约 |
 | `gpu_info` | | 架构、tensor core 类型、共享内存、寄存器和线程上限、L2 |
-| `calibrate` | `hotkernel calibrate` | 实测这块 GPU 上 torch 能跑的每种类型的拷贝带宽和 GEMM 峰值，并缓存 |
+| `calibrate` | `hotkernel calibrate` | 实测这块 GPU 的读、写、拷贝带宽和 torch 能跑的每种类型的 GEMM 峰值，并缓存 |
 | `roofline` | | 给定 flops 和 bytes 时的瓶颈和可达时间；`precisions` 对每种 tensor core 类型重复计算 |
-| `bench` | | 把目标跑 n 次：均值、标准差、最小值、实测 TFLOPS |
+| `bench` | | 把目标跑 n 次：均值、标准差、最小值、实测 TFLOPS 和 GB/s，以及 GPU 是否降频 |
 | `torch_trace` | | 用 `torch.profiler` 按设备时间列出最耗时的 CUDA kernel 和算子 |
 | `profile` | | 在 Nsight Systems 或 Nsight Compute 下运行命令并解析结果 |
 | `top_kernels` | | 重读已保存的 nsys 或 ncu CSV |

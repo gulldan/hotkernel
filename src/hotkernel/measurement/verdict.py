@@ -27,6 +27,19 @@ def tflops(flops: float, mean_ms: float) -> float | None:
     return round(flops / mean_ms / 1e9, 2) if mean_ms > 0 else None
 
 
+def bandwidth(
+    min_bytes: float | None, mean_ms: float, measured_gbs: float | None
+) -> dict[str, Any]:
+    """Return effective_gbs = min_bytes / mean_ms and its share of the measured reference rate."""
+    if min_bytes is None or min_bytes <= 0 or mean_ms <= 0:
+        return {}
+    gbs = min_bytes / mean_ms / 1e6
+    out: dict[str, Any] = {"effective_gbs": round(gbs, 1)}
+    if measured_gbs is not None:
+        out["share_of_measured_gbs"] = round(gbs / measured_gbs, 3)
+    return out
+
+
 def decide(  # noqa: PLR0913, PLR0917 -- the two sides' samples, checks and contract findings
     b: list[float],
     c: list[float],

@@ -7,9 +7,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from hotkernel.device import info
+from hotkernel.device import calibration, info
 from hotkernel.measurement import verdict
 from hotkernel.runtime import interpreter, parsing, process
+
+# What roofline() takes from a target's JSON line; min_bytes is its `bytes`.
+_ROOFLINE_INPUTS = ("min_bytes", "read_bytes", "write_bytes", "flops")
 
 
 def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
@@ -28,6 +31,10 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     a sample (all_ok is then false); a run without the JSON line is an error. Returns mean/sample
     std/min over the n timed runs plus every raw sample, so a LEADERBOARD row can cite n and seed,
     and the achieved TFLOPS at the mean when the JSON line states its "flops".
+    With "min_bytes", effective_gbs = min_bytes / mean and, once calibrate() ran on the card,
+    share_of_measured_gbs: its share of measured_gbs, the measured rate for the line's read_bytes
+    and write_bytes (the copy rate without them). gpu_state: throttled, the clock event counter
+    growth, clocks, power and temperature before and after the runs, and other GPU processes.
     """
     if n < 1 or warmup < 0:
         return {"error": "Use n >= 1 and warmup >= 0"}
@@ -37,6 +44,7 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     cmd = [py, script, *(args or [])]
     runs = []
     with process.gpu_lock():
+        before = info.gpu_readings()
         for i in range(warmup + n):
             r = _run_target(cmd, cwd, timeout)
             if "error" in r:
@@ -47,17 +55,22 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
                 }
             if i >= warmup:
                 runs.append(r)
+        after = info.gpu_readings()
     raw = [r["json"] for r in runs]
     summary = verdict.stats([r["ms"] for r in runs])
     if raw[0].get("flops"):
         summary["tflops"] = verdict.tflops(raw[0]["flops"], summary["mean_ms"])
+    measured_gbs = calibration.measured_gbs(info.pick(after, raw[0]), raw[0])
+    summary.update(verdict.bandwidth(raw[0].get("min_bytes"), summary["mean_ms"], measured_gbs))
     return {
         "cmd": cmd,
         "warmup": warmup,
         **summary,
         "all_ok": all(r["ok"] for r in runs),
         "samples": raw,
-        "roofline_inputs": {k: raw[0].get(k) for k in ("min_bytes", "flops") if k in raw[0]},
+        "roofline_inputs": {k: raw[0][k] for k in _ROOFLINE_INPUTS if k in raw[0]},
+        "measured_gbs": measured_gbs,
+        "gpu_state": info.gpu_state(before, after, raw[0]),
     }
 
 
@@ -107,8 +120,9 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     than 10% above its back-to-back batch time. Needs n >= 2. Both run with the baseline's
     directory first on PYTHONPATH, so a candidate anywhere can import the baseline's module.
     Also records gpu, driver, power limit, timestamp and the exact commands, and each side's
-    achieved TFLOPS at its mean when the baseline states its "flops". Pass the result to
-    record().
+    achieved TFLOPS at its mean when the baseline states its "flops", effective_gbs and
+    share_of_measured_gbs when it states "min_bytes", and gpu_state over all the runs, as
+    bench() reports them. Pass the result to record().
     """
     if n < verdict.MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {verdict.MIN_RUNS} and warmup >= 0"}
@@ -123,6 +137,7 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     t0 = time.perf_counter()
     runs: dict[str, list[dict[str, Any]]] = {"baseline": [], "candidate": []}
     with process.gpu_lock():
+        before = info.gpu_readings()
         for i in range(warmup + n):
             for label, cmd in (("baseline", b_cmd), ("candidate", c_cmd)):
                 r = _run_target(cmd, cwd, timeout, env)
@@ -136,6 +151,7 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
                     runs[label].append(r)
         b_json, c_json = runs["baseline"][0]["json"], runs["candidate"][0]["json"]
         smi = info.nvidia_smi_state(b_json.get("gpu"), b_json.get("gpu_uuid"))
+        after = info.gpu_readings()
     # The candidate must measure the same thing the same way: same inputs, iteration count,
     # seed, correctness bar, and timing protocol (a candidate timed under an older protocol, or
     # checked with looser tolerances, is not comparable, whatever its number says).
@@ -179,6 +195,11 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     if b_json.get("flops"):  # the target's flops per call, the same for both scripts
         for side in ("baseline", "candidate"):
             out[side]["tflops"] = verdict.tflops(b_json["flops"], out[side]["mean_ms"])
+    measured_gbs = calibration.measured_gbs(info.pick(after, b_json), b_json)
+    for side in ("baseline", "candidate"):
+        out[side].update(
+            verdict.bandwidth(b_json.get("min_bytes"), out[side]["mean_ms"], measured_gbs)
+        )
     out.update(
         {
             "n": n,
@@ -205,7 +226,9 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
                 if k in b_json
             },
             # What to pass to roofline(): the target's own traffic floor and nominal flop count.
-            "roofline_inputs": {k: b_json.get(k) for k in ("min_bytes", "flops") if k in b_json},
+            "roofline_inputs": {k: b_json[k] for k in _ROOFLINE_INPUTS if k in b_json},
+            "measured_gbs": measured_gbs,
+            "gpu_state": info.gpu_state(before, after, b_json),
             "candidate_extra": {
                 k: v for k, v in c_json.items() if k not in b_json and k not in ("ms", "ok")
             },
