@@ -5,6 +5,7 @@ import pytest
 
 from hotkernel import server
 from hotkernel.measurement import timing
+from hotkernel.profiling import torch_profiler
 from hotkernel.runtime import interpreter, process
 
 
@@ -54,7 +55,7 @@ def test_compare_hub_candidates(
         }
 
     monkeypatch.setattr(timing, "verify", verify)
-    monkeypatch.setattr(server, "torch_trace", trace)
+    monkeypatch.setattr(torch_profiler, "torch_trace", trace)
     result = server.compare_hub(baseline.name, cwd=str(tmp_path))
 
     assert result["operation"] == "silu_and_mul"

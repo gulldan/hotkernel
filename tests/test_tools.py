@@ -26,14 +26,12 @@ import pytest
 from hotkernel import server
 from hotkernel.device import arch, driver, info, specs
 from hotkernel.measurement.verdict import decide
+from hotkernel.profiling import nsight
+from hotkernel.profiling.reports import short_kernel_name, top_kernels
+from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.roofline import floors
 from hotkernel.runtime import interpreter, parsing, process, toolchain
-from hotkernel.server import (
-    _short_kernel_name,
-    memory_transfers,
-    record,
-    top_kernels,
-)
+from hotkernel.server import record
 from hotkernel.targets import scaffold
 from hotkernel.targets.scaffold import build_parser, contract_protocol, contract_source, new_target
 
@@ -227,8 +225,8 @@ def test_ncu_profile_reads_compressed_reports(
     assert out["top"][0]["name"] == "rmsnorm_fwd_kernel"
     rep = out["report"].removesuffix(".ncu-repz")
     Path(rep + ".ncu-rep").write_bytes(b"")
-    assert server._ncu_report(rep) == rep + ".ncu-rep"
-    assert server._ncu_report(rep + "-missing") is None
+    assert nsight._ncu_report(rep) == rep + ".ncu-rep"
+    assert nsight._ncu_report(rep + "-missing") is None
 
 
 def test_ncu_cache_control_reaches_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -324,18 +322,18 @@ def test_ncu_details_missing_header(tmp_path: Path) -> None:
 
 def test_short_kernel_name() -> None:
     assert (
-        _short_kernel_name("void at::native::elementwise_kernel<(int)128, (int)4>(int, T3)")
+        short_kernel_name("void at::native::elementwise_kernel<(int)128, (int)4>(int, T3)")
         == "elementwise_kernel"
     )
-    assert _short_kernel_name("rmsnorm_fwd_kernel") == "rmsnorm_fwd_kernel"
+    assert short_kernel_name("rmsnorm_fwd_kernel") == "rmsnorm_fwd_kernel"
     assert (
-        _short_kernel_name(
+        short_kernel_name(
             "void vectorized_elementwise_kernel<4, CUDAFunctorOnSelf_add<BFloat16>>(int)"
         )
         == "vectorized_elementwise_kernel"
     )
     assert (
-        _short_kernel_name(
+        short_kernel_name(
             "void at::native::(anonymous namespace)::cunn_SoftMaxForwardReg<8, float, float, "
             "float, at::native::(anonymous namespace)::SoftMaxForwardEpilogue>(float*, const "
             "float*, int)"
@@ -343,7 +341,7 @@ def test_short_kernel_name() -> None:
         == "cunn_SoftMaxForwardReg"
     )
     assert (
-        _short_kernel_name(
+        short_kernel_name(
             "void std::enable_if<(!(false)), void>::type internal::gemvx::kernel<int, int, "
             "__nv_bfloat16, __nv_bfloat16, __nv_bfloat16, float, false, true, true, false, 7, "
             "false, cublasGemvParamsEx<...>>(T13)"
