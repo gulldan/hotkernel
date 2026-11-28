@@ -48,7 +48,7 @@ import time
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, overload
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from . import __version__, gpus, newtarget
 from .hub import HUB_KERNELS, candidate_script, compare_traces
@@ -151,25 +151,6 @@ def _python() -> str:
     return py if isinstance(py, str) else sys.executable
 
 
-@overload
-def _local_path(p: str) -> str: ...
-@overload
-def _local_path(p: None) -> None: ...
-def _local_path(p: str | None) -> str | None:
-    r"""Map a Windows path to its WSL mount when this server runs inside WSL.
-
-    An agent on Windows may talk to a server that runs inside WSL (claude mcp add ... wsl.exe)
-    and pass C:\... paths. Map them to /mnt/<drive>/... when that mount exists; everything
-    else passes through untouched.
-    """
-    if p is None or sys.platform != "linux":
-        return p
-    m = re.match(r"^([A-Za-z]):[\\/](.*)$", p)
-    if m and Path("/mnt", m.group(1).lower()).is_dir():
-        return str(Path("/mnt", m.group(1).lower(), m.group(2).replace("\\", "/")))
-    return p
-
-
 def _run(
     cmd: list[str],
     cwd: str | None = None,
@@ -183,8 +164,6 @@ def _run(
     whole files write them to disk.
     """
     t0 = time.perf_counter()
-    cmd = [_local_path(c) for c in cmd]
-    cwd = _local_path(cwd)
     try:
         p = subprocess.run(  # noqa: S603 -- argv list, no shell; running it is the tool's job
             cmd,
@@ -234,8 +213,8 @@ def _triton_bin_dir(py: str) -> Path | None:
 
 
 _TOOL_GLOBS: dict[str, list[str]] = {
-    # Linux / WSL2: apt installs under /opt/nvidia; `dpkg-deb -x` into ~/opt/nvidia keeps the
-    # same layout one level down. Windows: standalone Nsight installers and the CUDA toolkit.
+    # apt installs under /opt/nvidia; `dpkg-deb -x` into ~/opt/nvidia keeps the same layout
+    # one level down.
     "nsys": [
         "/opt/nvidia/nsight-systems/*/bin",
         "/opt/nvidia/nsight-systems-cli/*/bin",
@@ -243,22 +222,14 @@ _TOOL_GLOBS: dict[str, list[str]] = {
         "~/opt/nvidia/opt/nvidia/nsight-systems-cli/*/bin",
         "/usr/local/cuda/bin",
         "/usr/local/cuda-*/bin",
-        "C:/Program Files/NVIDIA Corporation/Nsight Systems */target-windows-x64",
-        "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v*/bin",
     ],
     "ncu": [
         "/opt/nvidia/nsight-compute/*",
         "~/opt/nvidia/opt/nvidia/nsight-compute/*",
         "/usr/local/cuda/bin",
         "/usr/local/cuda-*/bin",
-        "C:/Program Files/NVIDIA Corporation/Nsight Compute *",
-        "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v*/bin",
     ],
-    "cuobjdump": [
-        "/usr/local/cuda/bin",
-        "/usr/local/cuda-*/bin",
-        "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v*/bin",
-    ],
+    "cuobjdump": ["/usr/local/cuda/bin", "/usr/local/cuda-*/bin"],
 }
 _TOOL_GLOBS["nvdisasm"] = _TOOL_GLOBS["cuobjdump"]
 _TOOL_GLOBS["trtexec"] = ["/opt/tensorrt/bin", "/usr/src/tensorrt/bin"]
@@ -285,10 +256,9 @@ def _find_tool(name: str) -> str | None:
         found = glob.glob(str(Path(pattern).expanduser()))  # noqa: PTH207
         dirs += [Path(p) for p in sorted(found, reverse=True)]
     for d in dirs:
-        for exe in (name, name + ".exe"):
-            p = d / exe
-            if p.is_file():
-                return str(p)
+        p = d / name
+        if p.is_file():
+            return str(p)
     return None
 
 
@@ -297,12 +267,10 @@ def _which_or_error(name: str) -> str | dict[str, Any]:
     if path is not None:
         return path
     hint = {
-        "nsys": "Nsight Systems: Linux/WSL2 `apt install nsight-systems-<ver>` from NVIDIA's "
-        "CUDA apt repo (or `dpkg-deb -x` the .deb under ~/opt/nvidia); "
-        "Windows: developer.nvidia.com/nsight-systems.",
-        "ncu": "Nsight Compute: Linux/WSL2 `apt install nsight-compute-<ver>` from NVIDIA's "
-        "CUDA apt repo (or `dpkg-deb -x` the .deb under ~/opt/nvidia); "
-        "Windows: developer.nvidia.com/nsight-compute.",
+        "nsys": "Nsight Systems: `apt install nsight-systems-<ver>` from NVIDIA's "
+        "CUDA apt repo (or `dpkg-deb -x` the .deb under ~/opt/nvidia).",
+        "ncu": "Nsight Compute: `apt install nsight-compute-<ver>` from NVIDIA's "
+        "CUDA apt repo (or `dpkg-deb -x` the .deb under ~/opt/nvidia).",
     }.get(
         name,
         "It ships with the CUDA toolkit; Triton wheels also bundle cuobjdump/nvdisasm "
@@ -354,13 +322,7 @@ def gpu_info() -> dict[str, Any]:
                 "roofline_entry": spec.as_dict() if spec else None,
             }
         )
-    return {
-        "gpus": gpus_out,
-        "platform": sys.platform,
-        "wsl": "microsoft" in Path("/proc/version").read_text().lower()
-        if Path("/proc/version").exists()
-        else False,
-    }
+    return {"gpus": gpus_out, "platform": sys.platform}
 
 
 def _workload_device() -> dict[str, Any]:
@@ -663,8 +625,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
     """
     # out_dir is relative to cwd (the directory the command runs in); report paths come back
     # absolute so the agent can pass them straight to top_kernels() or read them.
-    cwd, out_dir = _local_path(cwd), _local_path(out_dir) or out_dir
-    if cmd and cmd[0] in ("python", "python3", "py"):
+    if cmd and cmd[0] in ("python", "python3"):
         py = _python_or_error()  # the interpreter that has the user's torch, not PATH's
         if isinstance(py, dict):
             return py
@@ -766,12 +727,6 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
                 "error": "ncu ran but the driver refused GPU performance-counter access "
                 "(ERR_NVGPUCTRPERM). This is a one-time driver setting, not a hotkernel bug.",
                 "fix": {
-                    "windows_or_wsl2": "On Windows (also for WSL2 guests): NVIDIA App > System > "
-                    "Advanced > Developer > Manage GPU Performance Counters > allow "
-                    "all users; or NVIDIA Control Panel (run as administrator) > "
-                    "Desktop > Enable Developer Settings, then Developer > Manage GPU "
-                    "Performance Counters > 'Allow access to the GPU performance "
-                    "counters to all users'. No reboot needed.",
                     "linux": "/etc/modprobe.d/nvidia.conf: options nvidia "
                     "NVreg_RestrictProfilingToAdminUsers=0, then reboot (or run ncu as root).",
                     "docs": "https://developer.nvidia.com/ERR_NVGPUCTRPERM",
@@ -1020,7 +975,7 @@ def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict[str, 
     tool='ncu': details CSV -> per-launch duration, achieved occupancy, DRAM / SM throughput %,
     registers per thread, and a memory/compute/latency hint.
     """
-    p = Path(_local_path(summary_csv) or summary_csv)
+    p = Path(summary_csv)
     if not p.exists():
         return {"error": f"no such file: {summary_csv}"}
     if tool == "nsys":
@@ -1036,7 +991,7 @@ def memory_transfers(sqlite_file: str) -> dict[str, Any]:
 
     Total copy time sums individual event durations, including any overlap.
     """
-    path = Path(_local_path(sqlite_file)).expanduser().resolve()
+    path = Path(sqlite_file).expanduser().resolve()
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             tables = {
@@ -1101,7 +1056,7 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
                     "error": f"Use an engine with n >= {_MIN_RUNS} and a positive timeout, "
                     "or two exports"
                 }
-            plan = Path(_local_path(engine)).expanduser().resolve()
+            plan = Path(engine).expanduser().resolve()
             if not plan.is_file():
                 return {"error": f"engine file not found: {plan}"}
             exe = _find_tool("trtexec")
@@ -1110,7 +1065,7 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
                     "error": "Install TensorRT's trtexec or set HOTKERNEL_TOOL_DIRS to its bin "
                     "directory"
                 }
-            root = Path(_local_path(out_dir)).expanduser().resolve()
+            root = Path(out_dir).expanduser().resolve()
             root.mkdir(parents=True, exist_ok=True)
             directory = Path(tempfile.mkdtemp(prefix="trtexec-", dir=root))
             times, layers = directory / "times.json", directory / "layers.json"
@@ -1135,8 +1090,8 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
         else:
             if not times_file or not layers_file or shapes or load_inputs:
                 return {"error": "Supply an engine, or both times_file and layers_file"}
-            times = Path(_local_path(times_file)).expanduser()
-            layers = Path(_local_path(layers_file)).expanduser()
+            times = Path(times_file).expanduser()
+            layers = Path(layers_file).expanduser()
         return {**capture, **summarize(times, layers, top)}
     except (OSError, ValueError) as error:
         return {**capture, "error": str(error)}
@@ -1148,7 +1103,7 @@ def disasm(
 ) -> dict[str, Any]:
     """Disassemble a kernel.
 
-    target is a .cubin/.ptx/.so/.exe path, or 'triton-cache' to search ~/.triton/cache (and
+    target is a .cubin/.ptx/.so/executable path, or 'triton-cache' to search ~/.triton/cache (and
     TRITON_CACHE_DIR) for the most recent kernel whose name contains `kernel`. level: 'sass'
     (via cuobjdump -sass) or 'ptx' (cuobjdump -ptx / the .ptx file). A real kernel is 500-3000
     SASS lines; max_lines<=0 returns all of them.
@@ -1167,7 +1122,7 @@ def disasm(
             }
         path = max(cands, key=lambda p: p.stat().st_mtime)
     else:
-        path = Path(_local_path(target) or target)
+        path = Path(target)
         if not path.exists():
             return {"error": f"no such file: {target}"}
     if level == "ptx" and path.suffix == ".ptx":
@@ -1468,8 +1423,8 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
     warmed trace comparisons and a next diagnostic check. An unknown operation reports
     the supported operations.
     """
-    base = Path(_local_path(cwd) or Path.cwd())
-    target = (base / (_local_path(baseline) or baseline)).resolve()
+    base = Path(cwd or Path.cwd())
+    target = (base / baseline).resolve()
     operation = operation or target.stem.removesuffix("_baseline")
     if operation not in HUB_KERNELS:
         return {
@@ -1819,7 +1774,6 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
             "error": "verify_result must be the object returned by verify() "
             "(it needs verdict, baseline and candidate)"
         }
-    cwd = _local_path(cwd)
     base = Path(cwd) if cwd is not None and cwd != "" else Path.cwd()
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", target).strip("_") or "target"
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -1967,7 +1921,7 @@ def new_target(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         dtype=dtype,
         extra=extra,
         rotate=rotate,
-        out_dir=_local_path(out_dir) or out_dir,
+        out_dir=out_dir,
         flops=flops,
         iters=iters,
         seed=seed,

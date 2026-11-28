@@ -23,7 +23,6 @@ from __future__ import annotations
 import ctypes
 import math
 import re
-import sys
 from dataclasses import asdict, dataclass
 from typing import Any, TypeGuard
 
@@ -219,7 +218,7 @@ def device_facts() -> list[dict[str, Any]]:
     Returns [] without a driver. An attribute the driver reports as 0 comes back as None.
     """
     try:
-        cuda = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+        cuda = ctypes.CDLL("libcuda.so.1")
     except OSError:
         return []
     count = ctypes.c_int()

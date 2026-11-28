@@ -16,17 +16,15 @@ understood and reproduced:
   query lists every deferred tool on the machine, which names other servers and plugins;
 - every other record (assistant, user, result) is kept as is;
 - local paths are normalised in every text file of the run directory (stream.jsonl,
-  transcript.md, notes.md, prompt.md, run.log, candidates, CSVs): the repository root in any
-  spelling (Windows with single or JSON-escaped backslashes, /mnt/<drive>/..., the ~/<name>
-  symlink, non-ASCII folder names in their \uXXXX form) becomes `<repo>`, any other
-  C:\Users\<name>, /mnt/<d>/Users/<name>, /home/<name> or /Users/<name> prefix becomes
-  `<home>`, and the separators of what follows become "/";
+  transcript.md, notes.md, prompt.md, run.log, candidates, CSVs): the repository root (also
+  through a ~/<name> symlink, non-ASCII folder names in their \uXXXX form) becomes `<repo>`,
+  and any other /home/<name> or /Users/<name> prefix becomes `<home>`;
 - in transcript.md the "MCP servers:" line names hotkernel only.
 
 `--text` applies only the path normalisation to arbitrary text files (result logs under
 results/<target>/*.json, environment notes). Idempotent: running it twice changes nothing.
 --check reports what would change and exits 1 if anything would, so a pre-commit step can
-refuse unscrubbed runs. run_agent_loop.ps1 calls this before rendering the transcript.
+refuse unscrubbed runs. run_agent_loop.sh calls this before rendering the transcript.
 """
 
 from __future__ import annotations
@@ -57,7 +55,7 @@ REDACTED = (
 TEXT_SUFFIXES = {".jsonl", ".md", ".log", ".txt", ".py", ".json", ".csv"}
 
 
-# The launcher's allowlist (scripts/run_agent_loop.ps1). Used only to restore an init record
+# The launcher's allowlist (scripts/run_agent_loop.sh). Used only to restore an init record
 # whose tool list lost the hotkernel names in an earlier, over-eager cleaning: a run whose
 # stream shows mcp__hotkernel__ calls plainly had these tools.
 HOTKERNEL_TOOLS = [
@@ -78,34 +76,16 @@ HOTKERNEL_TOOLS = [
 
 # ----------------------------------------------------------------------------- paths
 ROOT = Path(__file__).resolve().parent.parent
-# A path separator in any JSON escaping depth: one or more backslashes (but not the backslash
-# of a \uXXXX escape) or a slash.
-_SEP = r"(?:\\+(?!u[0-9a-fA-F]{4})|/)"
 # A path segment: anything but separators, whitespace, quotes and JSON punctuation, with
 # \uXXXX escapes allowed inside.
 _SEG = r"(?:[^\\/\s\"'<>|:*?,;)\]}]|\\u[0-9a-fA-F]{4})+"
-_HOME = re.compile(
-    r"(?:[A-Za-z]:"
-    + _SEP
-    + "Users"
-    + _SEP
-    + _SEG
-    + r"|/mnt/[A-Za-z]/Users/"
-    + _SEG
-    + r"|/home/"
-    + _SEG
-    + r"|/Users/"
-    + _SEG
-    + ")"
-)
+_HOME = re.compile(r"/(?:home|Users)/" + _SEG)
 _END = r"(?![\w.\-])"  # the root must end here: not inside <repo>-archive or <repo>.bak
 
 
 def _repo_segments() -> list[str]:
-    s = str(ROOT).replace("\\", "/")
-    m = re.match(
-        r"^(?:[A-Za-z]:/Users/[^/]+|/mnt/[A-Za-z]/Users/[^/]+|/home/[^/]+|/Users/[^/]+)/?", s
-    )
+    s = str(ROOT)
+    m = re.match(r"^/(?:home|Users)/[^/]+/?", s)
     rel = s[m.end() :] if m else s.lstrip("/")
     return [p for p in rel.split("/") if p]
 
@@ -119,23 +99,21 @@ def _seg_pattern(seg: str) -> str:
 
 _SEGS = _repo_segments()
 _REPO = (
-    re.compile("<home>" + "".join(_SEP + _seg_pattern(s) for s in _SEGS) + _END) if _SEGS else None
+    re.compile("<home>" + "".join("/" + _seg_pattern(s) for s in _SEGS) + _END) if _SEGS else None
 )
-_REPO_LINK = re.compile("<home>" + _SEP + _seg_pattern(ROOT.name) + _END)
-_TAIL = re.compile(r"(<repo>|<home>)((?:" + _SEP + _SEG + ")+)")
+_REPO_LINK = re.compile("<home>/" + _seg_pattern(ROOT.name) + _END)
 # Claude Code names its per-project folders after the path with separators turned into
-# dashes (C--Users-<name>-...); that spelling carries the same information.
-_SLUG = re.compile(r"[A-Za-z]--Users-[^\s\"'/\\<>]+")
+# dashes (-home-<name>-...); that spelling carries the same information.
+_SLUG = re.compile(r"(?<![\w.-])-(?:home|Users)-[^\s\"'/\\<>]+")
 
 
 def normalize_paths(text: str) -> str:
-    """Repository root -> <repo>, other home directories -> <home>, tails with '/'."""
+    """Repository root -> <repo>, other home directories -> <home>."""
     text = _HOME.sub("<home>", text)
     if _REPO is not None:
         text = _REPO.sub("<repo>", text)
     text = _REPO_LINK.sub("<repo>", text)
-    text = _SLUG.sub("<path-slug>", text)
-    return _TAIL.sub(lambda m: m.group(1) + re.sub(_SEP, "/", m.group(2)), text)
+    return _SLUG.sub("<path-slug>", text)
 
 
 # ----------------------------------------------------------------------------- records

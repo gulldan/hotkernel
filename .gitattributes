@@ -1,4 +1,4 @@
-# Keep Linux/WSL-run files on LF regardless of Windows autocrlf
+# Keep files on LF regardless of the checkout's autocrlf setting
 * text=auto
 *.sh text eol=lf
 *.py text eol=lf
@@ -7,7 +7,6 @@
 *.yaml text eol=lf
 *.yml text eol=lf
 *.json text eol=lf
-*.ps1 text eol=crlf
 *.png binary
 *.gif binary
 *.nsys-rep binary
