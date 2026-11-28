@@ -117,9 +117,8 @@ changing the contract fields that verify() checks. The loop never edits this fil
 {ref_doc}
 """
 
-{binding}
-{ref_binding}
-{derive_binding}from _hotkernel_contract import PROTOCOL, Target  # noqa: E402
+{bindings}
+from _hotkernel_contract import PROTOCOL, Target  # noqa: E402
 
 DTYPE = {dtype!r}
 SHAPES = {shapes}  # {shapes_note}
@@ -192,38 +191,43 @@ if __name__ == "__main__":
     run({target}_candidate, impl="candidate (starts as the baseline)")
 '''
 
-_BIND_MODULE = """import importlib
-
-import torch  # noqa: F401  (the generated scripts run in the interpreter that has your torch)
-
-{var} = getattr(importlib.import_module({module!r}), {function!r})"""
-
-_BIND_FILE = """import importlib.util
-import sys
-
-import torch  # noqa: F401  (the generated scripts run in the interpreter that has your torch)
-
-_spec_{var} = importlib.util.spec_from_file_location({modname!r}, {path!r})
-_mod_{var} = importlib.util.module_from_spec(_spec_{var})
-sys.modules[{modname!r}] = _mod_{var}
-_spec_{var}.loader.exec_module(_mod_{var})
-{var} = getattr(_mod_{var}, {function!r})"""
-
+_TORCH_IMPORT = (
+    "import torch  # noqa: F401  (the generated scripts run in the interpreter that has your torch)"
+)
+_LOAD_FILE = """_spec = importlib.util.spec_from_file_location({modname!r}, {path!r})
+{modname} = importlib.util.module_from_spec(_spec)
+sys.modules[{modname!r}] = {modname}
+_spec.loader.exec_module({modname})"""
 _BIND_SAME = "reference_fn = baseline_fn  # no --reference given: the baseline itself, run in fp32"
-_BIND_SUFFIX = {"baseline_fn": "", "reference_fn": "_ref", "derive_fn": "_derive"}
 
 
-def _binding(parsed: tuple[str, str, bool], var: str) -> tuple[str, str]:
-    """Return Python that binds `var` to the parsed function, and the spec to show for it."""
-    module, function, is_file = parsed
-    if is_file:
+def _bindings(funcs: dict[str, tuple[str, str, bool]]) -> tuple[str, dict[str, str]]:
+    """Return Python that binds each variable to its parsed function, and the spec shown for each.
+
+    A file named by several options is loaded once, so all of them share one module's state.
+    """
+    loaded: dict[str, str] = {}  # resolved path -> the module's variable name
+    loads: list[str] = []
+    binds: list[str] = []
+    specs: dict[str, str] = {}
+    for var, (module, function, is_file) in funcs.items():
+        if not is_file:
+            binds.append(f"{var} = getattr(importlib.import_module({module!r}), {function!r})")
+            specs[var] = f"{module}:{function}"
+            continue
         path = str(Path(module).expanduser().resolve())
-        modname = "_hk_user_" + re.sub(r"\W", "_", Path(module).stem) + _BIND_SUFFIX[var]
-        return (
-            _BIND_FILE.format(modname=modname, path=path, function=function, var=var),
-            f"{Path(module).name}:{function}",
-        )
-    return (_BIND_MODULE.format(module=module, function=function, var=var), f"{module}:{function}")
+        if path not in loaded:
+            modname = "_hk_user_" + re.sub(r"\W", "_", Path(module).stem)
+            if modname in loaded.values():
+                modname += f"_{len(loaded)}"
+            loaded[path] = modname
+            loads.append(_LOAD_FILE.format(modname=modname, path=path))
+        binds.append(f"{var} = getattr({loaded[path]}, {function!r})")
+        specs[var] = f"{Path(module).name}:{function}"
+    imports = ["import importlib"] if not all(f[2] for f in funcs.values()) else []
+    imports += ["import importlib.util", "import sys"] if loads else []
+    head = "\n".join(imports) + "\n\n" + _TORCH_IMPORT
+    return "\n\n".join([head, *loads, "\n".join(binds)]), specs
 
 
 def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered scaffold
@@ -325,15 +329,17 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
     call_names = derived_names or tuple(shapes)
     params = ", ".join(call_names)
     primary = rotate_names[0]
-    binding, spec = _binding((module, function, is_file), "baseline_fn")
-    if ref_parsed:
-        ref_binding, refspec = _binding(ref_parsed, "reference_fn")
-    else:
-        ref_binding, refspec = _BIND_SAME, spec
+    funcs = {"baseline_fn": (module, function, is_file)}
+    funcs |= {"reference_fn": ref_parsed} if ref_parsed else {}
+    funcs |= {"derive_fn": derive_parsed} if derive_parsed else {}
+    bindings, specs = _bindings(funcs)
+    spec = specs["baseline_fn"]
+    refspec = specs.get("reference_fn", spec)
+    if not ref_parsed:
+        bindings += "\n" + _BIND_SAME
     derive_consts = ""
     if derive_parsed:
-        derive_binding, derivespec = _binding(derive_parsed, "derive_fn")
-        derive_binding += "\n"
+        derivespec = specs["derive_fn"]
         ref_doc = _DERIVE_DOC.format(derivespec=derivespec, refspec=refspec)
         shapes_note, refname = (
             "raw random inputs, before derive()",
@@ -344,7 +350,7 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
         derive_consts += _MIN_BYTES_DERIVED_LINE.format(min_bytes=repr(min_bytes))
         derive_kw = f",\n                derive=derive_fn, derive_name={derivespec!r}"
     else:
-        derive_binding, derive_kw, derivespec = "", "", ""
+        derive_kw, derivespec = "", ""
         ref_doc = _REF_DOC.format(refspec=refspec)
         shapes_note, refname = "inputs in call order", f"{refspec} in fp32"
         args, cast = ", ".join(f"{n}.float()" for n in shapes), f"{primary}.dtype"
@@ -358,9 +364,7 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
         date=time.strftime("%Y-%m-%d"),
         protocol=protocol,
         contract=CONTRACT_FILE,
-        binding=binding,
-        ref_binding=ref_binding,
-        derive_binding=derive_binding,
+        bindings=bindings,
         dtype=dtype,
         shapes="{" + ", ".join(f"{n!r}: {s!r}" for n, s in shapes.items()) + "}",
         shapes_note=shapes_note,

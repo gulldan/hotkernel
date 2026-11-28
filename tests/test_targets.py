@@ -6,6 +6,8 @@ import ast
 import collections
 import importlib.util
 import json
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -223,7 +225,8 @@ def test_new_target_scaffolds_three_files(  # noqa: PLR0915 -- one scenario, end
     )
     assert "error" not in r5, r5
     b5 = Path(r5["files"]["baseline"]).read_text(encoding="utf-8")
-    assert "sys.modules['_hk_user_mykernels_derive'] = _mod_derive_fn" in b5
+    assert b5.count("exec_module") == 1  # one file named three times is loaded once
+    assert "derive_fn = getattr(_hk_user_mykernels, 'fused')" in b5
     assert "INPUTS = ('x', 'w_q')" in b5
     assert "derive_name='mykernels.py:fused'" in b5
     assert "MIN_BYTES = None  #" in b5
@@ -245,6 +248,47 @@ def test_new_target_scaffolds_three_files(  # noqa: PLR0915 -- one scenario, end
     stale = new_target("other", "torch:relu", "16", out_dir=str(tmp_path))
     assert "error" in stale
     assert "differs" in stale["error"]
+
+
+def test_new_target_binds_every_function_from_one_load_per_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib = tmp_path / "nvfp4_lib.py"
+    lib.write_text(
+        "LOADS = []\nLOADS.append(1)\n"
+        "def gemm(a, b): return a\ndef ref(a, b): return a\ndef quantize(raw): return raw\n"
+    )
+    other = tmp_path / "sub" / "nvfp4_lib.py"  # same stem, different file: its own module
+    other.parent.mkdir()
+    other.write_text("def quantize(raw): return raw\n")
+    r = new_target(
+        "nvfp4",
+        f"{lib}:gemm",
+        "128x64",
+        extra=["w:128x64"],
+        rotate=["x", "w"],
+        out_dir=str(tmp_path),
+        reference=f"{lib}:ref",
+        derive=f"{lib}:quantize",
+        inputs="a,b",
+    )
+    assert "error" not in r, r
+    text = Path(r["files"]["baseline"]).read_text(encoding="utf-8")
+    assert text.count("exec_module") == 1
+    assert "import importlib\n" not in text  # nothing is imported by module name
+    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+    scope: dict[str, Any] = {}
+    exec(text[: text.index("from _hotkernel_contract")], scope)  # noqa: S102 -- generated code
+    sys.modules.pop("_hk_user_nvfp4_lib")
+    module = scope["baseline_fn"].__globals__
+    assert module is scope["reference_fn"].__globals__ is scope["derive_fn"].__globals__
+    assert module["LOADS"] == [1]
+    two = new_target(
+        "two", f"{lib}:gemm", "16", out_dir=str(tmp_path), reference=f"{other}:quantize"
+    )
+    text = Path(two["files"]["baseline"]).read_text(encoding="utf-8")
+    assert text.count("exec_module") == 2
+    assert "reference_fn = getattr(_hk_user_nvfp4_lib_1, 'quantize')" in text
 
 
 def test_new_target_rejects_bad_input() -> None:
