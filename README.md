@@ -43,6 +43,8 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 
 writes `targets/gelu_baseline.py`, `targets/gelu_candidate.py` (starts as the baseline; this is the file the loop edits) and `targets/_hotkernel_contract.py`. A function of your own works the same way, with extra inputs in call order: `--from ./mykernels.py:fused --extra w:8192`. Then `bench` the baseline for the number to beat, and `verify` the untouched candidate against it, which must come back `inconclusive` before anything changed. Agents get the same through the `new_target` tool.
 
+For a kernel that must reproduce a library or a CPU path bit for bit, add `--exact`: the baseline then compares dtype, shape and every byte instead of using tolerances, on the first call and on every timed output. To cover what one random input set never reaches (odd sizes, tails, strided views), give the baseline's `Target` a `cases=` function that returns more input tuples in call order; a candidate that gets any of them wrong prints `ok: false` with the index in `cases_failed_at`.
+
 ## Analyze a model
 
 ```bash
@@ -166,9 +168,10 @@ LLMs writing CUDA kernels have a credibility problem: the AI CUDA Engineer claim
 - **The timer was wrong twice and fixed in the open.** Version 1 reused one input, so the L2 kept part of it between calls and posed as DRAM. Version 2 flushed L2 by zeroing a buffer before every call, and the write-back of those dirty lines landed inside the next timed call. Version 3 rotates input and output buffers larger than twice the L2: each call reads a cold input and pays exactly its own DRAM traffic, the steady-state cost of a real pipeline. `verify` returns `invalid` when the baseline and the candidate report different protocols.
 - **Wrong is loud.** `verify` reports no speedup for a run whose `ok` is false, every row carries n and std, and the baseline is in the repo so anyone can rerun it.
 
-## A shared GPU
+## A shared or remote GPU
 
 - **One GPU, several people or agents:** set `HOTKERNEL_LOCK` to a lock file they all use. Every run that times or profiles the GPU (`bench`, `verify`, `profile`, `torch_trace`, `calibrate`, `analyze_model`, `compare_hub`, `profile_tensorrt`) then waits for an exclusive `flock` on that file, so nobody times their kernel while someone else's runs. `flock "$HOTKERNEL_LOCK" <command>` queues any other job on the same lock.
+- **GPU on another machine:** the server talks MCP over stdio, so ssh carries it: `claude mcp add hotkernel -- ssh <gpu-host> env HOTKERNEL_PYTHON=<python with torch> <path>/hotkernel`. Every path in a tool call is then a path on that host, and the target files live there.
 
 ## Platforms
 
