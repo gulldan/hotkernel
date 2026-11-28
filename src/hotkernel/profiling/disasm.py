@@ -243,7 +243,8 @@ def sass_summary(sass: str, res_usage: str = "", line_info: str = "") -> dict[st
             k: dict(sorted(widths[k].items())) for k in _WIDTH_CLASSES if k in widths
         },
         "local_memory_ops": local,
-        **({"resources": resources} if resources else {}),
+        **({"resources": resources[:_TOP_LINES]} if resources else {}),
+        **({"resources_total": len(resources)} if len(resources) > _TOP_LINES else {}),
         **({"source_lines": lines} if lines else {}),
         **({"note": "; ".join(notes)} if notes else {}),
     }
@@ -271,7 +272,7 @@ def _resources(text: str) -> list[dict[str, Any]]:
                 for k, v in re.findall(r"([A-Z]+(?:\[\d+\])?):(\d+)", s)
                 if k in _RESOURCES or k.startswith("CONSTANT")
             }
-            out.append({"kernel": name, **({"arch": arch} if arch else {}), **counts})
+            out.append({"kernel": name[:160], **({"arch": arch} if arch else {}), **counts})
             name = ""
     return out
 

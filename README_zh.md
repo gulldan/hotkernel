@@ -70,7 +70,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 | `profile` | | 在 Nsight Systems 或 Nsight Compute 下运行命令并解析结果 |
 | `top_kernels` | | 重读已保存的 nsys 或 ncu CSV |
 | `memory_transfers` | `hotkernel transfers` | 从 nsys SQLite 导出里按 GPU 和方向统计 CUDA 拷贝量和耗时 |
-| `disasm` | | 二进制文件，或 Triton、CuTe DSL、TileLang、cuTile、torch 扩展缓存里某个 kernel 的 PTX 或 SASS；`sass_summary` 统计 tensor core 指令和溢出 |
+| `disasm` | | 二进制文件，或 Triton、CuTe DSL、TileLang、cuTile、torch 扩展缓存里某个 kernel 的 PTX 或 SASS；`sass_summary` 列出 tensor core 类型、TMA 与 cp.async 的使用、访存宽度、local memory 和每个 kernel 的资源 |
 | `verify` | | 交替运行基线和候选：加速比和裁决 |
 | `record` | | 把结果写到 `results/<target>/`，重建 `LEADERBOARD.md`，并说明是否保留这次改动 |
 

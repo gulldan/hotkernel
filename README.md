@@ -70,7 +70,7 @@ Your own model and kernels:
 | `profile` | | Run a command under Nsight Systems or Nsight Compute and parse the result |
 | `top_kernels` | | Re-read a saved nsys or ncu CSV |
 | `memory_transfers` | `hotkernel transfers` | CUDA copy volume and time by GPU and direction, from an nsys SQLite export |
-| `disasm` | | PTX or SASS of a binary or of a kernel from the Triton, CuTe DSL, TileLang, cuTile or torch-extension cache; `sass_summary` counts tensor-core instructions and spills |
+| `disasm` | | PTX or SASS of a binary or of a kernel from the Triton, CuTe DSL, TileLang, cuTile or torch-extension cache; `sass_summary` lists tensor-core types, TMA and cp.async use, access widths, local memory and per-kernel resources |
 | `verify` | | Baseline against candidate, interleaved: speedup and verdict |
 | `record` | | Write the result to `results/<target>/`, rebuild `LEADERBOARD.md`, and say whether to keep the change |
 

@@ -99,7 +99,9 @@ target, then rerun the full workload with the candidate in place.
    `CUTE_DSL_DUMP_DIR`), TileLang, cuTile and torch-extension caches and says which cache the
    match came from. All configs of one Triton kernel share its name: `other_matches` lists them
    with `num_warps`, `num_stages` and block sizes; pass the one you mean as the target. Its
-   `sass_summary` lists the tensor-core opcodes and the types they take, and the spills. In the
+   `sass_summary` lists the tensor-core opcodes and the types they take, its `facts` say whether
+   TMA and cp.async run and how much local memory it uses, and `resources` gives registers,
+   stack and shared memory per kernel. In the
    text, the load width shows vectorization (`LDG.E.128` against `LDG.E`), and long dependency
    chains are visible. Coalescing is not: it depends on the warp's addresses at run time, and
    ncu measures it as sectors per request in its memory tables (above 4 for 32-bit loads means
@@ -145,8 +147,9 @@ target, then rerun the full workload with the candidate in place.
   `mxfp4`); your type inside that kind counts as a match. Another type means the compiler
   runs yours through it (int4 shows as int8 on sm_90 and later). No tensor-core instruction at
   all means the math runs on CUDA cores or is emulated; `unknown` is an MMA the summary could
-  not type, not emulation. `sass_summary.spills` counts local-memory stores and loads
-  (`STL`/`LDL`); non-zero usually means the tile does not fit the registers.
+  not type, not emulation. `sass_summary.local_memory_ops` counts local-memory stores and loads
+  (`STL`/`LDL`); with `resources` near the register limit it usually means the tile does not fit
+  the registers (stack arrays also produce them).
 - With Triton `dot_scaled`, the scale tensor's dtype selects the format: uint8 scales are read
   as e8m0, so nvfp4 needs `float8_e4m3fn` (e4m3) scales.
 
