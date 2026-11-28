@@ -76,7 +76,11 @@ target, then rerun the full workload with the candidate in place.
    cores take (`gpu_info()` lists them as `tensor_types`): `bits` with block scales counted,
    `peak_tflops` and its `source`, and `attainable_ms` for the same work in that type. Compare
    the fp8, int8 or nvfp4 row with the baseline dtype's row to see what lowering it could win.
-5. After the candidate's first compile, `disasm("triton-cache", kernel=<kernel name>)`. Look
+5. After the candidate's first compile, `disasm("cache", kernel=<kernel name>)`. It searches
+   the Triton (also Gluon and Helion), CuTe DSL (needs `CUTE_DSL_KEEP=cubin` and
+   `CUTE_DSL_DUMP_DIR`), TileLang, cuTile and torch-extension caches and says which cache the
+   match came from. All configs of one Triton kernel share its name: `other_matches` lists them
+   with `num_warps`, `num_stages` and block sizes; pass the one you mean as the target. Look
    for register spills (`STL`/`LDL`), uncoalesced or narrow loads (`LDG.E` without `.128`),
    long dependency chains, and compare occupancy limits from `ncu`.
 6. State one hypothesis in one sentence. Make one change in the candidate. Then

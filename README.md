@@ -130,7 +130,7 @@ pipeline before tracing. Use `verify()` for the standalone timings.
 | `profile` | run a command under Nsight Systems or Nsight Compute, parsed | `nsys` / `ncu` |
 | `memory_transfers` | read CUDA copy volumes and durations from an Nsight Systems SQLite export | nothing |
 | `top_kernels` | the n heaviest kernels from a saved report, with ncu throughput and occupancy | nothing |
-| `disasm` | PTX or SASS of a cubin, or of the latest Triton-cache kernel by name | `cuobjdump` |
+| `disasm` | PTX or SASS of a cubin or .so, or of the newest kernel by name from the Triton (Gluon, Helion), CuTe DSL, TileLang, cuTile or torch-extension cache, with each match's cache, time and Triton config | `cuobjdump` |
 | `bench` | run a script n times, collect its `{"ms": …, "ok": …}` line, return mean/std/min | your torch |
 | `verify` | run baseline and candidate interleaved, n times each; speedup and a verdict: `faster`, `slower`, `inconclusive`, `incorrect` (any `ok=false`, no speedup reported), `invalid` (shape, dtype, seed or timing protocol changed) | your torch |
 | `analyze_model` | measure and profile a prepared inference workload and optionally try `torch.compile` | your torch |
@@ -149,7 +149,7 @@ The skill in [`skills/kernel-speedrun/SKILL.md`](./skills/kernel-speedrun/SKILL.
 2. `bench` the baseline. That is the number to beat. If `roofline` already puts it within 10% of the measured floor, stop: there is nothing to win.
 3. `torch_trace` or `profile` to find the kernel that actually dominates.
 4. `roofline` with the kernel's flops and bytes: memory-bound kernels want fusion, compute-bound kernels want tensor cores and bigger tiles. Its `precisions` rows show what the same work would take in fp8, int8, nvfp4 or any other type the card runs.
-5. `disasm` the Triton kernel after its first compile: register spills, uncoalesced loads, long dependency chains are all visible in SASS.
+5. `disasm('cache', kernel=...)` the kernel after its first compile: register spills, uncoalesced loads, long dependency chains are all visible in SASS.
 6. One hypothesis, one change, then `verify(candidate, baseline, n=7)`. It returns `faster` only when the gap beats `2 * sqrt(std_b²/n + std_c²/n)` and every candidate run passed the correctness check.
 7. `record()` the result, win or lose. It writes the log and the leaderboard; the agent never edits the board. Keep the change only if `record()` says it beats the run's best so far and two more `verify()` runs of it also come back `faster`; otherwise revert.
 8. Stop after three changes in a row that do not beat the best, or when the kernel is within 10% of the measured floor (`attainable_ms_measured`).
