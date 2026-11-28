@@ -78,8 +78,12 @@ def gpu_lock() -> Generator[None]:
 
 
 def run_gpu(
-    cmd: list[str], cwd: str | None = None, timeout: int = DEFAULT_TIMEOUT, max_out: int = 20000
+    cmd: list[str],
+    cwd: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+    max_out: int = 20000,
+    env: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run a command that times or profiles the GPU, as run() does, under gpu_lock()."""
     with gpu_lock():
-        return run(cmd, cwd=cwd, timeout=timeout, max_out=max_out)
+        return run(cmd, cwd=cwd, timeout=timeout, env=env, max_out=max_out)

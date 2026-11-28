@@ -29,7 +29,8 @@ target, then rerun the full workload with the candidate in place.
   (`examples/_hotkernel_contract.py`, protocol 3: K input buffers cycled so every call reads a cold input
   and pays the previous call's output write-back, no cache flush). A candidate defines one
   function with the baseline's signature and calls `run(candidate, impl="...")`; it never owns
-  a timing loop. `verify()` returns `invalid` if the two JSON lines disagree on shape, dtype,
+  a timing loop. It can live in any folder: `verify()` puts the baseline's folder first on
+  `PYTHONPATH`, so `from <target>_baseline import run` needs no `sys.path` insert. `verify()` returns `invalid` if the two JSON lines disagree on shape, dtype,
   iters, seed, protocol or timing, so changing them is not a shortcut. Some targets derive
   the call's inputs from the random tensors (a quantized weight, for instance): the JSON
   line then lists them under `inputs`, the baseline's docstring says what each one holds,

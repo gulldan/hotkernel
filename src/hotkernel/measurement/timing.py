@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import time
+from pathlib import Path
 from typing import Any
 
 from hotkernel.device import info
@@ -59,13 +61,15 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     }
 
 
-def _run_target(cmd: list[str], cwd: str | None, timeout: int) -> dict[str, Any]:
+def _run_target(
+    cmd: list[str], cwd: str | None, timeout: int, env: dict[str, str] | None = None
+) -> dict[str, Any]:
     """Run a contract script once.
 
     A JSON line with ok=false and a non-zero exit is a valid 'incorrect' result, not a crash;
     no JSON line at all is an error.
     """
-    r = process.run_gpu(cmd, cwd=cwd, timeout=timeout)
+    r = process.run_gpu(cmd, cwd=cwd, timeout=timeout, env=env)
     if "error" in r:
         return r
     j = parsing.last_json_line(r["stdout"])
@@ -98,9 +102,11 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     'inconclusive' otherwise, 'incorrect' if the candidate printed ok=false in any run (then no
     speedup is reported), 'invalid' if the two scripts disagree on target, shape(s), rotation,
     derive/inputs, dtype, iters, seed, rtol/atol, exact, cases, reference, protocol/timing or
-    GPU, or the baseline fails its own check. Needs n >= 2. Also records gpu, driver, power
-    limit, timestamp and the exact commands, and each side's achieved TFLOPS at its mean when
-    the baseline states its "flops". Pass the result to record().
+    GPU, or the baseline fails its own check. Needs n >= 2. Both run with the baseline's
+    directory first on PYTHONPATH, so a candidate anywhere can import the baseline's module.
+    Also records gpu, driver, power limit, timestamp and the exact commands, and each side's
+    achieved TFLOPS at its mean when the baseline states its "flops". Pass the result to
+    record().
     """
     if n < verdict.MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {verdict.MIN_RUNS} and warmup >= 0"}
@@ -109,12 +115,15 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         return py
     b_cmd = [py, baseline, *(args or [])]
     c_cmd = [py, candidate, *(args or [])]
+    base_dir = str((Path(cwd or Path.cwd()) / baseline).resolve().parent)
+    user_path = os.environ.get("PYTHONPATH", "")
+    env = {"PYTHONPATH": os.pathsep.join([base_dir, user_path] if user_path else [base_dir])}
     t0 = time.perf_counter()
     runs: dict[str, list[dict[str, Any]]] = {"baseline": [], "candidate": []}
     with process.gpu_lock():
         for i in range(warmup + n):
             for label, cmd in (("baseline", b_cmd), ("candidate", c_cmd)):
-                r = _run_target(cmd, cwd, timeout)
+                r = _run_target(cmd, cwd, timeout, env)
                 if "error" in r:
                     return {
                         "error": f"{label} failed on run {i}: {r['error']}",

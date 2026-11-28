@@ -128,6 +128,32 @@ def test_gpu_runs_wait_for_the_shared_lock(tmp_path: Path, monkeypatch: pytest.M
     assert done[0]["all_ok"] is True
 
 
+def test_a_candidate_anywhere_imports_the_baseline_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    for d in ("target", "cands", "userlib"):
+        (tmp_path / d).mkdir()
+    line = {"ms": 1.0, "ok": True, "shape": [4], "dtype": "bf16", "iters": 5, "seed": 0}
+    (tmp_path / "target" / "gemm_baseline.py").write_text(
+        "import json\n"
+        "def run(extra):\n"
+        f"    print(json.dumps({{**{line!r}, **extra}}))\n"
+        "if __name__ == '__main__':\n"
+        "    run({})\n"
+    )
+    (tmp_path / "cands" / "gemm_triton.py").write_text(
+        "from gemm_baseline import run  # no sys.path insert\n"
+        "from tags import TAG\n"
+        "run({'tag': TAG})\n"
+    )
+    (tmp_path / "userlib" / "tags.py").write_text("TAG = 'from the user PYTHONPATH'\n")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "userlib"))
+    v = verify("cands/gemm_triton.py", "target/gemm_baseline.py", n=2, warmup=0, cwd=str(tmp_path))
+    assert "error" not in v, v
+    assert v["candidate_extra"] == {"tag": "from the user PYTHONPATH"}
+
+
 def test_tflops_follow_the_targets_flops_into_the_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
