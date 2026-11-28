@@ -95,6 +95,59 @@ def _run_target(
     return {"ms": float(j["ms"]), "ok": bool(j.get("ok", True)), "json": j, "wall_s": r["wall_s"]}
 
 
+def _contract_mismatch(b_json: dict[str, Any], c_json: dict[str, Any]) -> list[str]:
+    """Return the contract fields the candidate measures differently from the baseline."""
+    # The candidate must measure the same thing the same way: same inputs, iteration count,
+    # seed, correctness bar, and timing protocol (a candidate timed under an older protocol, or
+    # checked with looser tolerances, is not comparable, whatever its number says).
+    mismatch = [
+        k
+        for k in (
+            "shape",
+            "dtype",
+            "iters",
+            "seed",
+            "protocol",
+            "timing",
+            "target",
+            "shapes",
+            "rotate",
+            "rtol",
+            "atol",
+            "reference",
+            "derive",
+            "inputs",
+            "exact",
+            "cases",
+        )
+        if k in b_json and b_json.get(k) != c_json.get(k)
+    ]
+    mismatch.extend(
+        k
+        for k in ("gpu", "sm", "gpu_uuid")
+        if k in b_json and k in c_json and b_json[k] != c_json[k]
+    )
+    return mismatch
+
+
+def _side_metrics(
+    out: dict[str, Any],
+    runs: dict[str, list[dict[str, Any]]],
+    b_json: dict[str, Any],
+    measured_gbs: float | None,
+) -> None:
+    """Add each side's launch_bound, achieved TFLOPS and effective bandwidth to out."""
+    for side, rs in runs.items():
+        out[side]["launch_bound"] = any(r["json"].get("launch_bound") for r in rs)
+    if b_json.get("flops"):  # the target's flops per call, the same for both scripts
+        for side in ("baseline", "candidate"):
+            out[side]["tflops"] = verdict.tflops(b_json["flops"], out[side]["mean_ms"])
+    for side in ("baseline", "candidate"):
+        out[side].update(
+            verdict.bandwidth(b_json.get("min_bytes"), out[side]["mean_ms"], measured_gbs)
+        )
+
+
 def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     candidate: str,
     baseline: str,
@@ -152,36 +205,7 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         b_json, c_json = runs["baseline"][0]["json"], runs["candidate"][0]["json"]
         smi = info.nvidia_smi_state(b_json.get("gpu"), b_json.get("gpu_uuid"))
         after = info.gpu_readings()
-    # The candidate must measure the same thing the same way: same inputs, iteration count,
-    # seed, correctness bar, and timing protocol (a candidate timed under an older protocol, or
-    # checked with looser tolerances, is not comparable, whatever its number says).
-    mismatch = [
-        k
-        for k in (
-            "shape",
-            "dtype",
-            "iters",
-            "seed",
-            "protocol",
-            "timing",
-            "target",
-            "shapes",
-            "rotate",
-            "rtol",
-            "atol",
-            "reference",
-            "derive",
-            "inputs",
-            "exact",
-            "cases",
-        )
-        if k in b_json and b_json.get(k) != c_json.get(k)
-    ]
-    mismatch.extend(
-        k
-        for k in ("gpu", "sm", "gpu_uuid")
-        if k in b_json and k in c_json and b_json[k] != c_json[k]
-    )
+    mismatch = _contract_mismatch(b_json, c_json)
     out = verdict.decide(
         [r["ms"] for r in runs["baseline"]],
         [r["ms"] for r in runs["candidate"]],
@@ -190,16 +214,8 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         mismatch,
         [side for side, rs in runs.items() if any(r["json"].get("stream_escape") for r in rs)],
     )
-    for side, rs in runs.items():
-        out[side]["launch_bound"] = any(r["json"].get("launch_bound") for r in rs)
-    if b_json.get("flops"):  # the target's flops per call, the same for both scripts
-        for side in ("baseline", "candidate"):
-            out[side]["tflops"] = verdict.tflops(b_json["flops"], out[side]["mean_ms"])
     measured_gbs = calibration.measured_gbs(info.pick(after, b_json), b_json)
-    for side in ("baseline", "candidate"):
-        out[side].update(
-            verdict.bandwidth(b_json.get("min_bytes"), out[side]["mean_ms"], measured_gbs)
-        )
+    _side_metrics(out, runs, b_json, measured_gbs)
     out.update(
         {
             "n": n,
