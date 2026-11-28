@@ -556,6 +556,7 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
 
 
 _TORCH_RUNNER = Path(__file__).resolve().with_name("torch_runner.py")
+_SCRIPT_RUNNER = Path(__file__).resolve().with_name("script_runner.py")
 _CONTRACT = Path(__file__).resolve().with_name("templates") / "contract.py"
 
 
@@ -666,7 +667,8 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
         py = _python_or_error()  # the interpreter that has the user's torch, not PATH's
         if isinstance(py, dict):
             return py
-        cmd = [py, *cmd[1:]]
+        runner = [str(_SCRIPT_RUNNER)] if cmd[1:2] and cmd[1].endswith(".py") else []
+        cmd = [py, *runner, *cmd[1:]]  # see script_runner.py for why a script goes through it
     base = Path(cwd) if cwd is not None and cwd != "" else Path.cwd()
     out = Path(out_dir) if Path(out_dir).is_absolute() else base / out_dir
     out = out.resolve()

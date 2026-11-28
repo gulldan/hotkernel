@@ -240,6 +240,39 @@ def test_ncu_cache_control_reaches_ncu(tmp_path: Path, monkeypatch: pytest.Monke
         assert argv[argv.index("--cache-control") + 1] == mode
 
 
+def test_profiled_scripts_run_without_calling_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "helper.py").write_text("NAME = 'helper next to the script'\n")
+    script = tmp_path / "target.py"
+    script.write_text(
+        "import json, platform, subprocess, sys\n"
+        "from helper import NAME\n"
+        "def no_file(*a, **k):\n"
+        "    raise AssertionError('platform.architecture shelled out')\n"
+        "subprocess.Popen = no_file\n"
+        "print(json.dumps([__name__, sys.argv, platform.architecture()[0], NAME]))\n"
+        "sys.exit(3)\n"
+    )
+    r = server._run([sys.executable, str(server._SCRIPT_RUNNER), str(script), "--n", "5"])
+    assert r["returncode"] == 3, r["stderr"]  # the target's exit code survives
+    name, argv, bits, helper = json.loads(r["stdout"])
+    assert (name, argv, helper) == (
+        "__main__",
+        [str(script), "--n", "5"],
+        "helper next to the script",
+    )
+    assert bits.endswith("bit")
+    # profile() sends `python <script>.py` through the runner and leaves other commands alone.
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    log = _fake_ncu(tmp_path, monkeypatch)
+    for python_cmd in (["python", "t.py", "--n", "5"], ["python", "-c", "pass"]):
+        server.profile(python_cmd, tool="ncu", out_dir=str(tmp_path / "profiles"))
+        argv = json.loads(log.read_text().splitlines()[-2])
+        runner = [str(server._SCRIPT_RUNNER)] if python_cmd[1] == "t.py" else []
+        assert argv[-len(python_cmd) - len(runner) :] == [sys.executable, *runner, *python_cmd[1:]]
+
+
 def test_gpu_runs_wait_for_the_shared_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     lock = tmp_path / "gpu.lock"
     monkeypatch.setenv("HOTKERNEL_LOCK", str(lock))
