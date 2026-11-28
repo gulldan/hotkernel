@@ -3,15 +3,66 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
 
 from hotkernel.profiling import reports, transfers
-from hotkernel.runtime import interpreter, process, toolchain
+from hotkernel.runtime import interpreter, parsing, process, toolchain
+
+TIMED_RANGE = "hotkernel:timed"  # the NVTX range a hotkernel target opens around its timed loop
+
+# The sections behind Compute Triage decisions 1-5: launch, occupancy, issue, warp stalls,
+# pipes and memory tables, named one by one rather than added to a --set.
+_TRIAGE_SECTIONS = (
+    "SpeedOfLight",
+    "LaunchStats",
+    "Occupancy",
+    "WarpStateStats",
+    "SchedulerStats",
+    "MemoryWorkloadAnalysis_Tables",
+    "ComputeWorkloadAnalysis",
+)
+# Every plain name is on each chip `ncu --query-metrics --chip` lists (Nsight Compute 2025.3.1);
+# a plain name a GPU lacks fails the whole profile. DRAM bytes are a regex, which expands to
+# what the GPU has: dram__bytes_read on most, dram__bytes_op_read on RTX 50, none on GB10.
+_TRIAGE_METRICS = (
+    r"regex:^dram__bytes_(op_)?(read|write)\.sum$",
+    "lts__t_sector_hit_rate.pct",
+    "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum",
+    "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum",
+    "l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum",
+    "l1tex__data_pipe_lsu_wavefronts_mem_shared.sum",
+    "l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum",
+    "l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum",
+    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed",
+)
+_PAGES = {
+    "details": ("--page", "details"),
+    "raw": ("--page", "raw", "--print-units", "base"),  # raw scales units even with --csv
+    "source": ("--page", "source", "--print-source", "sass"),
+    "lines": ("--page", "source", "--print-source", "cuda,sass"),
+}
+_NSYS_NOTE = (
+    "top covers the whole script: setup, reference, correctness check, warmup and the timed "
+    "calls. timed, when the target opened the hotkernel:timed NVTX range, holds only the kernels "
+    "launched inside it, the timed loop: their per-call avg_ns should match bench()/verify() "
+    "(rotated buffers, no L2 flush), which are the numbers that count. "
+    "nsys_cuda_graph_trace='node' lists the kernels inside CUDA Graphs one by one; nsys warns "
+    "this may cause significant runtime overhead. 'graph' is the cheap view, in which kernels "
+    "launched by a graph are missing from top"
+)
+_NCU_NOTE = (
+    "ncu replays each kernel, serializes launches and by default flushes the caches before "
+    "every pass (ncu_cache_control='none' keeps them). ncu_clock_control='none' leaves the "
+    "clocks as they run, as verify() does; 'base' or 'boost' (Nsight Compute 2025.4+) lock them, "
+    "ncu's own default (base before 2026.1, boost from 2026.1). duration_us is still ncu's: "
+    "verify() decides time, ncu says why"
+)
 
 
-def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, one per profiler
+def profile(  # noqa: PLR0913 -- one keyword per profiler option the agent may set
     cmd: list[str],
     *,
     tool: str = "nsys",
@@ -21,20 +72,42 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
     ncu_kernel_regex: str = "",
     ncu_launch_count: int = 20,
     ncu_cache_control: str = "all",
+    ncu_clock_control: str = "none",
+    ncu_triage: bool = False,
+    ncu_source: bool = False,
+    nsys_cuda_graph_trace: str = "node",
 ) -> dict[str, Any]:
     """Run a command under Nsight Systems or Nsight Compute and summarize its kernels.
 
-    tool='nsys' or tool='ncu'; returns the path of the report plus a parsed kernel summary.
-    nsys gives the per-kernel time breakdown; ncu gives per-kernel metrics (achieved occupancy,
-    DRAM throughput, SM throughput) and is much slower, so use ncu_kernel_regex to target one
-    kernel. ncu_cache_control: 'all' (ncu's default) flushes the caches before every replay
-    pass, a cold-cache view; 'none' leaves them as the previous pass did, a warm-L2 view, as
-    when the kernel's input was written just before. Neither is a steady stream, and ncu also
-    locks the clocks (--clock-control: base before Nsight Compute 2026.1, boost from 2026.1):
-    compare times with verify().
+    tool='nsys': per-kernel GPU time. `top` covers the whole script; `timed` only the kernels
+    launched inside the target's hotkernel:timed NVTX range, the timed loop.
+    nsys_cuda_graph_trace='node' (default) counts the kernels inside CUDA Graphs, at some
+    tracing overhead; 'graph' is cheaper and hides them.
+
+    tool='ncu': per-launch metrics, slow, so aim it with ncu_kernel_regex. By default --set
+    basic: duration, SM/memory throughput %, occupancy, registers, a bound_hint and ncu's own
+    rule hints. ncu_triage=True collects what NVIDIA's Compute Triage Guide reads and returns
+    per launch the top 3 warp stalls, issue active %, DRAM bytes and traffic_ratio (DRAM bytes
+    / the target's min_bytes), L2 hit rate, sectors per request, bank conflict share,
+    local-memory sectors, tensor pipe %, the occupancy limiter, waves_per_sm and the triage
+    decision with NVIDIA's thresholds. ncu_source=True (implies ncu_triage) adds the 10 SASS
+    instructions with the most stall samples, their stall reason and source line (kernels
+    built with -lineinfo; Triton keeps line info).
+    ncu_clock_control: 'none' (default) leaves the clocks as they run, as verify() does, so
+    durations compare with nsys and verify(); 'base' or 'boost' (Nsight Compute 2025.4+) lock
+    them, ncu's own default.
+    ncu_cache_control: 'all' (ncu's default) flushes the caches before every replay pass, a
+    cold-cache view; 'none' leaves them as the previous pass did, a warm-L2 view. Compare
+    times with verify().
     """
-    if ncu_cache_control not in ("all", "none"):
-        return {"error": f"ncu_cache_control must be 'all' or 'none', got {ncu_cache_control!r}"}
+    for name, value, allowed in (
+        ("tool", tool, ("nsys", "ncu")),
+        ("ncu_cache_control", ncu_cache_control, ("all", "none")),
+        ("ncu_clock_control", ncu_clock_control, ("none", "base", "boost")),
+        ("nsys_cuda_graph_trace", nsys_cuda_graph_trace, ("node", "graph")),
+    ):
+        if value not in allowed:
+            return {"error": f"{name} must be {' or '.join(map(repr, allowed))}, got {value!r}"}
     # out_dir is relative to cwd (the directory the command runs in); report paths come back
     # absolute so the agent can pass them straight to top_kernels() or read them.
     if cmd and cmd[0] in ("python", "python3"):
@@ -47,149 +120,180 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
     out = Path(out_dir) if Path(out_dir).is_absolute() else base / out_dir
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(6).hex()
+    exe = toolchain.which_or_error(tool)
+    if isinstance(exe, dict):
+        return exe
+    rep = str(out / f"{tool}-{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(6).hex()}")
     if tool == "nsys":
-        exe = toolchain.which_or_error("nsys")
-        if isinstance(exe, dict):
-            return exe
-        rep = str(out / f"nsys-{stamp}")
-        r = process.run_gpu(
-            [
-                exe,
-                "profile",
-                "--trace=cuda,nvtx",
-                "--sample=none",
-                "--cpuctxsw=none",
-                "-o",
-                rep,
-                "--force-overwrite",
-                "true",
-                *cmd,
-            ],
-            cwd=cwd,
-            timeout=timeout,
-        )
-        if "error" in r or r["returncode"] != 0:
-            return {"error": "nsys profile failed", "detail": r}
-        # --output <base> makes nsys write <base>_cuda_gpu_kern_sum.csv itself, so a long kernel
-        # list is never cut by the stdout tail we keep.
-        stats = process.run(
-            [
-                exe,
-                "stats",
-                "--report",
-                "cuda_gpu_kern_sum",
-                "--format",
-                "csv",
-                "--force-export",
-                "true",
-                "--output",
-                rep,
-                rep + ".nsys-rep",
-            ],
-            cwd=cwd,
-            timeout=timeout,
-        )
-        if "error" in stats or stats["returncode"] != 0:
-            return {"error": "nsys stats failed", "detail": stats, "report": rep + ".nsys-rep"}
-        csv_path = rep + ".kern_sum.csv"
-        written = Path(rep + "_cuda_gpu_kern_sum.csv")
-        if written.exists():
-            written.replace(csv_path)
-        else:  # older nsys that ignored --output: fall back to captured stdout
-            Path(csv_path).write_text(stats["stdout"])
-        parsed = reports.top_kernels(csv_path, 10)
-        return {
-            "tool": "nsys",
-            "nsys": exe,
-            "report": rep + ".nsys-rep",
-            "summary_csv": csv_path,
-            "profile_wall_s": r["wall_s"],
-            "top": parsed.get("kernels"),
-            "n_kernels_total": parsed.get("n_kernels_total"),
-            "total_gpu_time_ns": parsed.get("total_gpu_time_ns"),
-            "memory_transfers": transfers.memory_transfers(rep + ".sqlite"),
-            "note": "kernel times include the whole script (setup, reference, correctness "
-            "check, warmup) as well as the timed calls. The target times itself "
-            "under protocol 4 (rotated buffers, no L2 flush), so the timed kernel's "
-            "per-call duration should match bench()/verify(), which are the numbers "
-            "that count",
-        }
-    if tool == "ncu":
-        exe = toolchain.which_or_error("ncu")
-        if isinstance(exe, dict):
-            return exe
-        rep = str(out / f"ncu-{stamp}")
-        ncu_cmd = [
+        nsys_cmd = [
             exe,
-            "--set",
-            "basic",
-            "--launch-count",
-            str(ncu_launch_count),
-            "--cache-control",
-            ncu_cache_control,
+            "profile",
+            "--trace=cuda,nvtx",
+            "--sample=none",
+            "--cpuctxsw=none",
+            f"--cuda-graph-trace={nsys_cuda_graph_trace}",
             "-o",
             rep,
             "--force-overwrite",
+            "true",
         ]
-        if ncu_kernel_regex:
-            ncu_cmd += ["--kernel-name", f"regex:{ncu_kernel_regex}"]
-        r = process.run_gpu([*ncu_cmd, *cmd], cwd=cwd, timeout=timeout)
-        if "error" in r:
-            return r
-        if "ERR_NVGPUCTRPERM" in (r["stdout"] + r["stderr"]):
-            return {
-                "error": "ncu ran but the driver refused GPU performance-counter access "
-                "(ERR_NVGPUCTRPERM). This is a one-time driver setting, not a hotkernel bug.",
-                "fix": {
-                    "linux": "From driver R610, give your user read access to the "
-                    "/dev/nvidia-caps profiler nodes (profiler-device, profiler-context); from "
-                    "R565, CAP_PERFMON also grants access. The legacy route, options nvidia "
-                    "NVreg_RestrictProfilingToAdminUsers=0 in a .conf under /etc/modprobe.d, "
-                    "then rebuild the initrd if needed and reboot, will be removed. Or run ncu "
-                    "as root.",
-                    "docs": "https://developer.nvidia.com/nvidia-development-tools-solutions-"
-                    "err_nvgpuctrperm-permission-issue-performance-counters",
-                },
-                "fallback": "profile(tool='nsys') and torch_trace work without this permission.",
-                "detail": r,
-            }
-        report = _ncu_report(rep)
-        if r["returncode"] != 0 or report is None:
-            return {"error": "ncu failed", "detail": r}
-        # --log-file makes ncu write the CSV itself; a details page is one row per metric per
-        # launch (hundreds of KB for a few launches) and would not survive the stdout tail.
-        csv_path = rep + ".details.csv"
-        imp = process.run(
-            [
-                exe,
-                "--import",
-                report,
-                "--csv",
-                "--page",
-                "details",
-                "--log-file",
-                csv_path,
-            ],
-            cwd=cwd,
-            timeout=timeout,
-        )
-        if "error" in imp or imp["returncode"] != 0 or not Path(csv_path).exists():
-            return {"error": "ncu --import failed", "detail": imp, "report": report}
-        parsed = reports.top_kernels(csv_path, 10, tool="ncu")
+        return _nsys([*nsys_cmd, *cmd], rep, cwd, timeout)
+    pages = ("raw", "source") if ncu_source else ("raw",) if ncu_triage else ("details",)
+    collect = ["--set", "basic"]
+    if pages != ("details",):
+        sections = (*_TRIAGE_SECTIONS, *(("SourceCounters",) if ncu_source else ()))
+        collect = [*(a for s in sections for a in ("--section", s))]
+        collect += ["--metrics", ",".join(_TRIAGE_METRICS)]
+        collect += ["--import-source", "yes"] if ncu_source else []
+    ncu_cmd = [
+        exe,
+        *collect,
+        "--launch-count",
+        str(ncu_launch_count),
+        "--cache-control",
+        ncu_cache_control,
+        "--clock-control",
+        ncu_clock_control,
+        "-o",
+        rep,
+        "--force-overwrite",
+    ]
+    if ncu_kernel_regex:
+        ncu_cmd += ["--kernel-name", f"regex:{ncu_kernel_regex}"]
+    return _ncu([*ncu_cmd, *cmd], rep, pages, cwd, timeout)
+
+
+def _nsys(nsys_cmd: list[str], rep: str, cwd: str | None, timeout: int) -> dict[str, Any]:
+    exe = nsys_cmd[0]
+    r = process.run_gpu(nsys_cmd, cwd=cwd, timeout=timeout)
+    if "error" in r or r["returncode"] != 0:
+        return {"error": "nsys profile failed", "detail": r}
+    # --output <base> makes nsys write <base>_<report>.csv itself, so a long kernel list is
+    # never cut by the stdout tail we keep.
+    stats = process.run(
+        [
+            exe,
+            "stats",
+            "--report",
+            "cuda_gpu_kern_sum",
+            "--report",
+            "nvtx_kern_sum",
+            "--format",
+            "csv",
+            "--force-export",
+            "true",
+            "--output",
+            rep,
+            rep + ".nsys-rep",
+        ],
+        cwd=cwd,
+        timeout=timeout,
+    )
+    if "error" in stats or stats["returncode"] != 0:
+        return {"error": "nsys stats failed", "detail": stats, "report": rep + ".nsys-rep"}
+    csv_path = rep + ".kern_sum.csv"
+    written = Path(rep + "_cuda_gpu_kern_sum.csv")
+    if written.exists():
+        written.replace(csv_path)
+    else:  # older nsys that ignored --output: fall back to captured stdout
+        Path(csv_path).write_text(stats["stdout"])
+    parsed = reports.top_kernels(csv_path, 10)
+    out = {
+        "tool": "nsys",
+        "nsys": exe,
+        "report": rep + ".nsys-rep",
+        "summary_csv": csv_path,
+        "profile_wall_s": r["wall_s"],
+        "top": parsed.get("kernels"),
+        "n_kernels_total": parsed.get("n_kernels_total"),
+        "total_gpu_time_ns": parsed.get("total_gpu_time_ns"),
+        "memory_transfers": transfers.memory_transfers(rep + ".sqlite"),
+        "note": _NSYS_NOTE,
+    }
+    timed = reports.timed_kernels(rep + "_nvtx_kern_sum.csv", 10, TIMED_RANGE)
+    if timed is not None:
+        out["timed"] = timed
+    return out
+
+
+def _ncu(
+    ncu_cmd: list[str], rep: str, pages: tuple[str, ...], cwd: str | None, timeout: int
+) -> dict[str, Any]:
+    exe = ncu_cmd[0]
+    version = re.search(r"Version (\S+)", process.run([exe, "--version"]).get("stdout", ""))
+    ncu_version = version[1] if version else None
+    r = process.run_gpu(ncu_cmd, cwd=cwd, timeout=timeout)
+    if "error" in r:
+        return r
+    if "ERR_NVGPUCTRPERM" in (r["stdout"] + r["stderr"]):
         return {
-            "tool": "ncu",
-            "report": report,
-            "details_csv": csv_path,
-            "top": parsed.get("kernels"),
-            "parse_error": parsed.get("error"),
-            "note": "ncu replays each kernel, by default flushes the caches before every "
-            "pass and locks the clocks (--clock-control: base before Nsight Compute 2026.1, "
-            "boost from 2026.1), so duration_us here is not comparable with bench()/verify() "
-            "(protocol 4: rotated buffers, no flush, clocks as they run); use ncu for "
-            "throughput %, occupancy and registers, verify() for time",
+            "error": "ncu ran but the driver refused GPU performance-counter access "
+            "(ERR_NVGPUCTRPERM). This is a one-time driver setting, not a hotkernel bug.",
+            "fix": {
+                "linux": "From driver R610, give your user read access to the "
+                "/dev/nvidia-caps profiler nodes (profiler-device, profiler-context); from "
+                "R565, CAP_PERFMON also grants access. The legacy route, options nvidia "
+                "NVreg_RestrictProfilingToAdminUsers=0 in a .conf under /etc/modprobe.d, "
+                "then rebuild the initrd if needed and reboot, will be removed. Or run ncu "
+                "as root.",
+                "docs": "https://developer.nvidia.com/nvidia-development-tools-solutions-"
+                "err_nvgpuctrperm-permission-issue-performance-counters",
+            },
+            "fallback": "profile(tool='nsys') and torch_trace work without this permission.",
+            "ncu_version": ncu_version,
+            "detail": r,
         }
-    return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}
+    report = _ncu_report(rep)
+    if r["returncode"] != 0 or report is None:
+        return {"error": "ncu failed", "detail": r}
+    page = pages[0]
+    csv_path = f"{rep}.{page}.csv"
+    failed = _ncu_import(exe, report, csv_path, page, timeout)
+    if failed is not None:
+        return {"error": "ncu --import failed", "detail": failed, "report": report}
+    if page == "raw":
+        target = parsing.last_json_line(r["stdout"]) or {}
+        min_bytes = target.get("min_bytes")
+        parsed = reports.ncu_raw_kernels(
+            csv_path, 10, float(min_bytes) if isinstance(min_bytes, int | float) else None
+        )
+    else:
+        parsed = reports.top_kernels(csv_path, 10, tool="ncu")
+    out = {
+        "tool": "ncu",
+        "ncu_version": ncu_version,
+        "report": report,
+        f"{page}_csv": csv_path,
+        "top": parsed.get("kernels"),
+        "parse_error": parsed.get("error"),
+        "note": _NCU_NOTE,
+    }
+    if "source" in pages:
+        sass_csv, lines_csv = f"{rep}.source.csv", f"{rep}.lines.csv"
+        failed = _ncu_import(exe, report, sass_csv, "source", timeout)
+        if failed is not None:
+            out["source_error"] = failed
+            return out
+        _ncu_import(exe, report, lines_csv, "lines", timeout)  # no line info: no line names
+        out["source_csv"] = sass_csv
+        out["hot_instructions"] = reports.hot_instructions(sass_csv, lines_csv)
+    return out
+
+
+def _ncu_import(
+    exe: str, report: str, csv_path: str, page: str, timeout: int
+) -> dict[str, Any] | None:
+    """Write one page of a saved report as CSV to csv_path; return the failed run, or None.
+
+    --log-file makes ncu write the CSV itself; a details page is one row per metric per launch
+    (hundreds of KB for a few launches) and would not survive the stdout tail.
+    """
+    imp = process.run(
+        [exe, "--import", report, "--csv", *_PAGES[page], "--log-file", csv_path], timeout=timeout
+    )
+    if "error" in imp or imp["returncode"] != 0 or not Path(csv_path).exists():
+        return imp
+    return None
 
 
 def _ncu_report(rep: str) -> str | None:

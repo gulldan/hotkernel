@@ -154,10 +154,28 @@ def test_ncu_details_parse(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("throughput", "hint"),
     [
-        (("25.11", "34.12", "39.23", "80.01"), "memory (L2 80%)"),  # byte loads, strided stores
-        (("20.00", "41.00", "91.60", "30.00"), "memory (L1 92%)"),
-        (("85.00", "30.00", "40.00", "70.00"), "memory"),
-        (("20.00", "88.00", "70.00", "40.00"), "compute"),
+        # (DRAM, SM, L1, L2) throughput %: the SOLBottleneck rule of ncu's SpeedOfLight.py
+        (
+            ("25.11", "34.12", "39.23", "80.01"),
+            "memory (L2 80%), close to the limit (>= 80% of peak)",
+        ),
+        (
+            ("20.00", "41.00", "91.60", "30.00"),
+            "memory (L1 92%), close to the limit (>= 80% of peak)",
+        ),
+        (("85.00", "30.00", "40.00", "70.00"), "memory, close to the limit (>= 80% of peak)"),
+        (("20.00", "88.00", "70.00", "40.00"), "compute, close to the limit (>= 80% of peak)"),
+        (("70.00", "40.00", "30.00", "20.00"), "memory"),
+        (("20.00", "75.00", "30.00", "64.00"), "compute"),
+        (("20.00", "30.00", "40.00", "65.00"), "memory (L2 65%)"),
+        (
+            ("65.00", "70.00", "30.00", "20.00"),
+            "balanced (memory 65% and SM 70%, within 10 points)",
+        ),
+        (
+            ("55.00", "62.00", "30.00", "20.00"),
+            "balanced (memory 55% and SM 62%, within 10 points)",
+        ),
         (("20.00", "30.00", "40.00", "50.00"), "latency (neither memory nor SM above 60% of peak)"),
     ],
 )
@@ -176,32 +194,192 @@ def test_ncu_bound_hint_names_the_busiest_unit(
     assert kernel["bound_hint"] == hint
 
 
+def test_ncu_bound_hint_without_a_dram_unit(tmp_path: Path) -> None:
+    sol = "GPU Speed Of Light Throughput"
+    rows = [("Compute (SM) Throughput", "%", "30.00"), ("L2 Cache Throughput", "%", "70.00")]
+    p = tmp_path / "ncu.details.csv"
+    p.write_text("\n".join([_NCU_HEADER, *(_ncu_row("0", "k", sol, *r) for r in rows)]) + "\n")
+    (kernel,) = top_kernels(str(p), 10, tool="ncu")["kernels"]
+    assert kernel["bound_hint"] == "memory (L2 70%)"  # GPUs such as GB10 report no DRAM unit
+
+
 def test_ncu_details_missing_header(tmp_path: Path) -> None:
     p = tmp_path / "junk.csv"
     p.write_text("nothing,here\n1,2\n")
     assert "error" in top_kernels(str(p), 5, tool="ncu")
 
 
-def _fake_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Stand in for Nsight Compute 2025.4+, which writes .ncu-repz reports; log each argv."""
-    log = tmp_path / "ncu_argv.jsonl"
-    script = tmp_path / "fake_ncu.py"
+# Raw page as `ncu --import <rep> --csv --page raw --print-units base` writes it: a header of
+# exact metric names, a units row, one row per launch. Launch 0 is 60 columns of NVIDIA's own
+# sharedBankConflicts sample report (transposeCoalesced, RTX A4500); launch 1 is made up, with
+# the dram__bytes_op_* names RTX 50 GPUs use and the bytes-per-sector column newer ncu collects.
+_RAW = Path(__file__).parent / "fixtures" / "ncu_raw.csv"
+_TRANSPOSE_MIN_BYTES = 2 * 8192 * 8192 * 4  # an 8192x8192 fp32 transpose reads and writes it once
+
+
+def test_ncu_raw_page_gives_the_compute_triage(tmp_path: Path) -> None:
+    out = nsight.reports.ncu_raw_kernels(str(_RAW), 10, _TRANSPOSE_MIN_BYTES)
+    assert out["n_launches"] == 2
+    transpose, gather = out["kernels"]  # longest first
+    assert (transpose["short_name"], transpose["duration_us"]) == ("transposeCoalesced", 1420.832)
+    assert transpose["sm_frequency_mhz"] == 1050
+    m = transpose["metrics"]
+    assert (m["dram_bytes"], m["traffic_ratio"]) == (268457472 + 265940992, 1.0)
+    assert (m["l2_hit_rate_pct"], m["sectors_per_request"], m["bank_conflict_pct"]) == (
+        50.04,
+        4.0,
+        92.0,
+    )
+    assert (m["local_sectors"], m["tensor_pipe_pct"], m["issue_active_pct"]) == (0, 0, 7.09)
+    assert [s["reason"] for s in transpose["top_stalls"]] == [
+        "mio_throttle",
+        "long_scoreboard",
+        "barrier",
+    ]  # selected and not_selected are issue states, not stalls
+    assert transpose["top_stalls"][0]["share_pct"] == 53.8
+    assert transpose["occupancy_limiter"] == "warps (6 blocks per SM)"
+    assert transpose["bound_hint"] == "memory (L1 90%), close to the limit (>= 80% of peak)"
+    triage = transpose["triage"]
+    assert triage["decision"] == "5"  # memory at 90%, but bank conflicts are a fix, not a limit
+    assert "2: SM 23% vs memory 90%: memory-heavy, >= 80%: near the limit" in triage["checks"]
+    assert any(c.startswith("5: bank conflicts are 92%") for c in triage["checks"])
+    assert any(c.startswith("3: mio_throttle is 54% of stall cycles") for c in triage["checks"])
+
+    g = gather["metrics"]
+    assert (g["dram_bytes"], g["load_bytes_per_sector"], g["local_sectors"]) == (
+        10485760,
+        8.0,
+        8192,
+    )
+    assert "bank_conflict_pct" not in g  # no shared-memory wavefronts at all
+    assert gather["occupancy_limiter"] == "registers (5 blocks per SM)"
+    assert gather["triage"]["decision"] == "1"
+    checks = "\n".join(gather["triage"]["checks"])
+    for expected in (
+        "1: waves_per_sm 0.24 < 1: grid too small",
+        "2: SM 12% vs memory 21%: both < 60%: latency-limited",
+        "2: issue active 6% < 20%",
+        "3: theoretical occupancy 50%, limited by registers",
+        "5: global loads use 8.0 of 32 bytes per sector",
+        "5: 8192 local-memory sectors",
+    ):
+        assert expected in checks
+    assert "sectors per global load request" not in checks  # bytes per sector decides instead
+    assert gather["bound_hint"].startswith("latency")
+    tight = nsight.reports.ncu_raw_kernels(str(_RAW), 10, 4 * 1024 * 1024)["kernels"][1]
+    assert tight["metrics"]["traffic_ratio"] == 2.5
+    assert "5: DRAM moved 2.5x min_bytes" in "\n".join(tight["triage"]["checks"])
+    saved = top_kernels(str(_RAW), 1, tool="ncu")  # a raw CSV re-read: no min_bytes there
+    assert [k["short_name"] for k in saved["kernels"]] == ["transposeCoalesced"]
+    assert "traffic_ratio" not in saved["kernels"][0]["metrics"]
+    bare = tmp_path / "no_dram.csv"  # a GPU without DRAM counters (GB10): no bytes, no ratio
+    bare.write_text(_RAW.read_text().replace("dram__bytes_", "other__bytes_"))
+    k = nsight.reports.ncu_raw_kernels(str(bare), 1, _TRANSPOSE_MIN_BYTES)["kernels"][0]
+    assert "dram_bytes" not in k["metrics"]
+    assert "traffic_ratio" not in k["metrics"]
+
+
+def test_ncu_triage_reaches_decision_7_only_without_a_fix() -> None:
+    near = {"sm_throughput_pct": 30.0, "memory_throughput_pct": 88.0, "waves_per_sm": 40.0}
+    assert nsight.reports._triage(near, [], None)["decision"] == "7"
+    assert nsight.reports._triage({**near, "local_sectors": 64.0}, [], None)["decision"] == "5"
+    # Without bytes per sector (older ncu), 8 sectors per request may be ideal 64-bit loads
+    # (NVIDIA's addConstDouble sample); 24 is more than even 128-bit loads need.
+    wide = nsight.reports._triage({**near, "sectors_per_request": 8.0}, [], None)
+    assert wide["decision"] == "7"
+    assert "uncoalesced if the loads are 32-bit" in wide["checks"][-1]
+    assert (
+        nsight.reports._triage({**near, "sectors_per_request": 24.0}, [], None)["decision"] == "5"
+    )
+    balanced = {"sm_throughput_pct": 70.0, "memory_throughput_pct": 64.0}
+    assert nsight.reports._triage(balanced, [], None)["decision"] == "4+5"
+    compute = {"sm_throughput_pct": 75.0, "memory_throughput_pct": 30.0, "tensor_pipe_pct": 70.0}
+    out = nsight.reports._triage({**compute, "issue_active_pct": 5.0}, [], None)
+    assert out["decision"] == "4"
+    assert "4: tensor pipe 70%: high pressure" in out["checks"]
+    assert not any(c.startswith("2: issue active") for c in out["checks"])  # tensor kernels
+    odd = {**compute, "l1_throughput_pct": 104.0, "threads_per_block": 100.0}
+    assert nsight.reports._launch_checks(odd) == [
+        "0: l1_throughput_pct 104.0% is outside 0-100%: check how the metrics were collected",
+        "1: 100 threads per block is not a multiple of 32",
+    ]
+
+
+def test_hot_instructions_rank_sass_by_stall_samples() -> None:
+    # NVIDIA's sharedBankConflicts sample report again: eight of its SASS rows, and the source
+    # lines they belong to from the cuda,sass view; the same launch twice counts once.
+    sass = _FIXTURES / "ncu_source_sass.csv"
+    lines = _FIXTURES / "ncu_source_cuda_sass.csv"
+    with tempfile.TemporaryDirectory() as d:
+        twice = Path(d) / "twice.csv"
+        twice.write_text(sass.read_text() * 2)
+        (kernel,) = nsight.reports.hot_instructions(str(twice), str(lines), 3)
+        no_lines = nsight.reports.hot_instructions(str(sass), str(Path(d) / "missing.csv"))
+    assert (kernel["kernel"], kernel["stall_samples"]) == ("transposeCoalesced", 36443)
+    sts, lds, ldg = kernel["instructions"]
+    assert sts == {
+        "address": "0x7fd4a325d3b0",
+        "sass": "STS [R21.X4], R2",
+        "stall_samples": 13082,
+        "share_pct": 35.9,
+        "top_stall": "long_sb",  # the stall lands on the consumer of the load before it
+        "top_stall_pct": 65,
+        "line": "sharedBankConflicts.cu:88 "
+        "tile[threadIdx.y + i][threadIdx.x] = idata[indexIn + i * width];",
+    }
+    assert (lds["top_stall"], lds["line"].split()[0]) == ("barrier", "sharedBankConflicts.cu:95")
+    assert (ldg["sass"], ldg["top_stall"], ldg["top_stall_pct"]) == ("LDG.E R2, [R2.64]", "mio", 89)
+    every = no_lines[0]["instructions"]
+    assert len(every) == 7  # the NOP had no samples
+    assert "line" not in every[0]
+
+
+def _fake_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> Path:
+    """Stand in for nsys or ncu with a Python body run on argv `a`; log each argv."""
+    log = tmp_path / "argv.jsonl"
+    script = tmp_path / "fake_tool.py"
     script.write_text(
         "import json, sys\n"
         "from pathlib import Path\n"
         "a = sys.argv[1:]\n"
         f"with open({str(log)!r}, 'a') as f:\n"
-        "    f.write(json.dumps(a) + '\\n')\n"
-        "if '--import' in a:\n"
-        f"    Path(a[a.index('--log-file') + 1]).write_text({NCU_FIXTURE!r})\n"
-        "else:\n"
-        "    Path(a[a.index('-o') + 1] + '.ncu-repz').write_bytes(b'')\n"
+        "    f.write(json.dumps(a) + '\\n')\n" + body
     )
-    exe = tmp_path / "ncu"
+    exe = tmp_path / "tool"
     exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
     exe.chmod(0o700)
     monkeypatch.setattr(toolchain, "find_tool", lambda _name: str(exe))
     return log
+
+
+def _fake_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, permission: bool = True) -> Path:
+    """Stand in for Nsight Compute 2025.4+, which writes .ncu-repz reports.
+
+    A run prints a hotkernel target's JSON line; an import writes the fixture of its page.
+    """
+    pages = {
+        "details": NCU_FIXTURE,
+        "raw": _RAW.read_text(),
+        "sass": (_FIXTURES / "ncu_source_sass.csv").read_text(),
+        "cuda,sass": (_FIXTURES / "ncu_source_cuda_sass.csv").read_text(),
+    }
+    run = (
+        f"    print(json.dumps({{'ms': 1.4, 'min_bytes': {_TRANSPOSE_MIN_BYTES}}}))\n"
+        "    Path(a[a.index('-o') + 1] + '.ncu-repz').write_bytes(b'')\n"
+        if permission
+        else "    print('==ERROR== ERR_NVGPUCTRPERM - The user does not have permission')\n"
+    )
+    return _fake_tool(
+        tmp_path,
+        monkeypatch,
+        "if '--version' in a:\n"
+        "    print('Version 2025.3.1.0 (build 36398880) (public-release)')\n"
+        "elif '--import' in a:\n"
+        "    view = a[a.index('--print-source') + 1] if '--print-source' in a else None\n"
+        f"    page = view or a[a.index('--page') + 1]\n"
+        f"    Path(a[a.index('--log-file') + 1]).write_text({pages!r}[page])\n"
+        "else:\n" + run,
+    )
 
 
 def test_ncu_profile_reads_compressed_reports(
@@ -224,11 +402,130 @@ def test_ncu_cache_control_reaches_ncu(tmp_path: Path, monkeypatch: pytest.Monke
     out_dir = str(tmp_path / "profiles")
     bad = nsight.profile(["true"], tool="ncu", out_dir=out_dir, ncu_cache_control="some")
     assert "'all' or 'none'" in bad["error"]
+    bad = nsight.profile(["true"], tool="ncu", out_dir=out_dir, ncu_clock_control="max")
+    assert "'none' or 'base' or 'boost'" in bad["error"]
     assert not log.exists()  # rejected before ncu runs
     for mode in ("all", "none"):
         nsight.profile(["true"], tool="ncu", out_dir=out_dir, ncu_cache_control=mode)
         argv = json.loads(log.read_text().splitlines()[-2])  # the run, before its --import
         assert argv[argv.index("--cache-control") + 1] == mode
+        assert argv[argv.index("--clock-control") + 1] == "none"  # clocks as verify() sees them
+    nsight.profile(["true"], tool="ncu", out_dir=out_dir, ncu_clock_control="base")
+    argv = json.loads(log.read_text().splitlines()[-2])
+    assert argv[argv.index("--clock-control") + 1] == "base"
+
+
+def test_ncu_triage_and_source_command_lines_and_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _fake_ncu(tmp_path, monkeypatch)
+    out = nsight.profile(["true"], tool="ncu", out_dir=str(tmp_path / "profiles"), ncu_triage=True)
+    version, run, raw = (json.loads(line) for line in log.read_text().splitlines())
+    assert version == ["--version"]
+    assert "--set" not in run
+    assert [run[i + 1] for i, a in enumerate(run) if a == "--section"] == [
+        "SpeedOfLight",
+        "LaunchStats",
+        "Occupancy",
+        "WarpStateStats",
+        "SchedulerStats",
+        "MemoryWorkloadAnalysis_Tables",
+        "ComputeWorkloadAnalysis",
+    ]
+    metrics = run[run.index("--metrics") + 1].split(",")
+    assert metrics[0] == r"regex:^dram__bytes_(op_)?(read|write)\.sum$"
+    assert "lts__t_sector_hit_rate.pct" in metrics
+    assert "--import-source" not in run
+    assert raw[raw.index("--page") + 1 :][:3] == ["raw", "--print-units", "base"]
+    assert out["ncu_version"] == "2025.3.1.0"
+    assert out["raw_csv"].endswith(".raw.csv")
+    top = out["top"][0]
+    assert top["metrics"]["traffic_ratio"] == 1.0  # min_bytes from the target's JSON line
+    assert top["triage"]["decision"] == "5"
+    assert "hot_instructions" not in out
+
+    out = nsight.profile(["true"], tool="ncu", out_dir=str(tmp_path / "p2"), ncu_source=True)
+    run, *imports = (json.loads(line) for line in log.read_text().splitlines()[-4:])
+    assert run[run.index("--import-source") + 1] == "yes"
+    assert "SourceCounters" in run
+    assert [a[a.index("--page") + 1 :][:3] for a in imports] == [
+        ["raw", "--print-units", "base"],
+        ["source", "--print-source", "sass"],
+        ["source", "--print-source", "cuda,sass"],
+    ]
+    (kernel,) = out["hot_instructions"]
+    assert kernel["instructions"][0]["line"].startswith("sharedBankConflicts.cu:88")
+
+
+def test_ncu_without_counter_permission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_ncu(tmp_path, monkeypatch, permission=False)
+    out = nsight.profile(["true"], tool="ncu", out_dir=str(tmp_path / "p"), ncu_triage=True)
+    assert "ERR_NVGPUCTRPERM" in out["error"]
+    assert out["ncu_version"] == "2025.3.1.0"
+    assert out["detail"]["cmd"][-1] == "true"
+    assert "/dev/nvidia-caps" in out["fix"]["linux"]
+
+
+# `nsys stats --format csv` files from nsys 2026.5.2 on an RTX 4090 (2025.3.2 writes the same
+# columns): a script with setup and reference kernels outside, and 50 relu calls inside, the
+# NVTX range hotkernel:timed.
+_KERN_SUM = (Path(__file__).parent / "fixtures" / "nsys_cuda_gpu_kern_sum.csv").read_text()
+_NVTX_KERN_SUM = (Path(__file__).parent / "fixtures" / "nsys_nvtx_kern_sum.csv").read_text()
+
+
+def _fake_nsys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvtx: str) -> Path:
+    return _fake_tool(
+        tmp_path,
+        monkeypatch,
+        "if a[0] == 'profile':\n"
+        "    Path(a[a.index('-o') + 1] + '.nsys-rep').write_bytes(b'')\n"
+        "else:\n"
+        "    out = a[a.index('--output') + 1]\n"
+        f"    Path(out + '_cuda_gpu_kern_sum.csv').write_text({_KERN_SUM!r})\n"
+        f"    Path(out + '_nvtx_kern_sum.csv').write_text({nvtx!r})\n",
+    )
+
+
+def test_nsys_traces_graph_nodes_and_reports_the_timed_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _fake_nsys(tmp_path, monkeypatch, _NVTX_KERN_SUM)
+    out = nsight.profile(["true"], out_dir=str(tmp_path / "p"))
+    run, stats = (json.loads(line) for line in log.read_text().splitlines())
+    assert "--cuda-graph-trace=node" in run
+    assert [stats[i + 1] for i, a in enumerate(stats) if a == "--report"] == [
+        "cuda_gpu_kern_sum",
+        "nvtx_kern_sum",
+    ]
+    assert (out["top"][0]["calls"], out["n_kernels_total"]) == (53, 3)  # the whole script
+    timed = out["timed"]
+    assert (timed["range"], timed["range_instances"], timed["n_kernels_total"]) == (
+        "hotkernel:timed",
+        1,
+        1,
+    )
+    (kernel,) = timed["kernels"]
+    assert (kernel["short_name"], kernel["calls"], kernel["time_pct"]) == (
+        "vectorized_elementwise_kernel",
+        50,
+        100.0,
+    )
+    assert kernel["avg_ns"] == 151718.8
+    nsight.profile(["true"], out_dir=str(tmp_path / "p"), nsys_cuda_graph_trace="graph")
+    assert "--cuda-graph-trace=graph" in json.loads(log.read_text().splitlines()[-2])
+    bad = nsight.profile(["true"], out_dir=str(tmp_path / "p"), nsys_cuda_graph_trace="all")
+    assert "'node' or 'graph'" in bad["error"]
+
+
+def test_nsys_without_the_timed_range(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_nsys(tmp_path, monkeypatch, "")  # nsys writes an empty file when there is no NVTX
+    out = nsight.profile(["true"], out_dir=str(tmp_path / "p"))
+    assert out["top"][0]["calls"] == 53
+    assert "timed" not in out
+    p = tmp_path / "domain.csv"  # a range in a 'hotkernel' domain prints without the colon
+    p.write_text(_NVTX_KERN_SUM.replace(":hotkernel:timed", "hotkernel:timed"))
+    assert nsight.reports.timed_kernels(str(p), 5, "hotkernel:timed") is not None
+    assert nsight.reports.timed_kernels(str(p), 5, "other") is None
 
 
 def test_profiled_scripts_run_without_calling_file(

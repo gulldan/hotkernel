@@ -1,4 +1,4 @@
-"""Read saved Nsight reports: the nsys kernel summary and the ncu details page."""
+"""Read saved Nsight reports: nsys kernel summaries, and the ncu details, raw and source pages."""
 
 from __future__ import annotations
 
@@ -28,29 +28,35 @@ def short_kernel_name(name: str) -> str:
     return name.strip()[:60]
 
 
-def _top_kernels_nsys(p: Path, n: int) -> dict[str, Any]:
-    """Parse `nsys stats --report cuda_gpu_kern_sum --format csv` output.
+def _csv_table(text: str, first_column: str) -> list[dict[str, str]] | None:
+    """Rows of the first CSV table whose header starts with first_column, up to a blank line.
 
-    Verified against nsys 2026.1.3:
-    header 'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name'
-    preceded by free-text 'Generating SQLite...' / 'Processing ...' lines.
+    nsys prints free text ('Generating SQLite...') before a table and one table per report.
     """
-    lines = p.read_text().splitlines()
-    start = next(
-        (i for i, line in enumerate(lines) if line.startswith(("Time (%)", '"Time (%)"'))), None
-    )
+    lines = text.splitlines()
+    start = next((i for i, s in enumerate(lines) if s.lstrip('"').startswith(first_column)), None)
     if start is None:
-        return {"error": "could not find the nsys cuda_gpu_kern_sum header row", "head": lines[:5]}
-    rows = list(csv.DictReader(io.StringIO("\n".join(lines[start:]))))
+        return None
+    end = next((i for i in range(start, len(lines)) if not lines[i].strip()), len(lines))
+    return list(csv.DictReader(io.StringIO("\n".join(lines[start:end]))))
+
+
+def _nsys_kernels(rows: list[dict[str, str]], n: int, name: str, calls: str) -> dict[str, Any]:
+    """Summarize nsys rows, heaviest first: share of GPU time, calls, avg/med/min/max/std ns."""
+    total_ns = sum(parsing.num(r.get("Total Time (ns)")) or 0.0 for r in rows)
     out = []
     for r in rows[:n]:
-        full = r.get("Name") or ""
+        full = r.get(name) or ""
+        ns = parsing.num(r.get("Total Time (ns)")) or 0.0
+        pct = parsing.num(r.get("Time (%)"))
+        if pct is None:
+            pct = round(100 * ns / total_ns, 1) if total_ns else 0.0
         row = {
             "name": full[:160],
             "short_name": short_kernel_name(full),
-            "time_pct": parsing.num(r.get("Time (%)")) or 0.0,
-            "total_ns": parsing.num(r.get("Total Time (ns)")) or 0.0,
-            "calls": int(parsing.num(r.get("Instances")) or 0),
+            "time_pct": pct,
+            "total_ns": ns,
+            "calls": int(parsing.num(r.get(calls)) or 0),
             "avg_ns": parsing.num(r.get("Avg (ns)")) or 0.0,
         }
         for key, col in (
@@ -63,13 +69,43 @@ def _top_kernels_nsys(p: Path, n: int) -> dict[str, Any]:
             if v is not None:
                 row[key] = v
         out.append(row)
-    total_ns = sum(parsing.num(r.get("Total Time (ns)")) or 0.0 for r in rows)
+    return {"n_kernels_total": len(rows), "total_gpu_time_ns": total_ns, "kernels": out}
+
+
+def _top_kernels_nsys(p: Path, n: int) -> dict[str, Any]:
+    """Parse `nsys stats --report cuda_gpu_kern_sum --format csv` output.
+
+    Verified against nsys 2026.1.3, 2025.3.2 and 2026.5.2:
+    header 'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name'
+    preceded by free-text 'Generating SQLite...' / 'Processing ...' lines.
+    """
+    rows = _csv_table(p.read_text(), "Time (%)")
+    if rows is None:
+        return {
+            "error": "could not find the nsys cuda_gpu_kern_sum header row",
+            "head": p.read_text().splitlines()[:5],
+        }
+    return {"tool": "nsys", "source": str(p), **_nsys_kernels(rows, n, "Name", "Instances")}
+
+
+def timed_kernels(nvtx_csv: str, n: int, range_name: str) -> dict[str, Any] | None:
+    """Kernels launched inside the NVTX range range_name, or None when no such range ran.
+
+    Reads `nsys stats --report nvtx_kern_sum --format csv` (nsys 2025.3.2 and 2026.5.2): header
+    'NVTX Range,Style,PID,TID,NVTX Inst,Kern Inst,Total Time (ns),Avg (ns),...,Kernel Name', a
+    default-domain push/pop range named ':<name>', an empty file without NVTX data. A kernel
+    counts for every range open around its launch call, so ranges nested inside do not hide it.
+    """
+    p = Path(nvtx_csv)
+    rows = _csv_table(p.read_text(), "NVTX Range") if p.exists() else None
+    mine = [r for r in rows or [] if (r.get("NVTX Range") or "").removeprefix(":") == range_name]
+    if not mine:
+        return None
+    mine.sort(key=lambda r: -(parsing.num(r.get("Total Time (ns)")) or 0.0))
     return {
-        "tool": "nsys",
-        "source": str(p),
-        "n_kernels_total": len(rows),
-        "total_gpu_time_ns": total_ns,
-        "kernels": out,
+        "range": range_name,
+        "range_instances": round(max(parsing.num(r.get("NVTX Inst")) or 0.0 for r in mine)),
+        **_nsys_kernels(mine, n, "Kernel Name", "Kern Inst"),
     }
 
 
@@ -105,26 +141,39 @@ _DURATION_TO_US = {
 }
 
 
-# NVIDIA's speed-of-light rule: below 60% of peak on both memory and SM throughput means
-# latency issues; above ~80% means close to that limit; in between, one is just more heavily
-# used than the other.
-_BOUND_PCT = 60
+# NVIDIA's speed-of-light rule (the SOLBottleneck rule in ncu's sections/SpeedOfLight.py): at
+# 80% of peak or more on memory or SM, close to that limit; below 60% on both, latency issues;
+# otherwise balanced when the two are within 10 points, else one is just more heavily used.
+_NEAR_LIMIT_PCT = 80
+_LATENCY_PCT = 60
+_BALANCED_POINTS = 10
 
 
-def _bound_hint(m: dict[str, Any]) -> str:
+def _bound_hint(m: dict[str, Any]) -> str | None:
     """Name the more heavily used resource of a launch: the SMs or the busiest memory unit.
 
-    Not DRAM alone: narrow accesses can saturate L2 or L1 while DRAM idles. Below 60% of peak
-    on both the hint is latency; between 60% and ~80% it names the busier one, not a limit.
+    Not DRAM alone: narrow accesses can saturate L2 or L1 while DRAM idles (and some GPUs, such
+    as integrated ones, report no DRAM unit at all). None without SM and memory throughputs.
     """
-    units = {k: m.get(f"{k.lower()}_throughput_pct") for k in ("DRAM", "L2", "L1")}
-    unit, mem = max(((u, v) for u, v in units.items() if v is not None), key=lambda x: x[1])
-    sm = m["sm_throughput_pct"]
-    if max(mem, sm) < _BOUND_PCT:
-        return f"latency (neither memory nor SM above {_BOUND_PCT}% of peak)"
+    units = [(u, m.get(f"{u.lower()}_throughput_pct")) for u in ("DRAM", "L2", "L1")]
+    present = [(u, v) for u, v in units if v is not None]
+    sm = m.get("sm_throughput_pct")
+    if sm is None or not present:
+        return None
+    unit, mem = max(present, key=lambda x: x[1])
     if mem < sm:
-        return "compute"
-    return "memory" if unit == "DRAM" else f"memory ({unit} {mem:.0f}%)"
+        busier = "compute"
+    elif unit == "DRAM":
+        busier = "memory"
+    else:
+        busier = f"memory ({unit} {mem:.0f}%)"
+    if max(mem, sm) >= _NEAR_LIMIT_PCT:
+        return f"{busier}, close to the limit (>= {_NEAR_LIMIT_PCT}% of peak)"
+    if max(mem, sm) < _LATENCY_PCT:
+        return f"latency (neither memory nor SM above {_LATENCY_PCT}% of peak)"
+    if abs(mem - sm) < _BALANCED_POINTS:
+        return f"balanced (memory {mem:.0f}% and SM {sm:.0f}%, within {_BALANCED_POINTS} points)"
+    return busier
 
 
 def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
@@ -196,9 +245,8 @@ def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
                 k["metrics"][key + "_unit"] = unit
     out = sorted(launches.values(), key=lambda k: -(k.get("duration_us") or 0.0))[:n]
     for k in out:
-        m = k["metrics"]
-        if m.get("dram_throughput_pct") is not None and m.get("sm_throughput_pct") is not None:
-            k["bound_hint"] = _bound_hint(m)
+        if (hint := _bound_hint(k["metrics"])) is not None:
+            k["bound_hint"] = hint
     return {
         "tool": "ncu",
         "source": str(p),
@@ -212,12 +260,371 @@ def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
     }
 
 
+# Exact metric names in `ncu --import <rep> --csv --page raw --print-units base` (Nsight Compute
+# 2025.3.1: a header row of metric names, a row of units, then one row per launch).
+_RAW_METRICS = {
+    "sm__throughput.avg.pct_of_peak_sustained_elapsed": "sm_throughput_pct",
+    "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed": "memory_throughput_pct",
+    "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed": "dram_throughput_pct",
+    "lts__throughput.avg.pct_of_peak_sustained_elapsed": "l2_throughput_pct",
+    "l1tex__throughput.avg.pct_of_peak_sustained_active": "l1_throughput_pct",
+    "smsp__issue_active.avg.pct_of_peak_sustained_active": "issue_active_pct",
+    "sm__warps_active.avg.pct_of_peak_sustained_active": "achieved_occupancy_pct",
+    "sm__maximum_warps_per_active_cycle_pct": "theoretical_occupancy_pct",
+    "launch__registers_per_thread": "registers_per_thread",
+    "launch__block_size": "threads_per_block",
+    "launch__waves_per_multiprocessor": "waves_per_sm",
+    "lts__t_sector_hit_rate.pct": "l2_hit_rate_pct",
+    "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio": "load_bytes_per_sector",
+}
+_STALL = re.compile(r"smsp__average_warps_issue_stalled_(\w+)_per_issue_active\.ratio")
+_ISSUING = ("selected", "not_selected")  # Triage: the warp issued or was eligible, not a stall
+_LOCAL = (
+    "l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum",
+    "l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum",
+)
+_PEAK_PCTS = (
+    "sm_throughput_pct",
+    "memory_throughput_pct",
+    "dram_throughput_pct",
+    "l2_throughput_pct",
+    "l1_throughput_pct",
+    "issue_active_pct",
+    "tensor_pipe_pct",
+)
+# Compute Triage Guide thresholds (Nsight Compute docs, decisions 1-7).
+_FULL_PCT = 100
+_WARP = 32
+_LOW_OCCUPANCY_PCT = 60
+_STARVED_ISSUE_PCT = 20
+_DOMINANT_STALL_PCT = 30
+_MIN_BYTES_PER_SECTOR = 16
+_SECTORS_PER_REQUEST_32BIT = 4  # the ideal for 32-bit loads; 8 for 64-bit, 16 for 128-bit
+_SECTORS_PER_REQUEST_128BIT = 16
+_MAX_BANK_CONFLICT_PCT = 10
+_MAX_OVER_IDEAL = 2
+_NEXT = {
+    "1": "workload too small to fill the GPU: spread independent work over more blocks first",
+    "3": "latency-limited: remove what keeps warps from issuing (top stall, occupancy limiter)",
+    "4": "compute-heavy: find the limiting pipeline",
+    "5": "memory-heavy: find the memory mechanism that dominates",
+    "4+5": "balanced: both the compute work and the memory traffic must shrink",
+    "7": "close to the hardware limit: change the algorithm or use a tuned library",
+}
+
+
+def _first(v: dict[str, float], *names: str) -> float | None:
+    return next((v[name] for name in names if name in v), None)
+
+
+def _launch_checks(m: dict[str, Any]) -> list[str]:
+    """Triage decisions 0 and 1: values out of range, a grid or block too small for the GPU."""
+    checks = [
+        f"0: {key} {m[key]:.1f}% is outside 0-100%: check how the metrics were collected"
+        for key in _PEAK_PCTS
+        if key in m and not 0 <= m[key] <= _FULL_PCT
+    ]
+    waves = m.get("waves_per_sm")
+    if waves is not None and waves < 1:
+        checks.append(f"1: waves_per_sm {waves:.2f} < 1: grid too small to fill every SM once")
+    threads = m.get("threads_per_block")
+    if threads and threads % _WARP:
+        checks.append(f"1: {threads:.0f} threads per block is not a multiple of {_WARP}")
+    return checks
+
+
+def _issue_checks(
+    m: dict[str, Any], stalls: list[dict[str, Any]], limiter: str | None
+) -> list[str]:
+    """Triage decisions 2-4: issue starvation, a dominant stall, occupancy, the tensor pipe."""
+    checks = []
+    issue, tensor = m.get("issue_active_pct"), m.get("tensor_pipe_pct") or 0.0
+    if issue is not None and issue < _STARVED_ISSUE_PCT and tensor < _LATENCY_PCT:
+        checks.append(f"2: issue active {issue:.0f}% < {_STARVED_ISSUE_PCT}%: severe starvation")
+    if stalls and stalls[0]["share_pct"] > _DOMINANT_STALL_PCT:
+        checks.append(
+            f"3: {stalls[0]['reason']} is {stalls[0]['share_pct']:.0f}% of stall cycles "
+            f"(> ~{_DOMINANT_STALL_PCT}%): the stall to remove first"
+        )
+    theoretical = m.get("theoretical_occupancy_pct")
+    if limiter is not None and theoretical is not None and theoretical < _FULL_PCT:
+        checks.append(f"3: theoretical occupancy {theoretical:.0f}%, limited by {limiter}")
+    if tensor >= _LATENCY_PCT:
+        level = "the binding limit" if tensor >= _NEAR_LIMIT_PCT else "high pressure"
+        checks.append(f"4: tensor pipe {tensor:.0f}%: {level}")
+    return checks
+
+
+def _memory_checks(m: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Triage decision 5: the access-pattern checks that found something to fix, and notes.
+
+    Bytes per sector judges coalescing whatever the load width; without it (older ncu)
+    sectors per request only proves it above 16, the ideal for 128-bit loads.
+    """
+    checks: list[str] = []
+    notes: list[str] = []
+    per_sector, per_request = m.get("load_bytes_per_sector"), m.get("sectors_per_request")
+    if per_sector is not None:
+        if per_sector < _MIN_BYTES_PER_SECTOR:
+            checks.append(
+                f"5: global loads use {per_sector:.1f} of 32 bytes per sector "
+                f"(< ~{_MIN_BYTES_PER_SECTOR}): uncoalesced or strided"
+            )
+    elif per_request is not None and per_request > _SECTORS_PER_REQUEST_128BIT:
+        checks.append(
+            f"5: {per_request:.1f} sectors per global load request "
+            f"(> {_SECTORS_PER_REQUEST_128BIT}, the ideal even for 128-bit loads): uncoalesced"
+        )
+    elif per_request is not None and per_request > _SECTORS_PER_REQUEST_32BIT:
+        notes.append(
+            f"5: {per_request:.1f} sectors per global load request (> "
+            f"{_SECTORS_PER_REQUEST_32BIT}): uncoalesced if the loads are 32-bit; 8 is ideal "
+            "for 64-bit, 16 for 128-bit"
+        )
+    conflicts = m.get("bank_conflict_pct")
+    if conflicts is not None and conflicts > _MAX_BANK_CONFLICT_PCT:
+        checks.append(
+            f"5: bank conflicts are {conflicts:.0f}% of shared-memory wavefronts "
+            f"(> ~{_MAX_BANK_CONFLICT_PCT}%): pad or remap the shared index"
+        )
+    if m.get("local_sectors"):
+        checks.append(f"5: {m['local_sectors']:.0f} local-memory sectors: spills or a local array")
+    ratio = m.get("traffic_ratio")
+    if ratio is not None and ratio >= _MAX_OVER_IDEAL:
+        checks.append(
+            f"5: DRAM moved {ratio:.1f}x min_bytes (actual over ideal >= ~{_MAX_OVER_IDEAL}x): "
+            "tile order, L2 reuse or coalescing"
+        )
+    return checks, notes
+
+
+def _triage(m: dict[str, Any], stalls: list[dict[str, Any]], limiter: str | None) -> dict[str, Any]:
+    """Walk NVIDIA's Compute Triage Guide for one launch: its checks, thresholds and decision.
+
+    `decision` is where the guide sends the launch: 1 (grid too small) before anything else, then
+    3, 4, 5 or 4+5 from the SM-vs-memory split of decision 2, or 7 when either is at 80% or more
+    and decision 5 finds nothing to fix. Decision 6 (source lines) is profile(ncu_source=True).
+    """
+    checks = _launch_checks(m)
+    sm, mem = m.get("sm_throughput_pct"), m.get("memory_throughput_pct")
+    if sm is None or mem is None:
+        return {"decision": None, "checks": checks}
+    high = max(sm, mem)
+    occupancy = m.get("achieved_occupancy_pct")
+    if occupancy is not None and occupancy < _LOW_OCCUPANCY_PCT and high < _NEAR_LIMIT_PCT:
+        checks.append(
+            f"1: achieved occupancy {occupancy:.0f}% < {_LOW_OCCUPANCY_PCT}% (fine if tensor "
+            "cores dominate)"
+        )
+    if high < _LATENCY_PCT:
+        decision, regime = "3", f"both < {_LATENCY_PCT}%: latency-limited"
+    elif abs(sm - mem) < _BALANCED_POINTS:
+        decision, regime = "4+5", f"within {_BALANCED_POINTS} points: balanced"
+    else:
+        decision, regime = ("4", "compute-heavy") if sm > mem else ("5", "memory-heavy")
+    near = f", >= {_NEAR_LIMIT_PCT}%: near the limit" if high >= _NEAR_LIMIT_PCT else ""
+    checks.append(f"2: SM {sm:.0f}% vs memory {mem:.0f}%: {regime}{near}")
+    checks += _issue_checks(m, stalls, limiter)
+    fixes, notes = _memory_checks(m)
+    checks += fixes + notes
+    if high >= _NEAR_LIMIT_PCT and not fixes:
+        decision = "7"
+    if m.get("waves_per_sm", 1) < 1:
+        decision = "1"
+    return {"decision": decision, "next": _NEXT[decision], "checks": checks}
+
+
+def _top_stalls(v: dict[str, float]) -> list[dict[str, Any]]:
+    """Return the three largest warp stall reasons, in warps stalled per issued instruction."""
+    found = ((g[1], x) for name, x in v.items() if (g := _STALL.fullmatch(name)))
+    stalls = {reason: x for reason, x in found if reason not in _ISSUING}
+    total = sum(stalls.values())
+    return [
+        {"reason": reason, "warps_per_issue": round(x, 2), "share_pct": round(100 * x / total, 1)}
+        for reason, x in sorted(stalls.items(), key=lambda kv: -kv[1])[:3]
+        if total
+    ]
+
+
+def _limiter(v: dict[str, float]) -> str | None:
+    """Name the resource that caps resident blocks per SM: the lowest launch__occupancy_limit_*."""
+    limits = {
+        name.removeprefix("launch__occupancy_limit_"): x
+        for name, x in v.items()
+        if name.startswith("launch__occupancy_limit_")
+    }
+    if not limits:
+        return None
+    low = min(limits.values())
+    return f"{'/'.join(k for k, x in limits.items() if x == low)} ({low:.0f} blocks per SM)"
+
+
+def _raw_launch(r: dict[str, str], min_bytes: float | None) -> dict[str, Any]:
+    """One launch's row of the raw page: the Triage inputs, its top stalls and its decision."""
+    v = {name: x for name, cell in r.items() if (x := parsing.num(cell)) is not None}
+    m: dict[str, Any] = {key: v[name] for name, key in _RAW_METRICS.items() if name in v}
+    # The tensor pipes ncu collected for this GPU (tensor, its sub-pipes, tc): the busiest one.
+    tensor = [
+        x
+        for name, x in v.items()
+        if name.startswith(("sm__pipe_tensor", "sm__pipe_tc"))
+        and name.endswith("_cycles_active.avg.pct_of_peak_sustained_elapsed")
+    ]
+    if tensor:
+        m["tensor_pipe_pct"] = max(tensor)
+    if (requests := v.get("l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum", 0.0)) > 0:
+        sectors = v.get("l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum", 0.0)
+        m["sectors_per_request"] = round(sectors / requests, 2)
+    if (wavefronts := v.get("l1tex__data_pipe_lsu_wavefronts_mem_shared.sum", 0.0)) > 0:
+        conflicts = v.get("l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum", 0.0)
+        m["bank_conflict_pct"] = round(100 * conflicts / wavefronts, 1)
+    if any(name in v for name in _LOCAL):
+        m["local_sectors"] = sum(v.get(name, 0.0) for name in _LOCAL)
+    read = _first(v, "dram__bytes_read.sum", "dram__bytes_op_read.sum")
+    write = _first(v, "dram__bytes_write.sum", "dram__bytes_op_write.sum")
+    if read is not None and write is not None:
+        m.update(dram_bytes=read + write, dram_read_bytes=read, dram_write_bytes=write)
+        if min_bytes is not None and min_bytes > 0:
+            m["traffic_ratio"] = round((read + write) / min_bytes, 2)
+    top, limiter = _top_stalls(v), _limiter(v)
+    full = r.get("Kernel Name") or ""
+    k: dict[str, Any] = {
+        "id": r.get("ID") or r.get("﻿ID"),
+        "name": full[:160],
+        "short_name": short_kernel_name(full),
+        "block_size": r.get("Block Size"),
+        "grid_size": r.get("Grid Size"),
+        "device": r.get("Device"),
+        "cc": r.get("CC"),
+    }
+    if "gpu__time_duration.sum" in v:  # ns in base units
+        k["duration_us"] = round(v["gpu__time_duration.sum"] / 1e3, 4)
+    if "smsp__cycles_elapsed.avg.per_second" in v:  # Hz: the SM clock this launch ran at
+        k["sm_frequency_mhz"] = round(v["smsp__cycles_elapsed.avg.per_second"] / 1e6)
+    k.update(metrics=m, top_stalls=top, occupancy_limiter=limiter)
+    if (hint := _bound_hint(m)) is not None:
+        k["bound_hint"] = hint
+    k["triage"] = _triage(m, top, limiter)
+    return k
+
+
+def ncu_raw_kernels(raw_csv: str, n: int, min_bytes: float | None = None) -> dict[str, Any]:
+    """Parse ncu's raw page (exact metric names, base units) into Compute Triage results.
+
+    min_bytes, when the profiled command was a hotkernel target, gives traffic_ratio =
+    dram_bytes / min_bytes per launch; it means most when one call of the target is one kernel.
+    """
+    text = Path(raw_csv).read_text()
+    rows = _csv_table(text, "ID")
+    if rows is None:
+        return {
+            "error": "could not find the ncu details ('Metric Name') or raw ('ID') CSV header",
+            "head": text.splitlines()[:5],
+        }
+    launches = [_raw_launch(r, min_bytes) for r in rows if r.get("ID", "") or r.get("﻿ID", "")]
+    return {
+        "tool": "ncu",
+        "source": raw_csv,
+        "n_launches": len(launches),
+        "kernels": sorted(launches, key=lambda k: -(k.get("duration_us") or 0.0))[:n],
+    }
+
+
+_NOT_ISSUED = " (Not Issued)"
+
+
+def _stall_samples(r: dict[str, str]) -> float:
+    return parsing.num(r.get("Warp Stall Sampling (Not-issued Samples)")) or 0.0
+
+
+def _source_lines(p: Path) -> dict[str, str]:
+    """Map each SASS address to 'file:line source' from ncu's `--print-source cuda,sass` view."""
+    where: dict[str, str] = {}
+    if not p.exists():
+        return where
+    file = line = ""
+    for row in csv.reader(p.read_text().splitlines()):
+        match row:
+            case ["File Path", path, *_]:
+                file = Path(path).name
+            case ["Line No", *_]:
+                continue
+            case [number, source, _, *_] if number:
+                line = f"{file}:{number} {source.strip()}"[:160]
+            case [_, _, address, *_] if address not in ("-", "..."):
+                where[address] = line
+    return where
+
+
+def _hot(r: dict[str, str], total: float, where: dict[str, str]) -> dict[str, Any]:
+    samples = _stall_samples(r)
+    reasons = {
+        c.removeprefix("stall_").removesuffix(_NOT_ISSUED): parsing.num(x) or 0.0
+        for c, x in r.items()
+        if c.startswith("stall_") and c.endswith(_NOT_ISSUED)
+    }
+    for issuing in _ISSUING:
+        reasons.pop(issuing, None)
+    address = r.get("Address") or ""
+    item: dict[str, Any] = {
+        "address": address,
+        "sass": (r.get("Source") or "").strip(),
+        "stall_samples": round(samples),
+        "share_pct": round(100 * samples / total, 1),
+    }
+    reason = max(reasons, key=reasons.__getitem__, default=None)
+    if reason is not None and reasons[reason]:
+        item.update(top_stall=reason, top_stall_pct=round(100 * reasons[reason] / samples))
+    if address in where:
+        item["line"] = where[address]
+    return item
+
+
+def hot_instructions(sass_csv: str, lines_csv: str, n: int = 10) -> list[dict[str, Any]]:
+    """Return the n SASS instructions of each profiled kernel with the most stall samples.
+
+    sass_csv is `ncu --import <rep> --csv --page source --print-source sass` (Nsight Compute
+    2025.3.1: per launch a 'Kernel Name' row, then a header 'Address,Source,Warp Stall Sampling
+    (All Samples),Warp Stall Sampling (Not-issued Samples),...,stall_<reason> (Not Issued),...');
+    the first launch of each kernel counts. lines_csv is the same page with `--print-source
+    cuda,sass` ('File Path', 'Function Name', then 'Line No,Source,Address,Source,...' with each
+    source line followed by its SASS rows), read only to name each instruction's source line.
+    Stall samples are the not-issued ones; top_stall is the largest stall_* reason among them.
+    """
+    where = _source_lines(Path(lines_csv))
+    kernels: dict[str, list[dict[str, str]]] = {}
+    rows: list[dict[str, str]] | None = None
+    header: list[str] = []
+    for row in csv.reader(Path(sass_csv).read_text().splitlines()):
+        if row[:1] == ["Kernel Name"] and len(row) > 1:
+            rows = None if row[1] in kernels else kernels.setdefault(row[1], [])
+        elif row[:1] == ["Address"]:
+            header = row
+        elif rows is not None and header and row:
+            rows.append(dict(zip(header, row, strict=False)))
+    out = []
+    for name, launch in kernels.items():
+        total = sum(_stall_samples(r) for r in launch)
+        hot = [r for r in sorted(launch, key=_stall_samples, reverse=True)[:n] if _stall_samples(r)]
+        out.append(
+            {
+                "kernel": short_kernel_name(name),
+                "stall_samples": round(total),
+                "instructions": [_hot(r, total, where) for r in hot],
+            }
+        )
+    return out
+
+
 def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict[str, Any]:
     """Read a saved profile CSV (from profile()) and return the n heaviest kernels.
 
     tool='nsys': cuda_gpu_kern_sum CSV -> share of GPU time, calls, avg/med/min/max/std ns.
-    tool='ncu': details CSV -> per-launch duration, achieved occupancy, DRAM / SM throughput %,
-    registers per thread, and a memory/compute/latency hint.
+    tool='ncu': a details CSV (profile's default) -> per-launch duration, occupancy, DRAM / SM
+    throughput %, registers per thread, a bound_hint and ncu's rule hints; a raw CSV
+    (ncu_triage) -> the same launch fields plus top stalls, issue active, DRAM bytes, L2 hit
+    rate, sectors per request, bank conflicts, local sectors, tensor pipe, occupancy limiter
+    and the Compute Triage decision (traffic_ratio needs profile(), which knows min_bytes).
     """
     p = Path(summary_csv)
     if not p.exists():
@@ -225,5 +632,7 @@ def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict[str, 
     if tool == "nsys":
         return _top_kernels_nsys(p, n)
     if tool == "ncu":
-        return _top_kernels_ncu(p, n)
+        if "Metric Name" in p.read_text():
+            return _top_kernels_ncu(p, n)
+        return ncu_raw_kernels(summary_csv, n)
     return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}
