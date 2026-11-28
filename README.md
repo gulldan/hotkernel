@@ -179,6 +179,24 @@ LLMs writing CUDA kernels have a credibility problem: the AI CUDA Engineer claim
 - **Roofline estimates.** `roofline()` detects the device. Known cards (5090, 4090, 3090, H100) use their spec sheets; any other card gets bandwidth and FP32 from the CUDA driver's attributes. Run `calibrate` (or `hotkernel calibrate`) once per device: it measures the copy bandwidth and GEMM peaks that `roofline` and `analyze_model` report as `*_measured`, and `sources` says where each number came from. For an offline calculation, pass `arch="sm_121"` and optionally the device's `peak_tflops` for the chosen dtype and its `mem_gbs`; the same SM can have different peaks on different GPU models. The workload's `ROOFLINE` dictionary accepts the same rates.
 - **Linux only.** Windows and WSL2 are not supported. `nsys` and `ncu` come from NVIDIA's CUDA apt repo; extracting their .deb packages with `dpkg-deb -x` under `~/opt/nvidia` needs no sudo, and the server finds them there. Triton wheels bundle `cuobjdump` and `nvdisasm`, so reading SASS needs no CUDA toolkit. `ncu` needs GPU performance-counter access once: `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/`, then reboot, or run `ncu` as root.
 
+## Code layout
+
+`src/hotkernel/` is cut by domain, and each MCP tool lives in its domain's folder:
+
+| Folder | What it holds |
+|--------|---------------|
+| `server.py`, `cli.py` | The interfaces: the MCP server that registers the tools (`hotkernel.server:mcp`) and the `hotkernel` command |
+| `runtime/` | Running commands, the GPU lock (`HOTKERNEL_LOCK`), finding the interpreter with torch, finding nsys, ncu, cuobjdump and trtexec |
+| `workers/` | Scripts that run in the interpreter with torch, started by path: the torch.profiler and calibration worker, and the script runner `profile` uses |
+| `device/` | `gpu_info`, `calibrate`: nvidia-smi, driver rates, spec sheets, tensor-core types per architecture, the calibration cache |
+| `roofline/` | `roofline`: floors, bound and attainable time, per precision |
+| `measurement/` | `bench`, `verify`, `record`: the verdict rules, `results/` logs and `LEADERBOARD.md` |
+| `profiling/` | `torch_trace`, `profile`, `top_kernels`, `memory_transfers`, `disasm` |
+| `targets/` | `new_target` and `templates/contract.py`, the contract every target vendors |
+| `hub/`, `models/`, `tensorrt/` | `compare_hub`, `analyze_model`, `profile_tensorrt` |
+
+Imports go one way: the interfaces import the domains, the domains import `runtime/`, and nothing imports `server.py` or `cli.py`. The tests in `tests/` follow the same split.
+
 ## License
 
 Apache-2.0.
