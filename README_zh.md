@@ -6,11 +6,10 @@
 
 一个 MCP server：让你的编程 agent 能读 Nsight 和 SASS，给它一套它没法作弊的"验证并记录"协议，再配一个它能在你桌上那张显卡上自己跑的 kernel 速通循环。
 
-[![PyPI](https://img.shields.io/pypi/v/hotkernel)](https://pypi.org/project/hotkernel/)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/xinhuagu/hotkernel/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
 ![MCP](https://img.shields.io/badge/MCP-Claude%20Code%20·%20Codex%20·%20any%20MCP%20client-black)
 
-[English](https://github.com/xinhuagu/hotkernel/blob/main/README.md) | 中文
+[English](./README.md) | 中文
 
 </div>
 
@@ -18,29 +17,29 @@
 
 **五个目标，五次 agent 自主运行，一张 RTX 5090：rmsnorm 比 PyTorch 朴素实现快 3.2 倍，softmax 比 `torch.softmax` 快 1.2 倍，gemv 与 cuBLAS 持平。agent 保留下来的每个 kernel 都跑到了这张卡实测流式带宽的 95% 到 105%。库函数本来就贴近天花板的地方（cuDNN 解码注意力、tinygemm 的 int4 矩阵向量乘），agent 什么也没找到，自己停了下来，排行榜如实记着。**¹
 
-> ¹ 每个区间来自对 agent 最终 kernel 的三次独立 `verify()`，每次与基线交替各跑 7 次，一张 RTX 5090，575 W，WSL2。加速比只相对 `examples/` 里的基线脚本：rmsnorm 是 PyTorch 朴素实现，softmax 是 `torch.softmax`，gemv 是 `torch.mv`（cuBLAS）。"实测流式带宽"是同一张卡、同一计时器下的显存拷贝速度，1501 GB/s（规格 1792 GB/s 的 84%），见[标定](https://github.com/xinhuagu/hotkernel/blob/main/docs/platform-matrix.md)。每个数字的原始日志都在 [`results/`](https://github.com/xinhuagu/hotkernel/tree/main/results)。
+> ¹ 每个区间来自对 agent 最终 kernel 的三次独立 `verify()`，每次与基线交替各跑 7 次，一张 RTX 5090，575 W，WSL2。加速比只相对 `examples/` 里的基线脚本：rmsnorm 是 PyTorch 朴素实现，softmax 是 `torch.softmax`，gemv 是 `torch.mv`（cuBLAS）。"实测流式带宽"是同一张卡、同一计时器下的显存拷贝速度，1501 GB/s（规格 1792 GB/s 的 84%），见[标定](./docs/platform-matrix.md)。每个数字的原始日志都在 [`results/`](./results)。
 
-![hotkernel：agent 剖析、改写并验证一个 softmax kernel](https://raw.githubusercontent.com/xinhuagu/hotkernel/main/docs/images/demo.gif)
+![hotkernel：agent 剖析、改写并验证一个 softmax kernel](./docs/images/demo.gif)
 
-<sub>真实运行的回放，由运行日志渲染：[`results/softmax/agent-run-20261014-200625`](https://github.com/xinhuagu/hotkernel/tree/main/results/softmax/agent-run-20261014-200625)。画面里的 1.22 倍是在计时协议 2 下测的；同一个 kernel 在协议 3 下重测为 1.17 到 1.21 倍。</sub>
+<sub>真实运行的回放，由运行日志渲染：[`results/softmax/agent-run-20261014-200625`](./results/softmax/agent-run-20261014-200625)。画面里的 1.22 倍是在计时协议 2 下测的；同一个 kernel 在协议 3 下重测为 1.17 到 1.21 倍。</sub>
 
 ## 安装
 
 Claude Code 一条命令（Claude Code 2.1.275 及以上）：把本仓库加为插件市场并装上插件，插件 = MCP server + kernel-speedrun skill。
 
 ```bash
-claude plugin install hotkernel --marketplace xinhuagu/hotkernel
+claude plugin install hotkernel --marketplace gulldan/hotkernel
 ```
 
-在会话里等价于先 `/plugin marketplace add xinhuagu/hotkernel` 再 `/plugin install hotkernel@hotkernel`。插件只有一个选项：装了你 PyTorch 和 Triton 的那个 Python。用 `/plugin configure hotkernel@hotkernel` 设置，或者安装时直接给：`claude plugin install hotkernel@hotkernel --config hotkernel_python=$HOME/venvs/mytorch/bin/python`。留空时 hotkernel 用 PATH 上第一个能 `import torch` 的 `python`，一个都没有就明确报错。server 本身不依赖 torch，以 `uvx hotkernel` 运行。
+在会话里等价于先 `/plugin marketplace add gulldan/hotkernel` 再 `/plugin install hotkernel@hotkernel`。插件只有一个选项：装了你 PyTorch 和 Triton 的那个 Python。用 `/plugin configure hotkernel@hotkernel` 设置，或者安装时直接给：`claude plugin install hotkernel@hotkernel --config hotkernel_python=$HOME/venvs/mytorch/bin/python`。留空时 hotkernel 用 PATH 上第一个能 `import torch` 的 `python`，一个都没有就明确报错。server 本身不依赖 torch，以 `uvx --from git+https://github.com/gulldan/hotkernel.git@main hotkernel` 运行。
 
 Codex 和其他 MCP 客户端（Cursor、DSH）仍按普通 MCP 方式配置：
 
 ```bash
-codex mcp add --env HOTKERNEL_PYTHON=$HOME/venvs/mytorch/bin/python hotkernel -- uvx hotkernel
+codex mcp add --env HOTKERNEL_PYTHON=$HOME/venvs/mytorch/bin/python hotkernel -- uvx --from git+https://github.com/gulldan/hotkernel.git@main hotkernel
 ```
 
-或者在客户端的 MCP 配置里写 `{"command": "uvx", "args": ["hotkernel"], "env": {"HOTKERNEL_PYTHON": "..."}}`，再把 [`skills/kernel-speedrun/`](https://github.com/xinhuagu/hotkernel/tree/main/skills/kernel-speedrun) 复制到 agent 的 skills 目录。不装插件的 Claude Code 也一样：`claude mcp add -e HOTKERNEL_PYTHON=... hotkernel -- uvx hotkernel`。
+或者在客户端的 MCP 配置里写 `{"command": "uvx", "args": ["--from", "git+https://github.com/gulldan/hotkernel.git@main", "hotkernel"], "env": {"HOTKERNEL_PYTHON": "..."}}`，再把 [`skills/kernel-speedrun/`](./skills/kernel-speedrun) 复制到 agent 的 skills 目录。不装插件的 Claude Code 也一样：`claude mcp add -e HOTKERNEL_PYTHON=... hotkernel -- uvx --from git+https://github.com/gulldan/hotkernel.git@main hotkernel`。
 
 ## 对准你自己的 kernel
 
@@ -68,7 +67,7 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 >
 > ³ 没赢的行没有做复现，区间来自 agent 自己的 `verify()` 调用。这两个目标的基线是把这张卡上能跑的所有库函数路径都测一遍后选出来的，选择过程记在 `results/<目标>/baseline_choice.json`。
 
-[LEADERBOARD.md](https://github.com/xinhuagu/hotkernel/blob/main/LEADERBOARD.md) 上的每一行都由 `record()` 写入，包括没赢的运行，以及一个被 `verify()` 判为 `incorrect` 的故意写错的候选。每次 agent 运行的完整对话记录在 `results/<目标>/agent-run-*/`。
+[LEADERBOARD.md](./LEADERBOARD.md) 上的每一行都由 `record()` 写入，包括没赢的运行，以及一个被 `verify()` 判为 `incorrect` 的故意写错的候选。每次 agent 运行的完整对话记录在 `results/<目标>/agent-run-*/`。
 
 ## agent 拿到的工具
 
@@ -98,7 +97,7 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 
 ## 循环
 
-[`skills/kernel-speedrun/SKILL.md`](https://github.com/xinhuagu/hotkernel/blob/main/skills/kernel-speedrun/SKILL.md) 就是全部方法：
+[`skills/kernel-speedrun/SKILL.md`](./skills/kernel-speedrun/SKILL.md) 就是全部方法：
 
 1. `bench` 基线，这是要打败的数字。
 2. `torch_trace` 或 `profile` 找到真正占大头的 kernel。
@@ -121,7 +120,7 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 ## 平台
 
 - **需要 NVIDIA 显卡。** 参考卡 RTX 5090（sm_120）。roofline 表覆盖 5090、4090、3090 和 H100，每行附来源；在 `src/hotkernel/gpus.py` 里加你的卡。
-- **WSL2 是参考平台。** 九个工具全部在 RTX 5090、WSL2 Ubuntu 24.04、驱动 617.42 上验证过：`nsys` 2026.1.3 和 `ncu` 2026.2.1 从 NVIDIA 的 apt 源解包到用户目录（不需要 sudo），`cuobjdump` 和 `nvdisasm` 直接来自 Triton 的 wheel（不需要装 CUDA toolkit）。`ncu` 需要一次性开放 GPU 性能计数器权限（NVIDIA 控制面板，开发者设置）。版本、命令和原始输出见 [`docs/platform-matrix.md`](https://github.com/xinhuagu/hotkernel/blob/main/docs/platform-matrix.md)。
+- **WSL2 是参考平台。** 九个工具全部在 RTX 5090、WSL2 Ubuntu 24.04、驱动 617.42 上验证过：`nsys` 2026.1.3 和 `ncu` 2026.2.1 从 NVIDIA 的 apt 源解包到用户目录（不需要 sudo），`cuobjdump` 和 `nvdisasm` 直接来自 Triton 的 wheel（不需要装 CUDA toolkit）。`ncu` 需要一次性开放 GPU 性能计数器权限（NVIDIA 控制面板，开发者设置）。版本、命令和原始输出见 [`docs/platform-matrix.md`](./docs/platform-matrix.md)。
 - **原生 Windows：** server 能跑（纯 Python）。如果你的 torch 在 WSL2 里，通过 `wsl.exe` 启动 server；平台矩阵里有完整的 `claude mcp add` 命令。
 - **RTX 50 系上的 Triton：** FlashAttention 2/3/4 在 sm_120 上都跑不了，这正是手调 Triton kernel 在这些卡上重要的原因。
 

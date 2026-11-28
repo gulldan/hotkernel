@@ -71,7 +71,8 @@ _DEFAULT_TIMEOUT = 600
 
 _PYTHON_HELP = (
     "Set HOTKERNEL_PYTHON to the interpreter that has your PyTorch (and Triton), for example "
-    "~/venvs/mytorch/bin/python: `claude mcp add -e HOTKERNEL_PYTHON=... hotkernel -- uvx hotkernel`, "
+    "~/venvs/mytorch/bin/python. Start the MCP server with "
+    "`uv run --project /path/to/hotkernel hotkernel` from a checkout, "
     "or for the Claude Code plugin the 'Python with your PyTorch' option "
     "(`claude plugin configure hotkernel@hotkernel`), or an env entry in any other MCP client's "
     "config. hotkernel itself stays torch-free."
@@ -1169,8 +1170,7 @@ def new_target(target: str, from_: str, shape: str, dtype: str = "bf16",
 
 
 def main() -> None:
-    """`hotkernel` starts the MCP server over stdio (what `uvx hotkernel` in an MCP config
-    runs); `hotkernel new ...` scaffolds a target; `hotkernel --version` prints the version."""
+    """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
     argv = sys.argv[1:]
     if argv and argv[0] == "new":
         from .newtarget import main as new_main
