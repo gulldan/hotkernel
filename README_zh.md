@@ -13,7 +13,7 @@ hotkernel 是一个 MCP server 加一个 skill（`kernel-speedrun`），给 Clau
 1. **分析模型。** `analyze_model` 运行你的脚本，报告 p50/p95 延迟、峰值显存、CPU 和 GPU 热点、最耗时的 kernel 和算子、已剖析算子的计算下限，以及可以替换某个算子的 Hugging Face kernel。`--try-compile` 额外对比 `torch.compile`。TensorRT 引擎用 `profile_tensorrt` 做同样的事。
 2. **隔离一个热点算子。** `new_target` 把任意 PyTorch 函数变成一个目标：固定的基线、要修改的候选，以及两者共同导入的契约。对 `silu_and_mul` 和 `rmsnorm`，`compare_hub` 先试现成的 Hub kernel。
 3. **了解这块 GPU。** `gpu_info` 给出架构、tensor core 支持的类型，以及 tile 必须满足的上限。`calibrate` 用 SM 上的 kernel 实测读、写和拷贝带宽，并按类型实测库 GEMM 峰值，`roofline` 把它们作为规格表之外更现实的参考：一次调用读和写的字节各按自己的实测速率计算。这是参考值，不是硬性下限：调得好的 kernel 可以超过它。
-4. **观察。** `torch_trace` 或 `profile`（nsys、ncu）找出占主导的 kernel。`roofline` 判断它受带宽还是算力限制，它的 `precisions` 显示改用 fp8、int8 或 nvfp4 能赢多少。`disasm` 读 SASS：跑的是哪些 tensor core 指令，寄存器有没有溢出。
+4. **按 NVIDIA 的顺序观察。** `torch_trace` 或 `profile`（nsys）找出占主导的 kernel。先确认数字可信（`gpu_state`、`launch_bound`），再看 grid 能否占满 GPU（`waves_per_sm`）。然后用 `roofline` 和 `profile` 里 ncu 的分诊（`triage.decision`、最主要的 warp 停顿原因）找出唯一的瓶颈。受访存限制的 kernel 依次看合并访问、在途字节数、L2 复用和 tile 遍历顺序，最后是融合；受算力限制的依次看最忙的流水线、tile 大小和流水级数，最后是 persistent 或 stream-K，以及在基线容差内降低精度（`precisions`）。只有 warp 发射不足时才调 occupancy。`disasm` 读 SASS：tensor core 类型、拷贝、local memory。每次保留改动后都要重新观察：瓶颈会转移。
 5. **只改一处**候选代码。
 6. **验证。** `verify` 交替运行基线和候选，给出 `faster`、`slower`、`inconclusive`、`incorrect` 或 `invalid`。
 7. **保留或回滚。** `record` 记录每一次结果，并说明它是否超过目前最好的版本；保留的改动还要再复现两次。连续三次改动都没超过最好版本，或最好版本已经在实测参考值的 10% 以内时，循环停止。然后把胜出的版本放回模型，再分析一次。
@@ -63,15 +63,15 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 | `compare_hub` | `hotkernel hub` | 针对你的基线，核对并计时固定版本的 Hugging Face `silu_and_mul` 和 `rmsnorm` kernel |
 | `new_target` | `hotkernel new` | 从任意 PyTorch 函数生成基线、候选和契约 |
 | `gpu_info` | | 架构、tensor core 类型、共享内存、寄存器和线程上限、L2 |
-| `calibrate` | `hotkernel calibrate` | 实测这块 GPU 的读、写、拷贝带宽和 torch 能跑的每种类型的 GEMM 峰值，并缓存 |
+| `calibrate` | `hotkernel calibrate` | 实测这块 GPU 的读、写、拷贝带宽和 torch 能跑的每种类型的 GEMM 峰值，附带测量期间的 GPU 状态，并缓存 |
 | `roofline` | | 给定 flops 和 bytes 时的瓶颈和可达时间；`precisions` 对每种 tensor core 类型重复计算 |
-| `bench` | | 把目标跑 n 次：均值、标准差、最小值、实测 TFLOPS 和 GB/s，以及 GPU 是否降频 |
+| `bench` | | 把目标跑 n 次：均值、标准差、最小值、实测 TFLOPS、有效 GB/s 及其占实测带宽的比例，以及 GPU 状态（是否降频、其他进程） |
 | `torch_trace` | | 用 `torch.profiler` 按设备时间列出最耗时的 CUDA kernel 和算子 |
-| `profile` | | 在 Nsight Systems 或 Nsight Compute 下运行命令并解析结果 |
+| `profile` | | 在 Nsight Systems 或 Nsight Compute 下运行命令并解析结果。nsys：也列出 CUDA Graph 里的 kernel，并单独给出计时循环（`timed`）。ncu：`ncu_triage` 给出每个 kernel 的 warp 停顿、访存检查和 NVIDIA 的分诊结论，`ncu_source` 给出最热的 SASS 指令 |
 | `top_kernels` | | 重读已保存的 nsys 或 ncu CSV |
 | `memory_transfers` | `hotkernel transfers` | 从 nsys SQLite 导出里按 GPU 和方向统计 CUDA 拷贝量和耗时 |
-| `disasm` | | 二进制文件，或 Triton、CuTe DSL、TileLang、cuTile、torch 扩展缓存里某个 kernel 的 PTX 或 SASS；`sass_summary` 列出 tensor core 类型、TMA 与 cp.async 的使用、访存宽度、local memory 和每个 kernel 的资源 |
-| `verify` | | 交替运行基线和候选：加速比和裁决 |
+| `disasm` | | 二进制文件，或 Triton、CuTe DSL、TileLang、cuTile、torch 扩展缓存里某个 kernel 的 PTX 或 SASS；`sass_summary` 列出 tensor core 类型、TMA 与 cp.async 的使用、访存宽度、local memory、每个 kernel 的资源和指令最多的源码行 |
+| `verify` | | 交替运行基线和候选：加速比和裁决、每一侧的 `launch_bound` 和有效 GB/s，以及 GPU 状态；出现 `stream_escape` 时返回 `invalid` |
 | `record` | | 把结果写到 `results/<target>/`，重建 `LEADERBOARD.md`，并说明是否保留这次改动 |
 
 ## 为什么这些数字可信
