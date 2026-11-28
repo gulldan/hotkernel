@@ -263,9 +263,9 @@ def gpu_info() -> dict:
         name = row[0].strip()
         spec = gpus.lookup(name)
         gpus_out.append({
-            "name": name, "driver": row[1].strip(), "memory_mib": float(row[2]),
-            "power_limit_w": float(row[3]) if row[3].strip() not in ("", "[N/A]") else None,
-            "compute_cap": row[4].strip(), "max_sm_clock_mhz": float(row[5]),
+            "name": name, "driver": row[1].strip(), "memory_mib": _num(row[2]),
+            "power_limit_w": _num(row[3]),
+            "compute_cap": row[4].strip(), "max_sm_clock_mhz": _num(row[5]),
             "roofline_entry": spec.as_dict() if spec else None,
         })
     return {"gpus": gpus_out, "platform": sys.platform,
@@ -1278,76 +1278,53 @@ def new_target(target: str, from_: str, shape: str, dtype: str = "bf16",
 
 def main() -> None:
     """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
+    import argparse
+
     argv = sys.argv[1:]
-    if argv and argv[0] == "new":
+    if argv[:1] == ["new"]:
         from .newtarget import main as new_main
         sys.exit(new_main(argv[1:]))
-    if argv and argv[0] == "hub":
-        import argparse
+    parser = argparse.ArgumentParser(prog="hotkernel",
+                                     description="With no command, start the MCP server (stdio).")
+    parser.add_argument("-V", "--version", action="version", version=f"hotkernel {__version__}")
+    commands = parser.add_subparsers(metavar="command")
+    commands.add_parser("new", help="Scaffold a target from your function (see hotkernel new -h).")
 
-        parser = argparse.ArgumentParser(
-            prog="hotkernel hub", description="Compare pinned Hub kernels with a HotKernel target."
-        )
-        parser.add_argument("baseline")
-        parser.add_argument("--operation", help="Defaults to the name of the baseline target.")
-        parser.add_argument("-n", type=int, default=5, help="Number of measured pairs per candidate.")
-        parser.add_argument("--warmup", type=int, default=1, help="Warmup pairs per candidate.")
-        options = parser.parse_args(argv[1:])
-        result = compare_hub(options.baseline, options.operation, options.n, options.warmup)
-        print(json.dumps(result, indent=2))
-        sys.exit(1 if "error" in result or result["status"] == "unavailable" else 0)
-    if argv and argv[0] == "analyze":
-        import argparse
+    def command(name: str, tool, text: str) -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, help=text, description=text)
+        sub.set_defaults(tool=tool)
+        return sub
 
-        parser = argparse.ArgumentParser(
-            prog="hotkernel analyze", description="Measure and profile a warmed PyTorch model.",
-        )
-        parser.add_argument("script", help="Python file exporting prepare_profile().")
-        parser.add_argument("-n", type=int, default=20, help="Number of measured calls.")
-        parser.add_argument("--top", type=int, default=10, help="Rows per profile table.")
-        parser.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
-        options = parser.parse_args(argv[1:])
-        result = analyze_model(options.script, options.n, options.top, options.try_compile)
-        print(json.dumps(result, indent=2))
-        sys.exit(int("error" in result))
-    if argv and argv[0] == "tensorrt":
-        import argparse
-
-        parser = argparse.ArgumentParser(prog="hotkernel tensorrt",
-                                         description="Profile an engine or read trtexec exports.")
-        parser.add_argument("engine", nargs="?", default="")
-        parser.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")
-        parser.add_argument("--load-inputs", default="", help="trtexec input files, e.g. input:pixels.bin")
-        parser.add_argument("-n", type=int, default=40, help="Minimum number of timed inferences")
-        parser.add_argument("--top", type=int, default=10)
-        parser.add_argument("--times", dest="times_file", default="", help="Saved --exportTimes JSON")
-        parser.add_argument("--layers", dest="layers_file", default="", help="Saved --exportProfile JSON")
-        parser.add_argument("--out-dir", default="results/profiles")
-        result = profile_tensorrt(**vars(parser.parse_args(argv[1:])))
-        print(json.dumps(result, indent=2))
-        sys.exit(int("error" in result))
-    if argv and argv[0] == "transfers":
-        import argparse
-
-        parser = argparse.ArgumentParser(prog="hotkernel transfers",
-                                         description="Read CUDA copy volumes and times by direction.")
-        parser.add_argument("sqlite_file", help="Nsight Systems SQLite export")
-        result = memory_transfers(parser.parse_args(argv[1:]).sqlite_file)
-        print(json.dumps(result, indent=2))
-        sys.exit(int("error" in result))
-    if argv and argv[0] in ("--version", "-V"):
-        print(f"hotkernel {__version__}")
+    hub = command("hub", compare_hub, "Compare pinned Hub kernels with a HotKernel target.")
+    hub.add_argument("baseline")
+    hub.add_argument("--operation", help="Defaults to the name of the baseline target.")
+    hub.add_argument("-n", type=int, default=5, help="Number of measured pairs per candidate.")
+    hub.add_argument("--warmup", type=int, default=1, help="Warmup pairs per candidate.")
+    analyze = command("analyze", analyze_model, "Measure and profile a warmed PyTorch model.")
+    analyze.add_argument("script", help="Python file exporting prepare_profile().")
+    analyze.add_argument("-n", type=int, default=20, help="Number of measured calls.")
+    analyze.add_argument("--top", type=int, default=10, help="Rows per profile table.")
+    analyze.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
+    trt = command("tensorrt", profile_tensorrt, "Profile an engine or read trtexec exports.")
+    trt.add_argument("engine", nargs="?", default="")
+    trt.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")
+    trt.add_argument("--load-inputs", default="", help="trtexec input files, e.g. input:pixels.bin")
+    trt.add_argument("-n", type=int, default=40, help="Minimum number of timed inferences")
+    trt.add_argument("--top", type=int, default=10)
+    trt.add_argument("--times", dest="times_file", default="", help="Saved --exportTimes JSON")
+    trt.add_argument("--layers", dest="layers_file", default="", help="Saved --exportProfile JSON")
+    trt.add_argument("--out-dir", default="results/profiles")
+    transfers = command("transfers", memory_transfers,
+                        "Read CUDA copy volumes and times by direction.")
+    transfers.add_argument("sqlite_file", help="Nsight Systems SQLite export")
+    options = vars(parser.parse_args(argv))
+    tool = options.pop("tool", None)
+    if tool is None:
+        _mcp_server().run()
         return
-    if argv and argv[0] in ("-h", "--help"):
-        print("usage: hotkernel            start the MCP server (stdio)\n"
-              "       hotkernel new ...    scaffold a target from your function (see `hotkernel new -h`)\n"
-              "       hotkernel hub ...    compare ready Hub kernels (see hotkernel hub -h)\n"
-              "       hotkernel analyze ... profile a PyTorch model (see hotkernel analyze -h)\n"
-              "       hotkernel tensorrt ... profile a TensorRT engine or read saved timings\n"
-              "       hotkernel transfers ... read CUDA memory transfers from an Nsight SQLite export\n"
-              "       hotkernel --version")
-        return
-    _mcp_server().run()
+    result = tool(**options)
+    print(json.dumps(result, indent=2))
+    sys.exit(int("error" in result or result.get("status") == "unavailable"))
 
 
 if __name__ == "__main__":
