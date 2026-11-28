@@ -149,6 +149,7 @@ Every row on [LEADERBOARD.md](./LEADERBOARD.md) was written by `record()`, inclu
 |---|---|---|
 | `gpu_info` | card, driver, memory, power limit, compute capability | `nvidia-smi` |
 | `roofline` | ridge point for this card; memory- or compute-bound verdict and attainable time for a kernel given flops and bytes, against the spec sheet or the measured bandwidth | nothing |
+| `calibrate` | measure this card's streaming copy bandwidth and GEMM TFLOPS (bf16, fp16, fp32, fp8) under the repo's timer and cache them for `roofline` | your torch |
 | `torch_trace` | top CUDA kernels of a script by device time, via `torch.profiler` | your torch |
 | `profile` | run a command under Nsight Systems or Nsight Compute, parsed | `nsys` / `ncu` |
 | `memory_transfers` | read CUDA copy volumes and durations from an Nsight Systems SQLite export | nothing |
@@ -189,7 +190,7 @@ LLMs writing CUDA kernels have a credibility problem: the AI CUDA Engineer claim
 ## Platforms
 
 - **CUDA architecture.** PyTorch and Triton target the active CUDA device. `gpu_info()` reports its compute capability as an SM target, such as `sm_89` or `sm_121`. Profiling and timing work with devices outside the roofline table when the installed workload libraries support their architecture.
-- **Roofline estimates.** `roofline()` detects the device. For an offline calculation, pass `arch="sm_121"` and optionally the device's `peak_tflops` for the chosen dtype and its `mem_gbs`. The same SM can have different peaks on different GPU models. A local `measured_mem_gbs` and the byte count are enough for `memory_floor_ms_measured`. The baseline selection scripts accept that rate as `--measured-mem-gbs`. The workload's `ROOFLINE` dictionary accepts the same rates.
+- **Roofline estimates.** `roofline()` detects the device. Known cards (5090, 4090, 3090, H100) use their spec sheets; any other card gets bandwidth and FP32 from the CUDA driver's attributes. Run `calibrate` (or `hotkernel calibrate`) once per device: it measures the copy bandwidth and GEMM peaks that `roofline` and `analyze_model` report as `*_measured`, and `sources` says where each number came from. For an offline calculation, pass `arch="sm_121"` and optionally the device's `peak_tflops` for the chosen dtype and its `mem_gbs`; the same SM can have different peaks on different GPU models. The baseline selection scripts accept a measured rate as `--measured-mem-gbs`, and the workload's `ROOFLINE` dictionary accepts the same rates.
 - **WSL2 is the reference platform.** All nine tools are verified on an RTX 5090 under WSL2 Ubuntu 24.04, driver 617.42: `nsys` 2026.1.3 and `ncu` 2026.2.1 extracted into user space from NVIDIA's apt repo (no sudo), `cuobjdump` and `nvdisasm` straight from the Triton wheel (no CUDA toolkit needed). `ncu` needs the GPU performance-counter permission once (NVIDIA Control Panel, Developer settings). Versions, commands and raw outputs: [`docs/platform-matrix.md`](./docs/platform-matrix.md).
 - **Native Windows:** the server runs (pure Python). If your torch lives in WSL2, start the server through `wsl.exe`; the platform matrix has the exact `claude mcp add` line.
 - **Kernel backends.** The decode attention and int4 GEMV baseline selection scripts probe and time the implementations available for the chosen device, input shape and installed libraries.

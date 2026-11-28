@@ -151,6 +151,31 @@ def test_roofline_rtx5090_rmsnorm_is_memory_bound() -> None:
     assert rm["attainable_ms_measured"] > rm["attainable_ms"]
 
 
+# Driver attributes of reference boards as deviceQuery prints them: SMs, GPU max clock (MHz),
+# memory clock (MHz), memory bus width (bits).
+#   rtx5090 https://forums.developer.nvidia.com/t/looking-for-a-linux-desktop-and-rtx5090/330730
+#   rtx4090 https://gist.github.com/johnshaughnessy/25e3e7220350ad7b166e131c8418c095
+#   rtx3090 https://forums.developer.nvidia.com/t/why-the-performance-of-tf32-tensor-core-is-poor/261150
+#   h100sxm https://icc-usa.com/blog/hgx-8x-h100-benchmarks
+_REFERENCE_ATTRIBUTES = {
+    "rtx5090": ("sm_120", 170, 2407, 14001, 512),
+    "rtx4090": ("sm_89", 128, 2520, 10501, 384),
+    "rtx3090": ("sm_86", 82, 1695, 9751, 384),
+    "h100sxm": ("sm_90", 132, 1980, 2619, 5120),
+}
+
+
+@pytest.mark.parametrize("key", sorted(_REFERENCE_ATTRIBUTES))
+def test_derived_peaks_match_spec_sheets(key: str) -> None:
+    sm, sms, clock, memory_clock, bus = _REFERENCE_ATTRIBUTES[key]
+    derived = gpus.derived_peaks({"sm": sm, "sms": sms, "clock_mhz": clock,
+                                  "memory_clock_mhz": memory_clock, "bus_width_bits": bus})
+    spec = gpus.SPECS[key]
+    assert spec.sm == sm
+    assert derived["fp32_tflops"] == pytest.approx(spec.fp32_tflops, rel=0.01)
+    assert derived["mem_gbs"] == pytest.approx(spec.mem_gbs, rel=0.01)
+
+
 def test_lookup_aliases_and_unknown() -> None:
     assert gpus.lookup("rtx 4090").sm == "sm_89"
     assert gpus.lookup("NVIDIA H100 80GB HBM3").sm == "sm_90"

@@ -15,7 +15,8 @@ Rules
 3. Budget: at most {VERIFY_LIMIT} verify() calls in total and {TIME_LIMIT_MIN} minutes of wall
    time (the run is killed at the limit, so leave time for your final message). Stop earlier
    when three consecutive record() calls answer `keep: false`, or when the best candidate mean
-   is within 10% of a measured roofline floor for this device, if available.
+   is within 10% of `roofline(...).attainable_ms_measured` (`attainable_ms` only if roofline
+   reports no calibration).
 4. After EVERY verify(), call record(target="{TARGET}", verify_result=<the full verify result
    object>, note="<one line: what you changed>", who="agent:<your model id>, autonomous loop,
    {RUN_DIR}"). Use exactly that `who` string every time: record() scopes "best so far" to rows
@@ -29,18 +30,19 @@ Rules
    impl="...", extra={...})` call at the bottom; keep that structure and the import from the
    baseline exactly as they are (run() owns shape, dtype, seed, reference, tolerances, buffer
    rotation and the timer). Triton (`import triton`, `import triton.language as tl`) and
-   torch.compile use the active device's CUDA architecture. Call `roofline(flops=..., bytes=...)`.
-   Supply `measured_mem_gbs` when a streaming calibration for this device is available.
-   Use `attainable_ms_measured` for the stopping rule, or `memory_floor_ms_measured` for a
-   known memory-bound kernel. With no matching calibration, use the experiment and time budgets.
+   torch.compile use the active device's CUDA architecture. For the roofline floor call
+   `calibrate()` once, then `roofline(flops=..., bytes=...)`, and compare with
+   `attainable_ms_measured` (the spec-sheet floor is not reachable on GDDR cards), or with
+   `memory_floor_ms_measured` for a known memory-bound kernel when only bandwidth is measured.
 7. You cannot run shell commands. The only ways to run, profile or time code are bench(),
-   verify(), torch_trace(), profile(), top_kernels() and disasm().
+   verify(), calibrate(), torch_trace(), profile(), top_kernels() and disasm().
 8. record() answers `keep: true/false` (true only when the row beat your own earlier `faster`
    rows). Keep the change only on `keep: true`; otherwise restore your previous best in the
    candidate before the next hypothesis (`equivalent_to_best: true` means a re-run within
    noise: nothing to revert). Stop after three consecutive `keep: false` counted from your
-   first `keep: true` (the unchanged-candidate control does not count), or when the measured
-   floor in rule 6 is reached within 10%. If your candidate autotunes,
+   first `keep: true` (the unchanged-candidate control does not count), or when the best
+   candidate mean is within 10% of `roofline(...).attainable_ms_measured` (`attainable_ms`
+   only without a calibration). If your candidate autotunes,
    print the chosen config in its JSON line (e.g. `"config": "BLOCK_M=2,BLOCK_N=1024,warps=4"`).
 9. When you stop, write {RUN_DIR}/notes.md (the one other file you may write) and a final
    message, both with: the best verdict and speedup you recorded (with the log file name),

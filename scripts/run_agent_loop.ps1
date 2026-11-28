@@ -43,7 +43,7 @@ Copy-Item $candidate (Join-Path $runDir "candidate_before.py")
 Remove-Item Env:CLAUDECODE -ErrorAction SilentlyContinue
 Remove-Item Env:CLAUDE_CODE_ENTRYPOINT -ErrorAction SilentlyContinue
 
-$hk = @("gpu_info", "roofline", "bench", "torch_trace", "profile", "top_kernels", "disasm", "verify", "record") |
+$hk = @("gpu_info", "roofline", "calibrate", "bench", "torch_trace", "profile", "top_kernels", "disasm", "verify", "record") |
     ForEach-Object { "mcp__hotkernel__$_" }
 $args = @("-p", "--verbose", "--output-format", "stream-json", "--max-turns", "$MaxTurns")
 if ($Model) { $args += @("--model", $Model) }

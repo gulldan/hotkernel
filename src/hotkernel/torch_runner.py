@@ -1,16 +1,21 @@
-"""Torch profiling and model trials in the workload's own Python environment."""
+"""Torch profiling, model trials and peak calibration in the workload's own Python environment."""
 
 from __future__ import annotations
 
 import copy
 import json
+import math
 import runpy
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 from torch.profiler import ProfilerActivity, profile
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _RUNTIME_ROWS = (
     "cudaLaunchKernel", "cudaDeviceSynchronize", "cudaStreamSynchronize",
@@ -18,6 +23,9 @@ _RUNTIME_ROWS = (
     "Lazy Function Loading", "Runtime Triggered Module Loading", "cudaFuncGetAttributes",
     "cudaModuleGetLoadingMode", "cudaGetDevice", "cudaMalloc", "cudaFree", "Activity Buffer Request",
 )
+_COPY_SHAPE = (4096, 8192)
+_GEMM_N = 8192
+_CALIBRATION_ITERS = 50
 
 
 def _collect_trace(call, top, steps=None, *, model=False):
@@ -187,7 +195,8 @@ def _analyze(script, top, n, try_compile):
     report = {
         "device": {"name": properties.name, "index": device, "memory_mib": properties.total_memory // 2**20,
                    "capability": [properties.major, properties.minor],
-                   "sm": f"sm_{properties.major}{properties.minor}"},
+                   "sm": f"sm_{properties.major}{properties.minor}",
+                   "uuid": f"GPU-{properties.uuid}"},
         "torch": torch.__version__, "cuda": torch.version.cuda, "setup_s": setup_s,
         "samples_ms": timing, "peak_allocated_mib": peak,
         "profile": trace, "profile_s": round(time.perf_counter() - start, 4),
@@ -199,6 +208,61 @@ def _analyze(script, top, n, try_compile):
     return report
 
 
+def _gemm(time_kernel: Callable[..., float], fn: Callable[..., torch.Tensor],
+          a: torch.Tensor, b: torch.Tensor) -> dict:
+    ms = time_kernel(fn, [(a, b)], iters=_CALIBRATION_ITERS)
+    flops = 2 * a.shape[0] * a.shape[1] * b.shape[1]
+    return {"ms": round(ms, 5), "tflops": round(flops / ms / 1e9, 1)}
+
+
+def _scaled_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    one = torch.ones((), device=a.device)
+    return torch._scaled_mm(a, b.t(), scale_a=one, scale_b=one, out_dtype=torch.bfloat16)
+
+
+def _calibrate(contract: str) -> dict:
+    """Measure what this card reaches under the contract's timer.
+
+    Bandwidth: a device memcpy rotated over buffers larger than twice the L2, as
+    examples/copy_calibration.py does. Throughput: one square GEMM per dtype, FP32 with TF32 off.
+    """
+    timer = runpy.run_path(contract)
+    time_kernel = timer["time_kernel"]
+    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+    copy_bytes = 2 * math.prod(_COPY_SHAPE) * 2
+    k = timer["rotation_k"](copy_bytes)
+    torch.manual_seed(0)
+    xs = [(torch.randn(*_COPY_SHAPE, device="cuda", dtype=torch.bfloat16),) for _ in range(k)]
+    copy_ms = time_kernel(torch.clone, xs, iters=_CALIBRATION_ITERS)
+    del xs
+    gemm: dict[str, object] = {"shape": [_GEMM_N] * 3, "iters": _CALIBRATION_ITERS}
+    report = {
+        "gpu": properties.name, "uuid": f"GPU-{properties.uuid}",
+        "capability": [properties.major, properties.minor],
+        "torch": torch.__version__, "cuda": torch.version.cuda,
+        "mem_gbs": round(copy_bytes / copy_ms / 1e6, 1),
+        "copy": {"kernel": "torch.clone (device memcpy)", "shape": list(_COPY_SHAPE),
+                 "dtype": "bf16", "bytes": copy_bytes, "rotation_k": k, "ms": round(copy_ms, 5)},
+        "gemm": gemm,
+    }
+    torch.set_float32_matmul_precision("highest")
+    gemms = {"bf16": (torch.matmul, torch.bfloat16), "fp16": (torch.matmul, torch.float16),
+             "fp32": (torch.matmul, torch.float32), "fp8": (_scaled_mm, torch.float8_e4m3fn)}
+    for name, (fn, dtype) in gemms.items():
+        result = {"error": "no FP8 tensor cores below sm_89"}
+        if name != "fp8" or (properties.major, properties.minor) >= (8, 9):
+            try:
+                a, b = (torch.randn(_GEMM_N, _GEMM_N, device="cuda").to(dtype) for _ in range(2))
+                result = _gemm(time_kernel, fn, a, b)
+            except RuntimeError as error:
+                result = {"error": f"{type(error).__name__}: {error}"[:500]}
+            a = b = None
+            torch.cuda.empty_cache()
+        gemm[name] = result
+        report[f"{name}_tflops"] = result.get("tflops")
+    return report
+
+
 if __name__ == "__main__":
     mode, script, top, samples, compile_flag, *workload_args = sys.argv[1:]
     script = str(Path(script).resolve())
@@ -206,6 +270,8 @@ if __name__ == "__main__":
     sys.argv = [script, *workload_args]
     if mode == "analyze":
         result = _analyze(script, int(top), int(samples), compile_flag == "1")
+    elif mode == "calibrate":
+        result = _calibrate(script)
     else:
         result = _trace(script, int(top), mode == "warm")
     print("HOTKERNEL_JSON " + json.dumps(result))
