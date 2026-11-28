@@ -21,16 +21,17 @@ twice the L2, no flush; the `timing` field in each log says so). The Speedup cel
 only when the verdict was `faster` (the gap beat 2 * sqrt(std_b^2/n + std_c^2/n) and every
 candidate run passed the correctness check); otherwise it says `no gain`, `incorrect` or
 `invalid`. Speedup is relative to the baseline script in `examples/`, never to a vendor
-library. The log link holds every sample, the exact commands, driver, clock and temperature.
+library. TFLOPS is the target's stated flops per call over each mean. The log link holds every
+sample, the exact commands, driver, clock and temperature.
 
 """
 
 
 _LEADERBOARD_COLUMNS = (
-    "| Target | GPU | Power | Baseline mean ms (n) | Candidate mean ms (n) | Speedup | "
-    "What changed | Date | Commit | Who |\n"
-    "|--------|-----|-------|----------------------|-----------------------|---------|"
-    "--------------|------|--------|-----|\n"
+    "| Target | GPU | Power | Baseline mean ms (n) | Candidate mean ms (n) | TFLOPS (b / c) | "
+    "Speedup | What changed | Date | Commit | Who |\n"
+    "|--------|-----|-------|----------------------|-----------------------|----------------|"
+    "---------|--------------|------|--------|-----|\n"
 )
 
 
@@ -56,6 +57,7 @@ def _leaderboard_row(payload: dict[str, Any], log_path: Path, base: Path) -> str
     v = payload["verify"]
     b, c = v["baseline"], v["candidate"]
     power = f"{v['power_limit_w']:.0f} W" if v.get("power_limit_w") else ""
+    rate = f"{b['tflops']:.1f} / {c['tflops']:.1f}" if b.get("tflops") and c.get("tflops") else ""
     rel_log = log_path.relative_to(base).as_posix()
     what = " ".join((payload.get("note") or "").replace("|", "/").split())
     what = f"{what} ([log]({rel_log}))" if what else f"[log]({rel_log})"
@@ -63,7 +65,8 @@ def _leaderboard_row(payload: dict[str, Any], log_path: Path, base: Path) -> str
     date = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}" if len(stamp) >= len("YYYYMMDD") else ""
     return (
         f"| {payload.get('target', '')} | {v.get('gpu') or ''} | {power} | "
-        f"{b['mean_ms']:.4f} ({b['n']}) | {c['mean_ms']:.4f} ({c['n']}) | {_speedup_cell(v)} | "
+        f"{b['mean_ms']:.4f} ({b['n']}) | {c['mean_ms']:.4f} ({c['n']}) | {rate} | "
+        f"{_speedup_cell(v)} | "
         f"{what} | {date} | {payload.get('commit', '')} | {payload.get('who', '')} |\n"
     )
 

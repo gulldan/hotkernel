@@ -24,7 +24,8 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     Contract: the script prints one JSON line to stdout containing at least {"ms": <float>}
     and optionally {"ok": <bool>} for a correctness check. A run that prints ok=false counts as
     a sample (all_ok is then false); a run without the JSON line is an error. Returns mean/sample
-    std/min over the n timed runs plus every raw sample, so a LEADERBOARD row can cite n and seed.
+    std/min over the n timed runs plus every raw sample, so a LEADERBOARD row can cite n and seed,
+    and the achieved TFLOPS at the mean when the JSON line states its "flops".
     """
     if n < 1 or warmup < 0:
         return {"error": "Use n >= 1 and warmup >= 0"}
@@ -45,10 +46,13 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
             if i >= warmup:
                 runs.append(r)
     raw = [r["json"] for r in runs]
+    summary = verdict.stats([r["ms"] for r in runs])
+    if raw[0].get("flops"):
+        summary["tflops"] = verdict.tflops(raw[0]["flops"], summary["mean_ms"])
     return {
         "cmd": cmd,
         "warmup": warmup,
-        **verdict.stats([r["ms"] for r in runs]),
+        **summary,
         "all_ok": all(r["ok"] for r in runs),
         "samples": raw,
         "roofline_inputs": {k: raw[0].get(k) for k in ("min_bytes", "flops") if k in raw[0]},
@@ -95,7 +99,8 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     speedup is reported), 'invalid' if the two scripts disagree on target, shape(s), rotation,
     derive/inputs, dtype, iters, seed, rtol/atol, exact, cases, reference, protocol/timing or
     GPU, or the baseline fails its own check. Needs n >= 2. Also records gpu, driver, power
-    limit, timestamp and the exact commands. Pass the result to record().
+    limit, timestamp and the exact commands, and each side's achieved TFLOPS at its mean when
+    the baseline states its "flops". Pass the result to record().
     """
     if n < verdict.MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {verdict.MIN_RUNS} and warmup >= 0"}
@@ -157,6 +162,9 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         [r["ok"] for r in runs["candidate"]],
         mismatch,
     )
+    if b_json.get("flops"):  # the target's flops per call, the same for both scripts
+        for side in ("baseline", "candidate"):
+            out[side]["tflops"] = verdict.tflops(b_json["flops"], out[side]["mean_ms"])
     out.update(
         {
             "n": n,

@@ -127,6 +127,22 @@ def test_gpu_runs_wait_for_the_shared_lock(tmp_path: Path, monkeypatch: pytest.M
     assert done[0]["all_ok"] is True
 
 
+def test_tflops_follow_the_targets_flops_into_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    flops = 2 * 8192**3
+    base = _contract_script(tmp_path / "base.py", ms=3.1, flops=flops)
+    cand = _contract_script(tmp_path / "cand.py", ms=2.99, flops=flops)
+    v = verify(cand, base, n=2, warmup=0)
+    assert (v["baseline"]["tflops"], v["candidate"]["tflops"]) == (354.68, 367.73)
+    assert bench(base, n=2, warmup=0)["tflops"] == 354.68
+    assert "tflops" not in bench(_contract_script(tmp_path / "plain.py"), n=2, warmup=0)
+    r = record("nvfp4_gemm", v, who="tester", cwd=str(tmp_path))
+    assert json.loads(Path(r["log"]).read_text())["verify"]["candidate"]["tflops"] == 367.73
+    assert " | 3.1000 (2) | 2.9900 (2) | 354.7 / 367.7 | 1.04x | " in r["row"]
+
+
 def _lock_is_free(lock: Path) -> bool:
     with lock.open("a") as probe:  # a second open file: its flock waits on any other holder
         try:
@@ -215,7 +231,7 @@ def test_record_writes_log_and_regenerates_board(  # noqa: PLR0915 -- one scenar
     board = (tmp_path / "LEADERBOARD.md").read_text()
     assert board.startswith("# Leaderboard")
     assert (
-        "| rmsnorm | NVIDIA GeForce RTX 5090 | 575 W | 0.3281 (7) | 0.1097 (7) | 2.99x | "
+        "| rmsnorm | NVIDIA GeForce RTX 5090 | 575 W | 0.3281 (7) | 0.1097 (7) |  | 2.99x | "
         "fused / one pass ([log](results/rmsnorm/" in board
     )
     assert out["rows"] == 1

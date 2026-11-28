@@ -54,8 +54,8 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 | `profile` | 在 Nsight Systems 或 Nsight Compute 下跑命令，返回解析后的报告 | `nsys` / `ncu` |
 | `top_kernels` | 从已保存的报告里取最重的 n 个 kernel，附 ncu 吞吐和占用率 | 无 |
 | `disasm` | 给 cubin、.so，或 Triton（含 Gluon、Helion）、CuTe DSL、TileLang、cuTile、torch 扩展缓存里最新的同名 kernel 出 PTX 或 SASS，并标出每个匹配的缓存、时间和 Triton 配置 | `cuobjdump` |
-| `bench` | 把脚本跑 n 次，收集它打印的 `{"ms": …, "ok": …}`，返回均值、标准差、最小值 | 你的 torch |
-| `verify` | 基线和候选交替各跑 n 次；给出加速比和裁决：`faster`、`slower`、`inconclusive`、`incorrect`（任一次 `ok=false`，不报加速比）、`invalid`（shape、dtype、种子或计时协议被改） | 你的 torch |
+| `bench` | 把脚本跑 n 次，收集它打印的 `{"ms": …, "ok": …}`，返回均值、标准差、最小值；若该行给出 `flops`，还返回实测 TFLOPS | 你的 torch |
+| `verify` | 基线和候选交替各跑 n 次；给出两边的均值、标准差（目标给出 `flops` 时还有 TFLOPS）、加速比和裁决：`faster`、`slower`、`inconclusive`、`incorrect`（任一次 `ok=false`，不报加速比）、`invalid`（shape、dtype、种子或计时协议被改） | 你的 torch |
 | `analyze_model` | 测量单卡模型推理延迟、显存和 CPU/GPU 热点，可选对比 `torch.compile` | 你的 torch |
 | `compare_hub` | 核对并测量固定版本的 Hub kernel，比较预热后的 CUDA trace | 你的 torch + kernels |
 | `record` | 把 verify 结果写到 `results/<目标>/`，从日志重新生成排行榜，并告诉 agent 这次改动是否超过本轮最好成绩 | 无 |

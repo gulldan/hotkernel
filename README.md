@@ -131,8 +131,8 @@ pipeline before tracing. Use `verify()` for the standalone timings.
 | `memory_transfers` | read CUDA copy volumes and durations from an Nsight Systems SQLite export | nothing |
 | `top_kernels` | the n heaviest kernels from a saved report, with ncu throughput and occupancy | nothing |
 | `disasm` | PTX or SASS of a cubin or .so, or of the newest kernel by name from the Triton (Gluon, Helion), CuTe DSL, TileLang, cuTile or torch-extension cache, with each match's cache, time and Triton config | `cuobjdump` |
-| `bench` | run a script n times, collect its `{"ms": …, "ok": …}` line, return mean/std/min | your torch |
-| `verify` | run baseline and candidate interleaved, n times each; speedup and a verdict: `faster`, `slower`, `inconclusive`, `incorrect` (any `ok=false`, no speedup reported), `invalid` (shape, dtype, seed or timing protocol changed) | your torch |
+| `bench` | run a script n times, collect its `{"ms": …, "ok": …}` line, return mean/std/min and, if the line states `flops`, the achieved TFLOPS | your torch |
+| `verify` | run baseline and candidate interleaved, n times each; each side's mean/std (and TFLOPS when the target states `flops`), speedup and a verdict: `faster`, `slower`, `inconclusive`, `incorrect` (any `ok=false`, no speedup reported), `invalid` (shape, dtype, seed or timing protocol changed) | your torch |
 | `analyze_model` | measure and profile a prepared inference workload and optionally try `torch.compile` | your torch |
 | `profile_tensorrt` | measure engine latency and rank layers, or re-read saved JSON exports | `trtexec` for capture |
 | `compare_hub` | verify pinned Hub kernels and profile warmed calls | your torch + kernels |
