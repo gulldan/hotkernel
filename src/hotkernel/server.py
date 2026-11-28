@@ -1,4 +1,4 @@
-"""hotkernel MCP server.
+"""hotkernel MCP server: registers the tools below, which live in their domain packages.
 
 Tools (all return JSON-serialisable dicts; errors come back as {"error": ...} so the agent
 can read them instead of crashing):
@@ -29,11 +29,8 @@ Design rules:
 
 from __future__ import annotations
 
-import argparse
 import functools
-import json
-import sys
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from hotkernel import __version__
 from hotkernel.device.calibration import calibrate
@@ -48,13 +45,10 @@ from hotkernel.profiling.reports import top_kernels
 from hotkernel.profiling.torch_profiler import torch_trace
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.roofline.tool import roofline
-from hotkernel.targets import scaffold
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from mcp.server.mcpserver import MCPServer
 
 _INSTRUCTIONS = (
@@ -69,30 +63,6 @@ _INSTRUCTIONS = (
     "For a TensorRT engine, use profile_tensorrt for latency and layer timings. "
     "For supported operations, compare_hub tries ready Hugging Face kernels first."
 )
-
-
-@functools.cache
-def _mcp_server() -> MCPServer:
-    from mcp.server.mcpserver import MCPServer  # noqa: PLC0415 -- the CLI skips the MCP runtime
-
-    server = MCPServer("hotkernel", version=__version__, instructions=_INSTRUCTIONS)
-    for func in _TOOLS:
-        # Text-only results as before; dict[str, Any] hints would otherwise add structured output.
-        server.tool(structured_output=False)(func)
-    return server
-
-
-def __getattr__(name: str) -> MCPServer:
-    if name == "mcp":  # Keep hotkernel.server:mcp available to MCP loaders.
-        return _mcp_server()
-    raise AttributeError(name)
-
-
-# --------------------------------------------------------------------------- tools
-
-
-# --------------------------------------------------------------------------- verify / record
-
 
 _TOOLS = (
     gpu_info,
@@ -113,63 +83,18 @@ _TOOLS = (
 )
 
 
-def main() -> None:
-    """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
-    argv = sys.argv[1:]
-    if argv[:1] == ["new"]:
-        sys.exit(scaffold.main(argv[1:]))
-    parser = argparse.ArgumentParser(
-        prog="hotkernel", description="With no command, start the MCP server (stdio)."
-    )
-    parser.add_argument("-V", "--version", action="version", version=f"hotkernel {__version__}")
-    commands = parser.add_subparsers(metavar="command")
-    commands.add_parser("new", help="Scaffold a target from your function (see hotkernel new -h).")
+@functools.cache
+def _mcp_server() -> MCPServer:
+    from mcp.server.mcpserver import MCPServer  # noqa: PLC0415 -- the CLI skips the MCP runtime
 
-    def command(
-        name: str, tool: Callable[..., dict[str, Any]], text: str
-    ) -> argparse.ArgumentParser:
-        sub = commands.add_parser(name, help=text, description=text)
-        sub.set_defaults(tool=tool)
-        return sub
-
-    hub = command("hub", compare_hub, "Compare pinned Hub kernels with a HotKernel target.")
-    hub.add_argument("baseline")
-    hub.add_argument("--operation", help="Defaults to the name of the baseline target.")
-    hub.add_argument("-n", type=int, default=5, help="Number of measured pairs per candidate.")
-    hub.add_argument("--warmup", type=int, default=1, help="Warmup pairs per candidate.")
-    analyze = command("analyze", analyze_model, "Measure and profile a warmed PyTorch model.")
-    analyze.add_argument("script", help="Python file exporting prepare_profile().")
-    analyze.add_argument("-n", type=int, default=20, help="Number of measured calls.")
-    analyze.add_argument("--top", type=int, default=10, help="Rows per profile table.")
-    analyze.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
-    trt = command("tensorrt", profile_tensorrt, "Profile an engine or read trtexec exports.")
-    trt.add_argument("engine", nargs="?", default="")
-    trt.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")
-    trt.add_argument("--load-inputs", default="", help="trtexec input files, e.g. input:pixels.bin")
-    trt.add_argument("-n", type=int, default=40, help="Minimum number of timed inferences")
-    trt.add_argument("--top", type=int, default=10)
-    trt.add_argument("--times", dest="times_file", default="", help="Saved --exportTimes JSON")
-    trt.add_argument("--layers", dest="layers_file", default="", help="Saved --exportProfile JSON")
-    trt.add_argument("--out-dir", default="results/profiles")
-    transfers = command(
-        "transfers", memory_transfers, "Read CUDA copy volumes and times by direction."
-    )
-    transfers.add_argument("sqlite_file", help="Nsight Systems SQLite export")
-    cal = command(
-        "calibrate",
-        calibrate,
-        "Measure copy bandwidth and GEMM TFLOPS on this GPU and cache them for roofline.",
-    )
-    cal.add_argument("--force", action="store_true", help="Measure again despite a cached result.")
-    options = vars(parser.parse_args(argv))
-    tool = options.pop("tool", None)
-    if tool is None:
-        _mcp_server().run()
-        return
-    result = tool(**options)
-    print(json.dumps(result, indent=2))  # noqa: T201 -- CLI output
-    sys.exit(int("error" in result or result.get("status") == "unavailable"))
+    server = MCPServer("hotkernel", version=__version__, instructions=_INSTRUCTIONS)
+    for func in _TOOLS:
+        # Text-only results as before; dict[str, Any] hints would otherwise add structured output.
+        server.tool(structured_output=False)(func)
+    return server
 
 
-if __name__ == "__main__":
-    main()
+def __getattr__(name: str) -> MCPServer:
+    if name == "mcp":  # Keep hotkernel.server:mcp available to MCP loaders.
+        return _mcp_server()
+    raise AttributeError(name)

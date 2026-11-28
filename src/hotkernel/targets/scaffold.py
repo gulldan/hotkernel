@@ -13,11 +13,8 @@ This module imports no torch: the generated scripts do.
 
 from __future__ import annotations
 
-import argparse
 import importlib.resources
-import json
 import re
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -420,110 +417,3 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
         ),
     ]
     return result
-
-
-def build_parser(prog: str = "hotkernel new") -> argparse.ArgumentParser:
-    """Build the `hotkernel new` argument parser."""
-    p = argparse.ArgumentParser(
-        prog=prog,
-        description="Scaffold a hotkernel target from your "
-        "own PyTorch function: baseline, blank candidate and the vendored contract.",
-    )
-    p.add_argument("target", help="target name, e.g. gelu (lowercase letters, digits, _)")
-    p.add_argument(
-        "--from",
-        dest="from_",
-        required=True,
-        metavar="MODULE:FUNCTION",
-        help="the function to speed up: torch.nn.functional:gelu or ./mykernels.py:fused",
-    )
-    p.add_argument("--shape", required=True, help="shape of the primary input x, e.g. 4096x8192")
-    p.add_argument("--dtype", default="bf16", help="bf16 (default), fp16, fp32, fp64")
-    p.add_argument(
-        "--extra",
-        nargs="*",
-        default=[],
-        metavar="NAME:SHAPE",
-        help="more inputs in call order, e.g. w:8192 b:8192 (random, same dtype)",
-    )
-    p.add_argument(
-        "--rotate",
-        nargs="*",
-        default=None,
-        metavar="NAME",
-        help="inputs that stream through memory and get K copies (default: x)",
-    )
-    p.add_argument("--out", default=".", help="directory for the generated files (default: .)")
-    p.add_argument("--flops", type=int, default=None, help="nominal flops per call for roofline()")
-    p.add_argument("--iters", type=int, default=50)
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--rtol", type=float, default=None, help="override the dtype default")
-    p.add_argument("--atol", type=float, default=None, help="override the dtype default")
-    p.add_argument(
-        "--exact",
-        action="store_true",
-        help="require bit-for-bit equality with the reference (tolerances unused)",
-    )
-    p.add_argument(
-        "--reference",
-        default=None,
-        metavar="MODULE:FUNCTION",
-        help="a different function to run in fp32 as the reference (default: the "
-        "baseline itself); for baselines that cannot run in fp32",
-    )
-    p.add_argument(
-        "--derive",
-        default=None,
-        metavar="MODULE:FUNCTION",
-        help="a function from the dict of raw random inputs (the shapes) to the dict of "
-        "inputs the call takes, in call order (a quantizer, a packed layout); needs "
-        "--inputs and --reference",
-    )
-    p.add_argument(
-        "--inputs",
-        default=None,
-        metavar="A,B,C",
-        help="the names --derive returns, in call order; the candidate's signature",
-    )
-    p.add_argument(
-        "--min-bytes",
-        dest="min_bytes",
-        type=int,
-        default=None,
-        metavar="N",
-        help="bytes one call must read (with --derive: one weight layout, not every "
-        "layout derive returns); the rotation K is sized from it",
-    )
-    p.add_argument("--force", action="store_true", help="overwrite existing files")
-    return p
-
-
-def main(argv: list[str]) -> int:
-    """Run `hotkernel new` and return the exit code."""
-    args = build_parser().parse_args(argv)
-    result = new_target(
-        args.target,
-        args.from_,
-        args.shape,
-        dtype=args.dtype,
-        extra=args.extra,
-        rotate=args.rotate,
-        out_dir=args.out,
-        flops=args.flops,
-        iters=args.iters,
-        seed=args.seed,
-        rtol=args.rtol,
-        atol=args.atol,
-        force=args.force,
-        reference=args.reference,
-        derive=args.derive,
-        inputs=args.inputs,
-        min_bytes=args.min_bytes,
-        exact=args.exact,
-    )
-    print(json.dumps(result, indent=1))  # noqa: T201 -- CLI output
-    return 1 if "error" in result else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

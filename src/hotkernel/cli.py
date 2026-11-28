@@ -1,0 +1,184 @@
+"""The hotkernel command: the MCP server over stdio, or one tool as a subcommand."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import TYPE_CHECKING, Any
+
+from hotkernel import __version__, server
+from hotkernel.device.calibration import calibrate
+from hotkernel.hub.compare import compare_hub
+from hotkernel.models.analyze import analyze_model
+from hotkernel.profiling.transfers import memory_transfers
+from hotkernel.targets.scaffold import new_target
+from hotkernel.tensorrt.trtexec import profile_tensorrt
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+def new_parser() -> argparse.ArgumentParser:
+    """Build the `hotkernel new` argument parser."""
+    p = argparse.ArgumentParser(
+        prog="hotkernel new",
+        description="Scaffold a hotkernel target from your "
+        "own PyTorch function: baseline, blank candidate and the vendored contract.",
+    )
+    p.add_argument("target", help="target name, e.g. gelu (lowercase letters, digits, _)")
+    p.add_argument(
+        "--from",
+        dest="from_",
+        required=True,
+        metavar="MODULE:FUNCTION",
+        help="the function to speed up: torch.nn.functional:gelu or ./mykernels.py:fused",
+    )
+    p.add_argument("--shape", required=True, help="shape of the primary input x, e.g. 4096x8192")
+    p.add_argument("--dtype", default="bf16", help="bf16 (default), fp16, fp32, fp64")
+    p.add_argument(
+        "--extra",
+        nargs="*",
+        default=[],
+        metavar="NAME:SHAPE",
+        help="more inputs in call order, e.g. w:8192 b:8192 (random, same dtype)",
+    )
+    p.add_argument(
+        "--rotate",
+        nargs="*",
+        default=None,
+        metavar="NAME",
+        help="inputs that stream through memory and get K copies (default: x)",
+    )
+    p.add_argument("--out", default=".", help="directory for the generated files (default: .)")
+    p.add_argument("--flops", type=int, default=None, help="nominal flops per call for roofline()")
+    p.add_argument("--iters", type=int, default=50)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--rtol", type=float, default=None, help="override the dtype default")
+    p.add_argument("--atol", type=float, default=None, help="override the dtype default")
+    p.add_argument(
+        "--exact",
+        action="store_true",
+        help="require bit-for-bit equality with the reference (tolerances unused)",
+    )
+    p.add_argument(
+        "--reference",
+        default=None,
+        metavar="MODULE:FUNCTION",
+        help="a different function to run in fp32 as the reference (default: the "
+        "baseline itself); for baselines that cannot run in fp32",
+    )
+    p.add_argument(
+        "--derive",
+        default=None,
+        metavar="MODULE:FUNCTION",
+        help="a function from the dict of raw random inputs (the shapes) to the dict of "
+        "inputs the call takes, in call order (a quantizer, a packed layout); needs "
+        "--inputs and --reference",
+    )
+    p.add_argument(
+        "--inputs",
+        default=None,
+        metavar="A,B,C",
+        help="the names --derive returns, in call order; the candidate's signature",
+    )
+    p.add_argument(
+        "--min-bytes",
+        dest="min_bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="bytes one call must read (with --derive: one weight layout, not every "
+        "layout derive returns); the rotation K is sized from it",
+    )
+    p.add_argument("--force", action="store_true", help="overwrite existing files")
+    return p
+
+
+def _new(argv: list[str]) -> int:
+    """Run `hotkernel new` and return the exit code."""
+    args = new_parser().parse_args(argv)
+    result = new_target(
+        args.target,
+        args.from_,
+        args.shape,
+        dtype=args.dtype,
+        extra=args.extra,
+        rotate=args.rotate,
+        out_dir=args.out,
+        flops=args.flops,
+        iters=args.iters,
+        seed=args.seed,
+        rtol=args.rtol,
+        atol=args.atol,
+        force=args.force,
+        reference=args.reference,
+        derive=args.derive,
+        inputs=args.inputs,
+        min_bytes=args.min_bytes,
+        exact=args.exact,
+    )
+    print(json.dumps(result, indent=1))  # noqa: T201 -- CLI output
+    return 1 if "error" in result else 0
+
+
+def main() -> None:
+    """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
+    argv = sys.argv[1:]
+    if argv[:1] == ["new"]:
+        sys.exit(_new(argv[1:]))
+    parser = argparse.ArgumentParser(
+        prog="hotkernel", description="With no command, start the MCP server (stdio)."
+    )
+    parser.add_argument("-V", "--version", action="version", version=f"hotkernel {__version__}")
+    commands = parser.add_subparsers(metavar="command")
+    commands.add_parser("new", help="Scaffold a target from your function (see hotkernel new -h).")
+
+    def command(
+        name: str, tool: Callable[..., dict[str, Any]], text: str
+    ) -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, help=text, description=text)
+        sub.set_defaults(tool=tool)
+        return sub
+
+    hub = command("hub", compare_hub, "Compare pinned Hub kernels with a HotKernel target.")
+    hub.add_argument("baseline")
+    hub.add_argument("--operation", help="Defaults to the name of the baseline target.")
+    hub.add_argument("-n", type=int, default=5, help="Number of measured pairs per candidate.")
+    hub.add_argument("--warmup", type=int, default=1, help="Warmup pairs per candidate.")
+    analyze = command("analyze", analyze_model, "Measure and profile a warmed PyTorch model.")
+    analyze.add_argument("script", help="Python file exporting prepare_profile().")
+    analyze.add_argument("-n", type=int, default=20, help="Number of measured calls.")
+    analyze.add_argument("--top", type=int, default=10, help="Rows per profile table.")
+    analyze.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
+    trt = command("tensorrt", profile_tensorrt, "Profile an engine or read trtexec exports.")
+    trt.add_argument("engine", nargs="?", default="")
+    trt.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")
+    trt.add_argument("--load-inputs", default="", help="trtexec input files, e.g. input:pixels.bin")
+    trt.add_argument("-n", type=int, default=40, help="Minimum number of timed inferences")
+    trt.add_argument("--top", type=int, default=10)
+    trt.add_argument("--times", dest="times_file", default="", help="Saved --exportTimes JSON")
+    trt.add_argument("--layers", dest="layers_file", default="", help="Saved --exportProfile JSON")
+    trt.add_argument("--out-dir", default="results/profiles")
+    transfers = command(
+        "transfers", memory_transfers, "Read CUDA copy volumes and times by direction."
+    )
+    transfers.add_argument("sqlite_file", help="Nsight Systems SQLite export")
+    cal = command(
+        "calibrate",
+        calibrate,
+        "Measure copy bandwidth and GEMM TFLOPS on this GPU and cache them for roofline.",
+    )
+    cal.add_argument("--force", action="store_true", help="Measure again despite a cached result.")
+    options = vars(parser.parse_args(argv))
+    tool = options.pop("tool", None)
+    if tool is None:
+        server.mcp.run()
+        return
+    result = tool(**options)
+    print(json.dumps(result, indent=2))  # noqa: T201 -- CLI output
+    sys.exit(int("error" in result or result.get("status") == "unavailable"))
+
+
+if __name__ == "__main__":
+    main()

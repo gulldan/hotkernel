@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from hotkernel import server
+from hotkernel import cli, server
 from hotkernel.device import arch, driver, info, specs
 from hotkernel.measurement.verdict import decide
 from hotkernel.profiling import nsight
@@ -33,7 +33,7 @@ from hotkernel.roofline import floors
 from hotkernel.runtime import interpreter, parsing, process, toolchain
 from hotkernel.server import record
 from hotkernel.targets import scaffold
-from hotkernel.targets.scaffold import build_parser, contract_protocol, contract_source, new_target
+from hotkernel.targets.scaffold import contract_protocol, contract_source, new_target
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -876,7 +876,7 @@ def test_new_target_exact_flag(tmp_path: Path) -> None:
     assert "exact=EXACT" in baseline
     plain = new_target("cvt2", "torch:relu", "16", out_dir=str(tmp_path))
     assert "EXACT = False" in Path(plain["files"]["baseline"]).read_text(encoding="utf-8")
-    args = build_parser().parse_args(["cvt", "--from", "torch:relu", "--shape", "16", "--exact"])
+    args = cli.new_parser().parse_args(["cvt", "--from", "torch:relu", "--shape", "16", "--exact"])
     assert args.exact is True
     tool = server.new_target("cvt3", "torch:relu", "16", out_dir=str(tmp_path), exact=True)
     assert "EXACT = True" in Path(tool["files"]["baseline"]).read_text(encoding="utf-8")
@@ -1040,7 +1040,7 @@ def test_new_target_rejects_bad_input() -> None:
 
 
 def test_new_cli_parser() -> None:
-    a = build_parser().parse_args(
+    a = cli.new_parser().parse_args(
         [
             "gelu",
             "--from",
@@ -1064,7 +1064,7 @@ def test_new_cli_parser() -> None:
     assert a.derive is None
     assert a.inputs is None
     assert a.min_bytes is None
-    d = build_parser().parse_args(
+    d = cli.new_parser().parse_args(
         [
             "int4",
             "--from",

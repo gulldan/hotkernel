@@ -23,7 +23,7 @@ hub = ["kernels>=0.19.1"]
 dev = ["pytest>=9.2.0", "ruff>=0.17.6", "ty>=0.0.112"]
 
 [project.scripts]
-hotkernel = "hotkernel.server:main"
+hotkernel = "hotkernel.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/gulldan/hotkernel"

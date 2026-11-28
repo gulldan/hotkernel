@@ -17,7 +17,7 @@ def test_cli_import_defers_mcp_but_public_server_still_loads() -> None:
             "-c",
             """
 import sys
-from hotkernel import server
+from hotkernel import cli, server
 assert "mcp" not in sys.modules
 from hotkernel.server import mcp
 assert "mcp" in sys.modules and mcp is server.mcp

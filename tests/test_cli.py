@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from hotkernel import server
+from hotkernel import cli, server
 from hotkernel.device import arch, driver
 from hotkernel.runtime import interpreter, process
 
@@ -196,7 +196,7 @@ def test_help_lists_every_command(
 ) -> None:
     monkeypatch.setattr("sys.argv", ["hotkernel", "--help"])
     with pytest.raises(SystemExit) as exit_:
-        server.main()
+        cli.main()
     assert exit_.value.code == 0
     out = capsys.readouterr().out
     for name in ("hub", "analyze", "tensorrt", "transfers", "calibrate", "new"):
