@@ -3,7 +3,7 @@
 Tools (all return JSON-serialisable dicts; errors come back as {"error": ...} so the agent
 can read them instead of crashing):
 
-  gpu_info      what card is in this machine, driver, memory, power limit, SM count, derived peaks
+  gpu_info      card, driver, memory, power limit, SM count, derived peaks, tile limits (smem/regs)
   roofline      ridge point for this card; optionally where a kernel sits given flops/bytes
   calibrate     measure copy bandwidth and GEMM TFLOPS on this card and cache them for roofline
   bench         run a script n times, collect the JSON timing line it prints, return mean/std/min
@@ -13,7 +13,7 @@ can read them instead of crashing):
   profile       run a command under Nsight Systems or Nsight Compute, return a parsed report
   memory_transfers read CUDA copy volumes and times from a saved Nsight Systems SQLite export
   top_kernels   read a saved profile report and return the n heaviest kernels
-  disasm        PTX/SASS for a cubin/ptx/.so file or a kernel from the DSL caches via cuobjdump
+  disasm        PTX/SASS of a binary or a cached kernel, with its tensor-core types and spills
   verify        baseline vs candidate, interleaved, n runs each: speedup + verdict
                 (faster / slower / inconclusive / incorrect / invalid)
   compare_hub   benchmark pinned Hugging Face kernels and compare their warmed CUDA traces
@@ -52,11 +52,12 @@ if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
 
 _INSTRUCTIONS = (
-    "GPU kernel profiling tools for the card in this machine. Start with gpu_info, then "
+    "GPU kernel profiling tools for the card in this machine. Start with gpu_info (it gives the "
+    "shared-memory, register and thread limits a tile has to fit), then "
     "bench(baseline, n>=5) for the number to beat, then torch_trace to find the dominant "
     "kernel, roofline to classify it (run calibrate once per card for measured peaks), "
     "disasm('cache', kernel=...) to read its SASS from the Triton, CuTe DSL, TileLang, cuTile "
-    "or torch-extension cache. "
+    "or torch-extension cache; its sass_summary names the tensor-core types and spills. "
     "bench and torch_trace run the script with HOTKERNEL_PYTHON (your torch/Triton "
     "interpreter). profile needs nsys/ncu on PATH; without them use torch_trace. Every "
     "timing carries n/mean/std; report speedups only against the measured baseline. "

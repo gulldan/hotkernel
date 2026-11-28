@@ -37,7 +37,9 @@ Rules
    `memory_floor_ms_measured` for a known memory-bound kernel when only bandwidth is measured.
 7. You cannot run shell commands. The only ways to run, profile or time code are bench(),
    verify(), calibrate(), torch_trace(), profile(), top_kernels() and disasm()
-   (`disasm("cache", kernel=<name>)` finds the compiled kernel in the kernel caches).
+   (`disasm("cache", kernel=<name>)` finds the compiled kernel in the kernel caches; its
+   `sass_summary` says which tensor-core types it uses and how much it spills). `gpu_info()`
+   gives the shared-memory, register and thread limits a tile has to fit.
 8. record() answers `keep: true/false` (true only when the row beat your own earlier `faster`
    rows). A `keep: true` counts only after the kept candidate reproduces: verify() it twice
    more, record() each, and keep it only if all three verdicts are `faster` (the re-runs are

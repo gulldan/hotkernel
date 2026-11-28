@@ -47,13 +47,13 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 
 | 工具 | 做什么 | 依赖 |
 |---|---|---|
-| `gpu_info` | 显卡、驱动、显存、功耗墙、计算能力 | `nvidia-smi` |
+| `gpu_info` | 显卡、驱动、显存、功耗墙、计算能力，以及 tile 必须满足的上限：每 block 可申请的共享内存、每 SM 的共享内存和寄存器、每 block 寄存器、每 SM 线程数、L2 | `nvidia-smi` |
 | `roofline` | 这张卡的拐点；给定 flops 和 bytes，判断带宽瓶颈还是算力瓶颈并给出可达时间，可对照规格或实测带宽；`precisions` 对这张卡 tensor core 支持的每种类型给出同样的地板 | 无 |
 | `calibrate` | 用同一个计时器实测这张卡的流式拷贝带宽，以及 torch 在这张卡上能跑的每种类型的 GEMM TFLOPS/TOPS（fp64、fp32、tf32、fp16、bf16、int8、fp8、mxfp8、nvfp4、mxfp4），每种都对照 fp32 参考检查，结果缓存给 `roofline` 用 | 你的 torch |
 | `torch_trace` | 用 `torch.profiler` 列出脚本里按设备时间排序的 CUDA kernel | 你的 torch |
 | `profile` | 在 Nsight Systems 或 Nsight Compute 下跑命令，返回解析后的报告 | `nsys` / `ncu` |
 | `top_kernels` | 从已保存的报告里取最重的 n 个 kernel，附 ncu 吞吐和占用率 | 无 |
-| `disasm` | 给 cubin、.so，或 Triton（含 Gluon、Helion）、CuTe DSL、TileLang、cuTile、torch 扩展缓存里最新的同名 kernel 出 PTX 或 SASS，并标出每个匹配的缓存、时间和 Triton 配置 | `cuobjdump` |
+| `disasm` | 给 cubin、.so，或 Triton（含 Gluon、Helion）、CuTe DSL、TileLang、cuTile、torch 扩展缓存里最新的同名 kernel 出 PTX 或 SASS，并标出每个匹配的缓存、时间和 Triton 配置；`sass_summary` 按操作码和输入类型统计 tensor core 指令，并统计本地内存溢出 | `cuobjdump` |
 | `bench` | 把脚本跑 n 次，收集它打印的 `{"ms": …, "ok": …}`，返回均值、标准差、最小值；若该行给出 `flops`，还返回实测 TFLOPS | 你的 torch |
 | `verify` | 基线和候选交替各跑 n 次；给出两边的均值、标准差（目标给出 `flops` 时还有 TFLOPS）、加速比和裁决：`faster`、`slower`、`inconclusive`、`incorrect`（任一次 `ok=false`，不报加速比）、`invalid`（shape、dtype、种子或计时协议被改） | 你的 torch |
 | `analyze_model` | 测量单卡模型推理延迟、显存和 CPU/GPU 热点，可选对比 `torch.compile` | 你的 torch |
@@ -78,7 +78,7 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 2. `bench` 基线，这是要打败的数字。如果 `roofline` 显示它已在实测地板的 10% 以内，就停：没有可赢的空间。
 3. `torch_trace` 或 `profile` 找到真正占大头的 kernel。
 4. 用 kernel 的 flops 和 bytes 调 `roofline`：带宽瓶颈的要融合，算力瓶颈的要上 tensor core、加大分块。它的 `precisions` 行给出同样的工作换成 fp8、int8、nvfp4 或这张卡支持的其他类型需要多久。
-5. kernel 第一次编译后 `disasm('cache', kernel=...)`：寄存器溢出、访存不合并、长依赖链在 SASS 里都看得见。
+5. kernel 第一次编译后 `disasm('cache', kernel=...)`：`sass_summary` 说明 tensor core 是否跑了预期的类型、寄存器是否溢出；访存不合并和长依赖链在 SASS 里看得见。
 6. 一个假设、一处改动，然后 `verify(candidate, baseline, n=7)`。只有差距超过 `2 * sqrt(std_b²/n + std_c²/n)` 且候选每次都通过正确性检查，才返回 `faster`。
 7. 无论输赢都 `record()`。它写日志和排行榜，agent 从不改排行榜。只有 `record()` 说这次超过了本轮最好成绩，并且再跑两次 `verify()` 仍是 `faster`，才保留，否则回滚。
 8. 连续三次改动都没超过最好成绩，或 kernel 已在实测地板（`attainable_ms_measured`）的 10% 以内，就停。
