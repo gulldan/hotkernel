@@ -748,7 +748,8 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
                 "fallback": "profile(tool='nsys') and torch_trace work without this permission.",
                 "detail": r,
             }
-        if r["returncode"] != 0 or not Path(rep + ".ncu-rep").exists():
+        report = _ncu_report(rep)
+        if r["returncode"] != 0 or report is None:
             return {"error": "ncu failed", "detail": r}
         # --log-file makes ncu write the CSV itself; a details page is one row per metric per
         # launch (hundreds of KB for a few launches) and would not survive the stdout tail.
@@ -757,7 +758,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             [
                 exe,
                 "--import",
-                rep + ".ncu-rep",
+                report,
                 "--csv",
                 "--page",
                 "details",
@@ -768,11 +769,11 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             timeout=timeout,
         )
         if "error" in imp or imp["returncode"] != 0 or not Path(csv_path).exists():
-            return {"error": "ncu --import failed", "detail": imp, "report": rep + ".ncu-rep"}
+            return {"error": "ncu --import failed", "detail": imp, "report": report}
         parsed = top_kernels(csv_path, 10, tool="ncu")
         return {
             "tool": "ncu",
-            "report": rep + ".ncu-rep",
+            "report": report,
             "details_csv": csv_path,
             "top": parsed.get("kernels"),
             "parse_error": parsed.get("error"),
@@ -782,6 +783,11 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             "occupancy and registers, verify() for time",
         }
     return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}
+
+
+def _ncu_report(rep: str) -> str | None:
+    """Return the report `ncu -o rep` wrote: .ncu-rep, or .ncu-repz (Nsight Compute 2026.3)."""
+    return next((rep + ext for ext in (".ncu-rep", ".ncu-repz") if Path(rep + ext).exists()), None)
 
 
 def _num(s: str | None) -> float | None:
@@ -888,7 +894,22 @@ _DURATION_TO_US = {
 }
 
 
-_BOUND_PCT = 60  # % of peak DRAM or SM throughput that makes a kernel memory or compute bound
+_BOUND_PCT = 60  # % of peak memory or SM throughput that makes a kernel memory or compute bound
+
+
+def _bound_hint(m: dict[str, Any]) -> str:
+    """Name what limits a launch: the SMs or the busiest memory unit, DRAM, L2 or L1.
+
+    Not DRAM alone: narrow accesses can saturate L2 or L1 while DRAM idles.
+    """
+    units = {k: m.get(f"{k.lower()}_throughput_pct") for k in ("DRAM", "L2", "L1")}
+    unit, mem = max(((u, v) for u, v in units.items() if v is not None), key=lambda x: x[1])
+    sm = m["sm_throughput_pct"]
+    if max(mem, sm) < _BOUND_PCT:
+        return f"latency (neither memory nor SM above {_BOUND_PCT}% of peak)"
+    if mem < sm:
+        return "compute"
+    return "memory" if unit == "DRAM" else f"memory ({unit} {mem:.0f}%)"
 
 
 def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
@@ -961,13 +982,8 @@ def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
     out = sorted(launches.values(), key=lambda k: -(k.get("duration_us") or 0.0))[:n]
     for k in out:
         m = k["metrics"]
-        dram, sm = m.get("dram_throughput_pct"), m.get("sm_throughput_pct")
-        if dram is not None and sm is not None:
-            k["bound_hint"] = (
-                ("memory" if dram >= sm else "compute")
-                if max(dram, sm) >= _BOUND_PCT
-                else f"latency (neither DRAM nor SM above {_BOUND_PCT}% of peak)"
-            )
+        if m.get("dram_throughput_pct") is not None and m.get("sm_throughput_pct") is not None:
+            k["bound_hint"] = _bound_hint(m)
     return {
         "tool": "ncu",
         "source": str(p),
@@ -1120,8 +1136,11 @@ def disasm(
     target is a .cubin/.ptx/.so/executable path, or 'triton-cache' to search ~/.triton/cache (and
     TRITON_CACHE_DIR) for the most recent kernel whose name contains `kernel`. level: 'sass'
     (via cuobjdump -sass) or 'ptx' (cuobjdump -ptx / the .ptx file). A real kernel is 500-3000
-    SASS lines; max_lines<=0 returns all of them.
+    SASS lines; max_lines<=0 returns all of them. A kernel named exactly `kernel` wins over
+    longer names that contain it; the next newest matches, such as other specializations of the
+    same kernel, come back in `other_matches`; pass one as target to read it.
     """
+    others: list[str] = []
     if target == "triton-cache":
         roots = [Path(os.environ.get("TRITON_CACHE_DIR", Path.home() / ".triton" / "cache"))]
         cands: list[Path] = []
@@ -1129,12 +1148,14 @@ def disasm(
             if root.exists():
                 ext = "*.cubin" if level == "sass" else "*.ptx"
                 cands += [p for p in root.rglob(ext) if kernel in p.stem]
+        cands = [p for p in cands if p.stem == kernel] or cands  # foo before foo_rows
         if not cands:
             return {
                 "error": f"no cached Triton {level} found for kernel '{kernel}'",
                 "searched": [str(r) for r in roots],
             }
-        path = max(cands, key=lambda p: p.stat().st_mtime)
+        cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        path, others = cands[0], [str(p) for p in cands[1:11]]
     else:
         path = Path(target)
         if not path.exists():
@@ -1162,6 +1183,15 @@ def disasm(
         **(
             {"note": f"showing {keep} of {len(lines)} lines; pass max_lines=0 for all"}
             if len(lines) > keep
+            else {}
+        ),
+        **(
+            {
+                "other_matches": others,
+                "match_note": "several cached kernels match; this is the newest, "
+                "other_matches lists the next newest",
+            }
+            if others
             else {}
         ),
     }

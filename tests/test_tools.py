@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import sqlite3
 import sys
 from contextlib import closing
@@ -160,6 +161,90 @@ def test_ncu_details_parse(tmp_path: Path) -> None:
     assert second["short_name"] == "elementwise_kernel"
     assert second["duration_us"] == pytest.approx(1.2345)  # "1,234.50" nsecond
     assert second["bound_hint"].startswith("latency")
+
+
+@pytest.mark.parametrize(
+    ("throughput", "hint"),
+    [
+        (("25.11", "34.12", "39.23", "80.01"), "memory (L2 80%)"),  # byte loads, strided stores
+        (("20.00", "41.00", "91.60", "30.00"), "memory (L1 92%)"),
+        (("85.00", "30.00", "40.00", "70.00"), "memory"),
+        (("20.00", "88.00", "70.00", "40.00"), "compute"),
+        (("20.00", "30.00", "40.00", "50.00"), "latency (neither memory nor SM above 60% of peak)"),
+    ],
+)
+def test_ncu_bound_hint_names_the_busiest_unit(
+    tmp_path: Path, throughput: tuple[str, str, str, str], hint: str
+) -> None:
+    metrics = ("DRAM Throughput", "Compute (SM) Throughput", "L1/TEX Cache Throughput")
+    rows = [("Duration", "us", "12.70")] + [
+        (metric, "%", value)
+        for metric, value in zip((*metrics, "L2 Cache Throughput"), throughput, strict=True)
+    ]
+    p = tmp_path / "ncu.details.csv"
+    sol = "GPU Speed Of Light Throughput"
+    p.write_text("\n".join([_NCU_HEADER, *(_ncu_row("0", "k", sol, *r) for r in rows)]) + "\n")
+    (kernel,) = top_kernels(str(p), 10, tool="ncu")["kernels"]
+    assert kernel["bound_hint"] == hint
+
+
+def _fake_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Stand in for Nsight Compute 2026.3, which writes .ncu-repz reports; log each argv."""
+    log = tmp_path / "ncu_argv.jsonl"
+    script = tmp_path / "fake_ncu.py"
+    script.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "a = sys.argv[1:]\n"
+        f"with open({str(log)!r}, 'a') as f:\n"
+        "    f.write(json.dumps(a) + '\\n')\n"
+        "if '--import' in a:\n"
+        f"    Path(a[a.index('--log-file') + 1]).write_text({NCU_FIXTURE!r})\n"
+        "else:\n"
+        "    Path(a[a.index('-o') + 1] + '.ncu-repz').write_bytes(b'')\n"
+    )
+    exe = tmp_path / "ncu"
+    exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+    exe.chmod(0o700)
+    monkeypatch.setattr(server, "_find_tool", lambda _name: str(exe))
+    return log
+
+
+def test_ncu_profile_reads_compressed_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _fake_ncu(tmp_path, monkeypatch)
+    out = server.profile(["true"], tool="ncu", out_dir=str(tmp_path / "profiles"))
+    assert out["report"].endswith(".ncu-repz"), out
+    imported = json.loads(log.read_text().splitlines()[-1])
+    assert imported[imported.index("--import") + 1] == out["report"]
+    assert out["top"][0]["name"] == "rmsnorm_fwd_kernel"
+    rep = out["report"].removesuffix(".ncu-repz")
+    Path(rep + ".ncu-rep").write_bytes(b"")
+    assert server._ncu_report(rep) == rep + ".ncu-rep"
+    assert server._ncu_report(rep + "-missing") is None
+
+
+def test_disasm_prefers_the_exact_kernel_and_lists_other_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def cached(directory: str, name: str, mtime: int) -> Path:
+        p = tmp_path / directory / f"{name}.ptx"
+        p.parent.mkdir()
+        p.write_text(f"// {directory}/{name}\n")
+        os.utime(p, (mtime, mtime))
+        return p
+
+    oldest = cached("a", "foo", 100)
+    cached("b", "foo_rows", 300)  # newest, but only contains the name
+    newer = cached("c", "foo", 200)  # another specialization of foo
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    out = server.disasm("triton-cache", level="ptx", kernel="foo")
+    assert out["path"] == str(newer)
+    assert out["other_matches"] == [str(oldest)]
+    out = server.disasm("triton-cache", level="ptx", kernel="foo_r")
+    assert out["path"].endswith("foo_rows.ptx")
+    assert "other_matches" not in out
 
 
 def test_ncu_details_missing_header(tmp_path: Path) -> None:
