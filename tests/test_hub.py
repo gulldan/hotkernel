@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 
 from hotkernel import server
+from hotkernel.measurement import timing
 from hotkernel.runtime import interpreter, process
 
 
@@ -52,7 +53,7 @@ def test_compare_hub_candidates(
             "tensor_copy_calls": 16 if name == "liger" else 0,
         }
 
-    monkeypatch.setattr(server, "verify", verify)
+    monkeypatch.setattr(timing, "verify", verify)
     monkeypatch.setattr(server, "torch_trace", trace)
     result = server.compare_hub(baseline.name, cwd=str(tmp_path))
 

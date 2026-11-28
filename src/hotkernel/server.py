@@ -50,6 +50,9 @@ from hotkernel import __version__
 from hotkernel.device import calibration, info, specs
 from hotkernel.device.calibration import calibrate
 from hotkernel.device.info import gpu_info
+from hotkernel.measurement import timing, verdict
+from hotkernel.measurement.leaderboard import record
+from hotkernel.measurement.timing import bench, verify
 from hotkernel.roofline import floors
 from hotkernel.roofline.tool import roofline
 from hotkernel.runtime import interpreter, parsing, process, toolchain
@@ -95,54 +98,7 @@ def __getattr__(name: str) -> MCPServer:
     raise AttributeError(name)
 
 
-_MIN_RUNS = 2  # timed runs a sample std needs
-
-
 # --------------------------------------------------------------------------- tools
-
-
-def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
-    script: str,
-    *,
-    n: int = 5,
-    args: list[str] | None = None,
-    cwd: str | None = None,
-    timeout: int = process.DEFAULT_TIMEOUT,
-    warmup: int = 1,
-) -> dict[str, Any]:
-    """Run a Python script n times in the user's interpreter and aggregate its timing.
-
-    Contract: the script prints one JSON line to stdout containing at least {"ms": <float>}
-    and optionally {"ok": <bool>} for a correctness check. A run that prints ok=false counts as
-    a sample (all_ok is then false); a run without the JSON line is an error. Returns mean/sample
-    std/min over the n timed runs plus every raw sample, so a LEADERBOARD row can cite n and seed.
-    """
-    if n < 1 or warmup < 0:
-        return {"error": "Use n >= 1 and warmup >= 0"}
-    py = interpreter.python_or_error()
-    if isinstance(py, dict):
-        return py
-    cmd = [py, script, *(args or [])]
-    runs = []
-    for i in range(warmup + n):
-        r = _run_target(cmd, cwd, timeout)
-        if "error" in r:
-            return {
-                "error": f"script failed on run {i}: {r['error']}",
-                "cmd": cmd,
-                "detail": {k: v for k, v in r.items() if k != "error"},
-            }
-        if i >= warmup:
-            runs.append(r)
-    raw = [r["json"] for r in runs]
-    return {
-        "cmd": cmd,
-        "warmup": warmup,
-        **_stats([r["ms"] for r in runs]),
-        "all_ok": all(r["ok"] for r in runs),
-        "samples": raw,
-        "roofline_inputs": {k: raw[0].get(k) for k in ("min_bytes", "flops") if k in raw[0]},
-    }
 
 
 def _shorten_profile_names(trace: dict[str, Any]) -> None:
@@ -636,9 +592,9 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
     capture = {}
     try:
         if engine:
-            if times_file or layers_file or n < _MIN_RUNS or timeout <= 0:
+            if times_file or layers_file or n < verdict.MIN_RUNS or timeout <= 0:
                 return {
-                    "error": f"Use an engine with n >= {_MIN_RUNS} and a positive timeout, "
+                    "error": f"Use an engine with n >= {verdict.MIN_RUNS} and a positive timeout, "
                     "or two exports"
                 }
             plan = Path(engine).expanduser().resolve()
@@ -754,223 +710,6 @@ def disasm(
 # --------------------------------------------------------------------------- verify / record
 
 
-def _run_target(cmd: list[str], cwd: str | None, timeout: int) -> dict[str, Any]:
-    """Run a contract script once.
-
-    A JSON line with ok=false and a non-zero exit is a valid 'incorrect' result, not a crash;
-    no JSON line at all is an error.
-    """
-    r = process.run_gpu(cmd, cwd=cwd, timeout=timeout)
-    if "error" in r:
-        return r
-    j = parsing.last_json_line(r["stdout"])
-    if j is None or "ms" not in j:
-        return {
-            "error": f"script exited {r['returncode']} without a JSON line carrying 'ms'",
-            "stdout_tail": r["stdout"][-2000:],
-            "stderr_tail": r["stderr"][-2000:],
-        }
-    return {"ms": float(j["ms"]), "ok": bool(j.get("ok", True)), "json": j, "wall_s": r["wall_s"]}
-
-
-def _stats(xs: list[float]) -> dict[str, Any]:
-    n = len(xs)
-    return {
-        "n": n,
-        "mean_ms": round(statistics.fmean(xs), 5),
-        "std_ms": round(statistics.stdev(xs), 5) if n > 1 else 0.0,
-        "min_ms": round(min(xs), 5),
-        "max_ms": round(max(xs), 5),
-        "samples_ms": [round(x, 5) for x in xs],
-    }
-
-
-def _decide(
-    b: list[float], c: list[float], b_ok: list[bool], c_ok: list[bool], mismatch: list[str]
-) -> dict[str, Any]:
-    """Apply the verdict rules, kept free of I/O so they can be unit-tested.
-
-    invalid     the two scripts do not measure the same thing, or the baseline fails itself
-    incorrect   any candidate run printed ok=false (no speedup is reported)
-    faster/slower   |mean_b - mean_c| > 2 * sqrt(std_b^2/n + std_c^2/n)  (sample std)
-    inconclusive    otherwise: the difference is inside the noise, run again or change more
-    """
-    out = {
-        "baseline": _stats(b),
-        "candidate": _stats(c),
-        "baseline_all_ok": all(b_ok),
-        "candidate_all_ok": all(c_ok),
-        "contract_mismatch": mismatch,
-    }
-    if mismatch:
-        out.update(
-            verdict="invalid",
-            speedup=None,
-            reason="baseline and candidate disagree on "
-            + ", ".join(mismatch)
-            + "; a candidate must hand its function to the baseline's run() and keep "
-            "its target, shapes, rotation, derived inputs, dtype, iters, seed, "
-            "tolerances or exact mode, edge cases, reference and timing, on the same GPU",
-        )
-        return out
-    if not all(b_ok):
-        out.update(
-            verdict="invalid",
-            speedup=None,
-            reason="the baseline failed its own correctness check; fix the target first",
-        )
-        return out
-    if not all(c_ok):
-        out.update(
-            verdict="incorrect",
-            speedup=None,
-            reason=f"candidate printed ok=false in {c_ok.count(False)} of {len(c_ok)} runs; "
-            "no speedup is reported for incorrect output",
-        )
-        return out
-    n = min(len(b), len(c))
-    sb, sc = out["baseline"]["std_ms"], out["candidate"]["std_ms"]
-    delta = out["baseline"]["mean_ms"] - out["candidate"]["mean_ms"]
-    threshold = 2.0 * math.sqrt(sb**2 / n + sc**2 / n)
-    significant = abs(delta) > threshold
-    speedup = out["baseline"]["mean_ms"] / out["candidate"]["mean_ms"]
-    verdict = ("faster" if delta > 0 else "slower") if significant else "inconclusive"
-    out.update(
-        speedup=round(speedup, 4),
-        delta_ms=round(delta, 5),
-        threshold_ms=round(threshold, 5),
-        significant=significant,
-        verdict=verdict,
-        reason=(
-            f"candidate mean {out['candidate']['mean_ms']:.4f} ms vs baseline "
-            f"{out['baseline']['mean_ms']:.4f} ms; |delta| {abs(delta):.4f} ms "
-            f"{'>' if significant else '<='} 2*SE {threshold:.4f} ms (n={n})"
-        ),
-    )
-    return out
-
-
-def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
-    candidate: str,
-    baseline: str,
-    *,
-    n: int = 7,
-    warmup: int = 2,
-    args: list[str] | None = None,
-    cwd: str | None = None,
-    timeout: int = process.DEFAULT_TIMEOUT,
-) -> dict[str, Any]:
-    """Decide whether a candidate script beats the baseline script.
-
-    Both follow the bench contract (print one JSON line with "ms" and "ok"). Runs them
-    interleaved (baseline, candidate, baseline, candidate, ...) warmup+n times each, back to
-    back on the same card, discards the warmup pairs, and returns mean/std/min for both plus a
-    verdict:
-    'faster' or 'slower' when |mean_b - mean_c| > 2*sqrt(std_b^2/n + std_c^2/n),
-    'inconclusive' otherwise, 'incorrect' if the candidate printed ok=false in any run (then no
-    speedup is reported), 'invalid' if the two scripts disagree on target, shape(s), rotation,
-    derive/inputs, dtype, iters, seed, rtol/atol, exact, cases, reference, protocol/timing or
-    GPU, or the baseline fails its own check. Needs n >= 2. Also records gpu, driver, power
-    limit, timestamp and the exact commands. Pass the result to record().
-    """
-    if n < _MIN_RUNS or warmup < 0:
-        return {"error": f"Use n >= {_MIN_RUNS} and warmup >= 0"}
-    py = interpreter.python_or_error()
-    if isinstance(py, dict):
-        return py
-    b_cmd = [py, baseline, *(args or [])]
-    c_cmd = [py, candidate, *(args or [])]
-    t0 = time.perf_counter()
-    runs: dict[str, list[dict[str, Any]]] = {"baseline": [], "candidate": []}
-    for i in range(warmup + n):
-        for label, cmd in (("baseline", b_cmd), ("candidate", c_cmd)):
-            r = _run_target(cmd, cwd, timeout)
-            if "error" in r:
-                return {
-                    "error": f"{label} failed on run {i}: {r['error']}",
-                    "cmd": cmd,
-                    "detail": {k: v for k, v in r.items() if k != "error"},
-                }
-            if i >= warmup:
-                runs[label].append(r)
-    b_json, c_json = runs["baseline"][0]["json"], runs["candidate"][0]["json"]
-    # The candidate must measure the same thing the same way: same inputs, iteration count,
-    # seed, correctness bar, and timing protocol (a candidate timed under an older protocol, or
-    # checked with looser tolerances, is not comparable, whatever its number says).
-    mismatch = [
-        k
-        for k in (
-            "shape",
-            "dtype",
-            "iters",
-            "seed",
-            "protocol",
-            "timing",
-            "target",
-            "shapes",
-            "rotate",
-            "rtol",
-            "atol",
-            "reference",
-            "derive",
-            "inputs",
-            "exact",
-            "cases",
-        )
-        if k in b_json and b_json.get(k) != c_json.get(k)
-    ]
-    mismatch.extend(
-        k
-        for k in ("gpu", "sm", "gpu_uuid")
-        if k in b_json and k in c_json and b_json[k] != c_json[k]
-    )
-    out = _decide(
-        [r["ms"] for r in runs["baseline"]],
-        [r["ms"] for r in runs["candidate"]],
-        [r["ok"] for r in runs["baseline"]],
-        [r["ok"] for r in runs["candidate"]],
-        mismatch,
-    )
-    out.update(
-        {
-            "n": n,
-            "warmup": warmup,
-            "order": "interleaved baseline/candidate",
-            "cmds": {"baseline": b_cmd, "candidate": c_cmd},
-            "cwd": cwd,
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "wall_s": round(time.perf_counter() - t0, 1),
-            "contract": {
-                k: b_json.get(k)
-                for k in (
-                    "shape",
-                    "dtype",
-                    "iters",
-                    "seed",
-                    "protocol",
-                    "timing",
-                    "rotation_k",
-                    "rotation_bytes",
-                    "l2_bytes",
-                    "torch",
-                )
-                if k in b_json
-            },
-            # What to pass to roofline(): the target's own traffic floor and nominal flop count.
-            "roofline_inputs": {k: b_json.get(k) for k in ("min_bytes", "flops") if k in b_json},
-            "candidate_extra": {
-                k: v for k, v in c_json.items() if k not in b_json and k not in ("ms", "ok")
-            },
-            "note": "speedup = this call's baseline mean / candidate mean and moves with the "
-            "baseline's run-to-run noise (a few %); to rank hypotheses against each other "
-            "compare candidate mean_ms, which is what record() uses for keep",
-            **info.nvidia_smi_state(b_json.get("gpu"), b_json.get("gpu_uuid")),
-            **{k: b_json[k] for k in ("sm", "gpu_uuid") if k in b_json},
-        }
-    )
-    return out
-
-
 def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is an error
     baseline: str,
     *,
@@ -998,8 +737,8 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
         }
     if not target.is_file():
         return {"error": f"Baseline file not found: {target}"}
-    if n < _MIN_RUNS or warmup < 0:
-        return {"error": f"Use n >= {_MIN_RUNS} and warmup >= 0"}
+    if n < verdict.MIN_RUNS or warmup < 0:
+        return {"error": f"Use n >= {verdict.MIN_RUNS} and warmup >= 0"}
 
     py = interpreter.python_or_error()
     if isinstance(py, dict):
@@ -1020,7 +759,7 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
             script = Path(directory) / f"{name}.py"
             script.write_text(candidate_script(target, operation, name), encoding="utf-8")
             scripts[name] = str(script)
-            verification = verify(
+            verification = timing.verify(
                 str(script), str(target), n=n, warmup=warmup, args=args, cwd=cwd, timeout=timeout
             )
             attempts.append({"name": name, **spec.provenance(), "verification": verification})
@@ -1150,8 +889,8 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     warmed CPU/CUDA hotspots, hardware peaks and compatible Hub kernel leads.
     try_compile adds a correctness check and interleaved timing against torch.compile.
     """
-    if n < _MIN_RUNS or top < 1:
-        return {"error": f"Use n >= {_MIN_RUNS} and top >= 1"}
+    if n < verdict.MIN_RUNS or top < 1:
+        return {"error": f"Use n >= {verdict.MIN_RUNS} and top >= 1"}
     start = time.perf_counter()
     report = interpreter.run_torch_worker(
         "analyze", script, top, args=args, cwd=cwd, timeout=timeout, n=n, try_compile=try_compile
@@ -1163,7 +902,7 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     _shorten_profile_names(trace)
     samples = report.pop("samples_ms")
     report["latency"] = {
-        **_stats(samples),
+        **verdict.stats(samples),
         "p50_ms": round(statistics.median(samples), 5),
         "p95_ms": round(statistics.quantiles(samples, n=100, method="inclusive")[94], 5),
         "serial_calls_per_s": round(1000 / statistics.fmean(samples), 2),
@@ -1188,7 +927,7 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         trial = report["compile"]
         _shorten_profile_names(trial["profile"])
         trial["profile"].pop("aten_ops")
-        trial["comparison"] = _decide(
+        trial["comparison"] = verdict.decide(
             trial.pop("eager_ms"),
             trial.pop("compiled_ms"),
             [True] * n,
@@ -1197,243 +936,6 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         )
     report["time_to_report_s"] = round(time.perf_counter() - start, 3)
     return report
-
-
-_LEADERBOARD_INTRO = """# Leaderboard
-
-Every row below is generated by the `record()` tool from the JSON logs in `results/<target>/`;
-each call rebuilds the whole table from those files, so it can always be reproduced from the
-raw data and nobody edits it by hand. Each log is one `verify()` result: baseline and candidate
-run interleaved on the stated card, n runs each after warmup, same shape, same dtype, same
-power limit, timed by the target's baseline (protocol 3: inputs rotate over buffers larger than
-twice the L2, no flush; the `timing` field in each log says so). The Speedup cell is filled
-only when the verdict was `faster` (the gap beat 2 * sqrt(std_b^2/n + std_c^2/n) and every
-candidate run passed the correctness check); otherwise it says `no gain`, `incorrect` or
-`invalid`. Speedup is relative to the baseline script in `examples/`, never to a vendor
-library. The log link holds every sample, the exact commands, driver, clock and temperature.
-
-"""
-_LEADERBOARD_COLUMNS = (
-    "| Target | GPU | Power | Baseline mean ms (n) | Candidate mean ms (n) | Speedup | "
-    "What changed | Date | Commit | Who |\n"
-    "|--------|-----|-------|----------------------|-----------------------|---------|"
-    "--------------|------|--------|-----|\n"
-)
-_SUPERSEDED_INTRO = """
-## Superseded, not counted
-
-Logs kept under `results/<target>/superseded-<reason>/`. They were measured under an earlier
-timing protocol and are not comparable with the table above; they stay so nothing disappears.
-
-"""
-
-
-def _speedup_cell(v: dict[str, Any]) -> str:
-    verdict = v.get("verdict")
-    if verdict == "faster" and v.get("speedup"):
-        return f"{v['speedup']:.2f}x"
-    if verdict in ("slower", "inconclusive"):
-        return "no gain"
-    return str(verdict)  # incorrect / invalid
-
-
-def _leaderboard_row(payload: dict[str, Any], log_path: Path, base: Path) -> str:
-    v = payload["verify"]
-    b, c = v["baseline"], v["candidate"]
-    power = f"{v['power_limit_w']:.0f} W" if v.get("power_limit_w") else ""
-    rel_log = log_path.relative_to(base).as_posix()
-    what = " ".join((payload.get("note") or "").replace("|", "/").split())
-    what = f"{what} ([log]({rel_log}))" if what else f"[log]({rel_log})"
-    stamp = payload.get("recorded_at") or ""
-    date = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}" if len(stamp) >= len("YYYYMMDD") else ""
-    return (
-        f"| {payload.get('target', '')} | {v.get('gpu') or ''} | {power} | "
-        f"{b['mean_ms']:.4f} ({b['n']}) | {c['mean_ms']:.4f} ({c['n']}) | {_speedup_cell(v)} | "
-        f"{what} | {date} | {payload.get('commit', '')} | {payload.get('who', '')} |\n"
-    )
-
-
-def _read_record(p: Path) -> dict[str, Any] | None:
-    """Return a record() log, or None for any other JSON that happens to live under results/."""
-    try:
-        d = json.loads(p.read_text())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    v = d.get("verify") if isinstance(d, dict) else None
-    if isinstance(v, dict) and "target" in d and {"verdict", "baseline", "candidate"} <= set(v):
-        return d
-    return None
-
-
-def _rebuild_leaderboard(base: Path) -> dict[str, Any]:
-    """Regenerate LEADERBOARD.md from the record() logs under results/.
-
-    Current rows come from results/<target>/*.json, sorted by target then time;
-    results/<target>/superseded-*/*.json are listed separately and not counted.
-    """
-    current: list[tuple[str, str, str]] = []
-    superseded: list[tuple[str, str, str]] = []
-    results = base / "results"
-    if results.is_dir():
-        for tdir in sorted(p for p in results.iterdir() if p.is_dir()):
-            for p in sorted(tdir.glob("*.json")):
-                d = _read_record(p)
-                if d is not None:
-                    current.append(
-                        (
-                            d.get("target", ""),
-                            d.get("recorded_at", ""),
-                            _leaderboard_row(d, p, base),
-                        )
-                    )
-            for sdir in sorted(p for p in tdir.glob("superseded*") if p.is_dir()):
-                reason = sdir.name.removeprefix("superseded").strip("-_ ") or "superseded"
-                for p in sorted(sdir.glob("*.json")):
-                    d = _read_record(p)
-                    if d is not None:
-                        superseded.append(
-                            (
-                                d.get("target", ""),
-                                d.get("recorded_at", ""),
-                                f"| {reason} " + _leaderboard_row(d, p, base),
-                            )
-                        )
-    text = _LEADERBOARD_INTRO + _LEADERBOARD_COLUMNS + "".join(r for _, _, r in sorted(current))
-    if superseded:
-        text += (
-            _SUPERSEDED_INTRO
-            + "| Reason "
-            + _LEADERBOARD_COLUMNS.replace("\n|--", "\n|--------|--", 1)
-            + "".join(r for _, _, r in sorted(superseded))
-        )
-    (base / "LEADERBOARD.md").write_text(text)
-    return {"rows": len(current), "superseded_rows": len(superseded)}
-
-
-def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert advice
-    target: str,
-    verify_result: dict[str, Any] | str,
-    note: str = "",
-    who: str = "",
-    cwd: str | None = None,
-) -> dict[str, Any]:
-    """Write a verify() result to results/<target>/ and regenerate LEADERBOARD.md.
-
-    The log is results/<target>/<timestamp>.json; the table is rebuilt from every log under
-    results/, so it is always reproducible from the raw files. The Speedup cell is filled only
-    when the verdict is 'faster'; otherwise it says 'no gain', 'incorrect' or 'invalid'. Call it
-    after every verify(), win or lose; never edit LEADERBOARD.md by hand. `note` is the one-line
-    "what changed"; `who` says honestly who produced the candidate, e.g. 'agent:<model> running
-    kernel-speedrun unattended' or 'hand-written by <who> during tool bring-up'.
-    """
-    if isinstance(verify_result, str):
-        try:
-            verify_result = json.loads(verify_result)
-        except json.JSONDecodeError as e:
-            return {"error": f"verify_result is not JSON: {e}"}
-    v = verify_result
-    if not isinstance(v, dict) or not {"verdict", "baseline", "candidate"} <= set(v):
-        return {
-            "error": "verify_result must be the object returned by verify() "
-            "(it needs verdict, baseline and candidate)"
-        }
-    base = Path(cwd) if cwd is not None and cwd != "" else Path.cwd()
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", target).strip("_") or "target"
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    log_dir = base / "results" / safe
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / f"{stamp}.json"
-    for i in range(1, 1000):  # two records in the same second must not overwrite each other
-        if not log_path.exists():
-            break
-        log_path = log_dir / f"{stamp}-{i}.json"
-    git = process.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(base), timeout=30)
-    commit = git["stdout"].strip() if git.get("returncode") == 0 else ""
-    # The verdict is relative to the baseline, so once a good candidate exists every later
-    # variant is still 'faster'. `keep` therefore compares the candidate mean with the best
-    # earlier 'faster' row that has the same `who` (the agent's own rows in this run; the
-    # prompt puts the run id in `who`). All comparisons use the same card model and power limit.
-    # The all-time best for this target and device is reported too, but
-    # its code may belong to another run, so it never drives the advice.
-    best_same_who: tuple[float, str] | None = None
-    best_all: tuple[float, str] | None = None
-    for p in sorted(log_dir.glob("*.json")):
-        d = _read_record(p)
-        if d is None or d["verify"].get("verdict") != "faster":
-            continue
-        previous = d["verify"]
-        if any(previous.get(key) != v.get(key) for key in ("gpu", "power_limit_w")):
-            continue
-        if previous.get("sm") and v.get("sm") and previous["sm"] != v["sm"]:
-            continue
-        c_ms, rel = float(previous["candidate"]["mean_ms"]), p.relative_to(base).as_posix()
-        if best_all is None or c_ms < best_all[0]:
-            best_all = (c_ms, rel)
-        if d.get("who") == who and (best_same_who is None or c_ms < best_same_who[0]):
-            best_same_who = (c_ms, rel)
-    this_ms = v["candidate"]["mean_ms"]
-    improved = v["verdict"] == "faster" and (best_same_who is None or this_ms < best_same_who[0])
-    payload = {
-        "target": target,
-        "note": note,
-        "who": who,
-        "commit": commit,
-        "recorded_at": stamp,
-        "verify": v,
-    }
-    log_path.write_text(json.dumps(payload, indent=1) + "\n")
-    counts = _rebuild_leaderboard(base)
-    noise = 2.0 * float(v["candidate"].get("std_ms") or 0.0)
-    timed = v["verdict"] in ("faster", "inconclusive", "slower")
-    equivalent = (
-        not improved and timed and best_same_who is not None and this_ms - best_same_who[0] <= noise
-    )
-    if improved:
-        advice = (
-            "keep this change: lowest candidate mean among your rows so far "
-            "(compare candidate mean_ms between hypotheses, not speedups; the speedup "
-            "moves with the baseline's noise)"
-        )
-    elif equivalent and v["verdict"] == "faster":
-        advice = (
-            f"same as your best within noise ({this_ms:.4f} vs {best_same_who[0]:.4f} ms, "
-            f"2*std {noise:.4f} ms): a re-run or an equivalent change; nothing to revert, "
-            "but it does not count as an improvement"
-        )
-    elif equivalent:
-        advice = (
-            f"matches your best within noise ({this_ms:.4f} vs {best_same_who[0]:.4f} ms, "
-            f"2*std {noise:.4f} ms) but the verdict against the baseline is "
-            f"'{v['verdict']}'; nothing to revert. If this is a re-run of the kept code, "
-            "the earlier win did not reproduce"
-        )
-    elif v["verdict"] == "faster" and best_same_who is not None:
-        advice = (
-            f"revert to your own best ({best_same_who[0]:.4f} ms, {best_same_who[1]}); "
-            "this row is faster than the baseline but not better than that"
-        )
-    else:
-        advice = "revert or fix the candidate; this row is not a win"
-    return {
-        "log": str(log_path),
-        "leaderboard": str(base / "LEADERBOARD.md"),
-        "row": _leaderboard_row(payload, log_path, base).strip(),
-        "verdict": v["verdict"],
-        "speedup_cell": _speedup_cell(v),
-        "candidate_mean_ms": this_ms,
-        "keep": improved,
-        "improved_on_best": improved,
-        "equivalent_to_best": equivalent,
-        "previous_best_candidate_ms": best_same_who[0] if best_same_who else None,
-        "previous_best_log": best_same_who[1] if best_same_who else None,
-        "previous_best_scope": "rows with the same author, GPU model and power limit",
-        "all_time_best_candidate_ms": best_all[0] if best_all else None,
-        "all_time_best_log": best_all[1] if best_all else None,
-        "all_time_best_note": "For this GPU model and power limit. The log identifies the "
-        "candidate command and may belong to another run.",
-        "advice": advice,
-        **counts,
-    }
 
 
 _TOOLS = (

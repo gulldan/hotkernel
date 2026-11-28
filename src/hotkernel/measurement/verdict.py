@@ -1,0 +1,87 @@
+"""Timing statistics and the verdict rules, free of I/O so they can be unit-tested."""
+
+from __future__ import annotations
+
+import math
+import statistics
+from typing import Any
+
+MIN_RUNS = 2  # timed runs a sample std needs
+
+
+def stats(xs: list[float]) -> dict[str, Any]:
+    """Summarize timing samples in ms: n, mean, sample std, min, max and the samples."""
+    n = len(xs)
+    return {
+        "n": n,
+        "mean_ms": round(statistics.fmean(xs), 5),
+        "std_ms": round(statistics.stdev(xs), 5) if n > 1 else 0.0,
+        "min_ms": round(min(xs), 5),
+        "max_ms": round(max(xs), 5),
+        "samples_ms": [round(x, 5) for x in xs],
+    }
+
+
+def decide(
+    b: list[float], c: list[float], b_ok: list[bool], c_ok: list[bool], mismatch: list[str]
+) -> dict[str, Any]:
+    """Apply the verdict rules, kept free of I/O so they can be unit-tested.
+
+    invalid     the two scripts do not measure the same thing, or the baseline fails itself
+    incorrect   any candidate run printed ok=false (no speedup is reported)
+    faster/slower   |mean_b - mean_c| > 2 * sqrt(std_b^2/n + std_c^2/n)  (sample std)
+    inconclusive    otherwise: the difference is inside the noise, run again or change more
+    """
+    out = {
+        "baseline": stats(b),
+        "candidate": stats(c),
+        "baseline_all_ok": all(b_ok),
+        "candidate_all_ok": all(c_ok),
+        "contract_mismatch": mismatch,
+    }
+    if mismatch:
+        out.update(
+            verdict="invalid",
+            speedup=None,
+            reason="baseline and candidate disagree on "
+            + ", ".join(mismatch)
+            + "; a candidate must hand its function to the baseline's run() and keep "
+            "its target, shapes, rotation, derived inputs, dtype, iters, seed, "
+            "tolerances or exact mode, edge cases, reference and timing, on the same GPU",
+        )
+        return out
+    if not all(b_ok):
+        out.update(
+            verdict="invalid",
+            speedup=None,
+            reason="the baseline failed its own correctness check; fix the target first",
+        )
+        return out
+    if not all(c_ok):
+        out.update(
+            verdict="incorrect",
+            speedup=None,
+            reason=f"candidate printed ok=false in {c_ok.count(False)} of {len(c_ok)} runs; "
+            "no speedup is reported for incorrect output",
+        )
+        return out
+    n = min(len(b), len(c))
+    sb, sc = out["baseline"]["std_ms"], out["candidate"]["std_ms"]
+    delta = out["baseline"]["mean_ms"] - out["candidate"]["mean_ms"]
+    threshold = 2.0 * math.sqrt(sb**2 / n + sc**2 / n)
+    significant = abs(delta) > threshold
+    speedup = out["baseline"]["mean_ms"] / out["candidate"]["mean_ms"]
+    verdict = ("faster" if delta > 0 else "slower") if significant else "inconclusive"
+    out.update(
+        speedup=round(speedup, 4),
+        delta_ms=round(delta, 5),
+        threshold_ms=round(threshold, 5),
+        significant=significant,
+        verdict=verdict,
+        reason=(
+            f"candidate mean {out['candidate']['mean_ms']:.4f} ms vs baseline "
+            f"{out['baseline']['mean_ms']:.4f} ms; |delta| {abs(delta):.4f} ms "
+            f"{'>' if significant else '<='} 2*SE {threshold:.4f} ms (n={n})"
+        ),
+    )
+    return out

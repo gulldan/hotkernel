@@ -25,10 +25,10 @@ import pytest
 
 from hotkernel import server
 from hotkernel.device import arch, driver, info, specs
+from hotkernel.measurement.verdict import decide
 from hotkernel.roofline import floors
 from hotkernel.runtime import interpreter, parsing, process, toolchain
 from hotkernel.server import (
-    _decide,
     _short_kernel_name,
     memory_transfers,
     record,
@@ -572,7 +572,7 @@ B = [0.330, 0.325, 0.328, 0.331, 0.327, 0.329, 0.326]  # baseline-like samples, 
 
 def test_decide_faster_when_gap_beats_noise() -> None:
     c = [0.110, 0.108, 0.112, 0.109, 0.111, 0.110, 0.108]
-    d = _decide(B, c, [True] * 7, [True] * 7, [])
+    d = decide(B, c, [True] * 7, [True] * 7, [])
     assert d["verdict"] == "faster"
     assert d["significant"]
     assert d["speedup"] == pytest.approx(0.328 / 0.1097, rel=1e-3)
@@ -582,7 +582,7 @@ def test_decide_faster_when_gap_beats_noise() -> None:
 
 def test_decide_inconclusive_inside_noise() -> None:
     c = [0.329, 0.326, 0.327, 0.330, 0.328, 0.327, 0.329]
-    d = _decide(B, c, [True] * 7, [True] * 7, [])
+    d = decide(B, c, [True] * 7, [True] * 7, [])
     assert d["verdict"] == "inconclusive"
     assert not d["significant"]
     assert d["speedup"] is not None  # reported, but not a win
@@ -590,12 +590,12 @@ def test_decide_inconclusive_inside_noise() -> None:
 
 def test_decide_slower() -> None:
     c = [0.50, 0.51, 0.49, 0.50, 0.52, 0.50, 0.51]
-    assert _decide(B, c, [True] * 7, [True] * 7, [])["verdict"] == "slower"
+    assert decide(B, c, [True] * 7, [True] * 7, [])["verdict"] == "slower"
 
 
 def test_decide_incorrect_reports_no_speedup() -> None:
     c = [0.01] * 7  # absurdly fast, but one run failed the check
-    d = _decide(B, c, [True] * 7, [True] * 6 + [False], [])
+    d = decide(B, c, [True] * 7, [True] * 6 + [False], [])
     assert d["verdict"] == "incorrect"
     assert d["speedup"] is None
     assert "no speedup" in d["reason"]
@@ -603,8 +603,8 @@ def test_decide_incorrect_reports_no_speedup() -> None:
 
 def test_decide_invalid_on_contract_mismatch_or_bad_baseline() -> None:
     c = [0.01] * 7
-    assert _decide(B, c, [True] * 7, [True] * 7, ["shape"])["verdict"] == "invalid"
-    assert _decide(B, c, [False] + [True] * 6, [True] * 7, [])["verdict"] == "invalid"
+    assert decide(B, c, [True] * 7, [True] * 7, ["shape"])["verdict"] == "invalid"
+    assert decide(B, c, [False] + [True] * 6, [True] * 7, [])["verdict"] == "invalid"
 
 
 def _contract_script(path: Path, *, ok: bool = True, **line: object) -> str:
