@@ -17,6 +17,9 @@ from torch.profiler import ProfilerActivity, profile
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    # The GEMM call, its arguments and the fp32 reference its output is checked against.
+    Gemm = tuple[Callable[..., torch.Tensor], tuple[torch.Tensor, ...], torch.Tensor | None]
+
 _RUNTIME_ROWS = (
     "cudaLaunchKernel",
     "cudaDeviceSynchronize",
@@ -36,7 +39,11 @@ _RUNTIME_ROWS = (
 )
 _COPY_SHAPE = (4096, 8192)
 _GEMM_N = 8192
+_FP64_N = 2048  # FP64 runs at 1/64 of FP32 on GeForce and GB10; 8192^3 would take minutes
 _CALIBRATION_ITERS = 50
+_REL_TOL = 2e-2
+_NVFP4_BLOCK = 16
+_FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
 def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler row
@@ -249,28 +256,147 @@ def _analyze(script: str, top: int, n: int, *, try_compile: bool) -> dict[str, A
         return report
 
 
-def _gemm(
-    time_kernel: Callable[..., float],
-    fn: Callable[..., torch.Tensor],
-    a: torch.Tensor,
-    b: torch.Tensor,
-) -> dict[str, Any]:
-    ms = time_kernel(fn, [(a, b)], iters=_CALIBRATION_ITERS)
-    flops = 2 * a.shape[0] * a.shape[1] * b.shape[1]
-    return {"ms": round(ms, 5), "tflops": round(flops / ms / 1e9, 1)}
+def _float_gemm(dtype: torch.dtype, n: int = _GEMM_N) -> Gemm:
+    a, b = (torch.randn(n, n, device="cuda").to(dtype) for _ in range(2))
+    exact = dtype in (torch.float32, torch.float64)
+    return torch.matmul, (a, b), None if exact else a.float() @ b.float()
 
 
-def _scaled_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    one = torch.ones((), device=a.device)
-    # F.scaled_mm exists only in recent torch; _scaled_mm runs on every fp8-capable release.
-    return torch._scaled_mm(a, b.t(), scale_a=one, scale_b=one, out_dtype=torch.bfloat16)  # noqa: SLF001
+def _tf32() -> Gemm:
+    a, b = (torch.randn(_GEMM_N, _GEMM_N, device="cuda") for _ in range(2))
+    return torch.matmul, (a, b), a @ b
+
+
+def _int8() -> Gemm:
+    a, b = (
+        torch.randint(-128, 128, (_GEMM_N, _GEMM_N), dtype=torch.int8, device="cuda")
+        for _ in range(2)
+    )
+
+    def call(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        # Column-major B: cuBLASLt's int8 kernels for row-major B ran at a quarter of the rate
+        # (146 against 610 TOPS on an RTX 4090, 61 against 154 on a GB10).
+        return torch._int_mm(a, b.t())  # noqa: SLF001 -- torch's int8 GEMM
+
+    return call, (a, b), a.float() @ b.float().t()
+
+
+def _fp8() -> Gemm:
+    a, b = (torch.randn(_GEMM_N, _GEMM_N, device="cuda").to(torch.float8_e4m3fn) for _ in range(2))
+    one = torch.ones((), device="cuda")
+
+    def call(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        # F.scaled_mm exists only in recent torch; _scaled_mm runs on every fp8-capable release.
+        return torch._scaled_mm(a, b.t(), scale_a=one, scale_b=one, out_dtype=torch.bfloat16)  # noqa: SLF001
+
+    return call, (a, b), a.float() @ b.float().t()
+
+
+def _swizzled(scale: torch.Tensor) -> torch.Tensor:
+    """Lay scales out as cuBLAS's block scaling wants them: 128x4 tiles, each stored as 32x16.
+
+    https://docs.nvidia.com/cuda/cublas/index.html#d-block-scaling-factors-layout; rows divide
+    by 128 and columns by 4 at the calibration shape, so there is no padding.
+    """
+    rows, cols = scale.shape
+    tiles = scale.view(torch.uint8).view(rows // 128, 128, cols // 4, 4).permute(0, 2, 1, 3)
+    return tiles.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1).view(scale.dtype)
+
+
+def _block_operand(element: str, block: int) -> tuple[torch.Tensor, ...]:
+    """Draw one operand's codes, its swizzled block scales and the fp32 values they encode."""
+    n = _GEMM_N
+    if element == "fp4":
+        codes = torch.randint(0, 256, (n, n // 2), dtype=torch.uint8, device="cuda")
+        grid = torch.tensor([*_FP4_VALUES, *(-v for v in _FP4_VALUES)], device="cuda")
+        # Two e2m1 codes per byte, the first element in the low nibble.
+        pairs = (grid[(codes & 15).long()], grid[(codes >> 4).long()])
+        data, values = codes.view(torch.float4_e2m1fn_x2), torch.stack(pairs, -1).reshape(n, n)
+    else:
+        data = torch.randn(n, n, device="cuda").to(torch.float8_e4m3fn)
+        values = data.float()
+    if block == _NVFP4_BLOCK:
+        scale = (torch.rand(n, n // block, device="cuda") + 0.5).to(torch.float8_e4m3fn)
+        factor = scale.float()
+    else:
+        biased = torch.randint(125, 130, (n, n // block), dtype=torch.uint8, device="cuda")
+        scale, factor = biased.view(torch.float8_e8m0fnu), torch.exp2(biased.float() - 127)
+    return data, _swizzled(scale), values * factor.repeat_interleave(block, dim=1)
+
+
+def _block_scaled(element: str, block: int) -> Gemm:
+    """Build an MX or NV block-scaled GEMM through F.scaled_mm and its dequantized product."""
+    functional = torch.nn.functional
+    (a, scale_a, a_values), (b, scale_b, b_values) = (_block_operand(element, block) for _ in "ab")
+    recipe = getattr(functional.ScalingType, f"BlockWise1x{block}")
+    swizzle = functional.SwizzleType.SWIZZLE_32_4_4
+
+    def call(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return functional.scaled_mm(
+            a,
+            b.t(),
+            scale_a,
+            recipe,
+            scale_b,
+            recipe,
+            swizzle,
+            swizzle,
+            output_dtype=torch.bfloat16,
+        )
+
+    return call, (a, b), a_values @ b_values.t()
+
+
+_GEMMS: dict[str, Callable[[], Gemm]] = {
+    "fp64": lambda: _float_gemm(torch.float64, _FP64_N),
+    "fp32": lambda: _float_gemm(torch.float32),
+    "tf32": _tf32,
+    "fp16": lambda: _float_gemm(torch.float16),
+    "bf16": lambda: _float_gemm(torch.bfloat16),
+    "int8": _int8,
+    "fp8": _fp8,
+    "mxfp8": lambda: _block_scaled("fp8", 32),
+    "nvfp4": lambda: _block_scaled("fp4", _NVFP4_BLOCK),
+    "mxfp4": lambda: _block_scaled("fp4", 32),
+}
+_NO_GEMM = {
+    "fp6": "torch has no fp6 dtype",
+    "mxfp6": "torch has no fp6 dtype",
+    "int4": "torch has no int4 x int4 GEMM",
+}
+
+
+def _gemm(time_kernel: Callable[..., float], name: str) -> dict[str, Any]:
+    """Time one square GEMM and compare its last timed output with the fp32 reference."""
+    n = _FP64_N if name == "fp64" else _GEMM_N
+    try:
+        call, args, reference = _GEMMS[name]()
+        torch.set_float32_matmul_precision("high" if name == "tf32" else "highest")
+        outputs: list[torch.Tensor] = []
+        ms = time_kernel(call, [args], iters=_CALIBRATION_ITERS, outputs=outputs)
+    except Exception as error:  # noqa: BLE001 -- an op this torch or GPU lacks is a result, not a crash
+        return {"unsupported": " ".join(f"{type(error).__name__}: {error}".split())[:400]}
+    finally:
+        torch.set_float32_matmul_precision("highest")
+    result: dict[str, Any] = {"ms": round(ms, 5), "tflops": round(2 * n**3 / ms / 1e9, 1)}
+    if n != _GEMM_N:
+        result["shape"] = [n] * 3
+    if reference is not None:
+        err = float((outputs[-1].float() - reference).norm() / reference.norm())
+        result["rel_err"] = float(f"{err:.2g}")
+        if err > _REL_TOL:
+            del result["tflops"]
+            result["error"] = f"rel_err against the fp32 reference above {_REL_TOL}; not trusted"
+    return result
 
 
 def _calibrate(contract: str) -> dict[str, Any]:
     """Measure what this card reaches under the contract's timer.
 
-    Bandwidth: a device memcpy rotated over buffers larger than twice the L2, as
-    examples/copy_calibration.py does. Throughput: one square GEMM per dtype, FP32 with TF32 off.
+    Bandwidth: a device memcpy rotated over buffers larger than twice the L2. Throughput: one
+    square GEMM per type torch can run here, FP32 with TF32 off, block-scaled formats through
+    F.scaled_mm; every type with a lower precision than fp32 is checked against the fp32
+    product of its exact input values.
     """
     timer = runpy.run_path(contract)
     time_kernel = timer["time_kernel"]
@@ -299,25 +425,11 @@ def _calibrate(contract: str) -> dict[str, Any]:
         },
         "gemm": gemm,
     }
-    torch.set_float32_matmul_precision("highest")
-    gemms = {
-        "bf16": (torch.matmul, torch.bfloat16),
-        "fp16": (torch.matmul, torch.float16),
-        "fp32": (torch.matmul, torch.float32),
-        "fp8": (_scaled_mm, torch.float8_e4m3fn),
-    }
-    for name, (fn, dtype) in gemms.items():
-        result = {"error": "no FP8 tensor cores below sm_89"}
-        if name != "fp8" or (properties.major, properties.minor) >= (8, 9):
-            try:
-                a, b = (torch.randn(_GEMM_N, _GEMM_N, device="cuda").to(dtype) for _ in range(2))
-                result = _gemm(time_kernel, fn, a, b)
-            except RuntimeError as error:
-                result = {"error": f"{type(error).__name__}: {error}"[:500]}
-            a = b = None
-            torch.cuda.empty_cache()
-        gemm[name] = result
+    for name in _GEMMS:
+        gemm[name] = result = _gemm(time_kernel, name)
+        torch.cuda.empty_cache()
         report[f"{name}_tflops"] = result.get("tflops")
+    gemm.update({name: {"unsupported": reason} for name, reason in _NO_GEMM.items()})
     return report
 
 

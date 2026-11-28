@@ -42,7 +42,6 @@ include = ["src/hotkernel", "skills", "README.md", "README_zh.md", "LICENSE", "p
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["results"]  # archived agent output
 
 [tool.ruff.lint]
 select = ["ALL"]
@@ -66,15 +65,12 @@ ignore = [
   "N803", "N812",  # Triton constexpr arguments are UPPER_CASE; torch.nn.functional is F
 ]
 # Triton reads JIT kernel argument annotations, so kernel arguments stay bare.
-"examples/{copy_calibration,rmsnorm_candidate}.py" = ["ANN001", "ANN201", "ANN202"]
+"examples/rmsnorm_candidate.py" = ["ANN001", "ANN201", "ANN202"]
 "src/hotkernel/templates/**" = ["INP001"]  # data copied next to targets, never imported
 "scripts/**" = [
   "INP001",        # standalone scripts run from their own directory, not a package
   "T201",          # these command-line tools report on stdout
 ]
-
-[tool.ty.src]
-exclude = ["results"]
 
 [tool.ty.environment]
 # tests/fixtures imports the example baselines, which run from examples/.
@@ -84,9 +80,8 @@ extra-paths = ["examples"]
 all = "error"
 
 [tool.ty.analysis]
-# Not dev dependencies: torch, Triton and kernels live in the user's GPU interpreter, Pillow in
-# the GIF script's own `uv run --with pillow` environment.
-allowed-unresolved-imports = ["torch", "torch.**", "triton", "triton.**", "kernels", "PIL", "PIL.**"]
+# Not dev dependencies: torch, Triton and kernels live in the user's GPU interpreter.
+allowed-unresolved-imports = ["torch", "torch.**", "triton", "triton.**", "kernels"]
 
 [tool.ty.terminal]
 error-on-warning = true

@@ -4,15 +4,19 @@ They cover the CSV parsers, the JSON-line contract, roofline arithmetic, the ver
 rules and record()'s leaderboard row.
 
 Run with `uv run --extra dev pytest`. GPU-backed behaviour (bench, torch_trace, profile,
-verify end to end) is exercised by hand on the reference card; see docs/platform-matrix.md.
+verify end to end) is checked by hand on a machine with a GPU.
 """
 
 from __future__ import annotations
 
 import ast
+import fcntl
+import importlib.util
 import json
+import os
 import sqlite3
 import sys
+import threading
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -162,55 +166,157 @@ def test_ncu_details_parse(tmp_path: Path) -> None:
     assert second["bound_hint"].startswith("latency")
 
 
+@pytest.mark.parametrize(
+    ("throughput", "hint"),
+    [
+        (("25.11", "34.12", "39.23", "80.01"), "memory (L2 80%)"),  # byte loads, strided stores
+        (("20.00", "41.00", "91.60", "30.00"), "memory (L1 92%)"),
+        (("85.00", "30.00", "40.00", "70.00"), "memory"),
+        (("20.00", "88.00", "70.00", "40.00"), "compute"),
+        (("20.00", "30.00", "40.00", "50.00"), "latency (neither memory nor SM above 60% of peak)"),
+    ],
+)
+def test_ncu_bound_hint_names_the_busiest_unit(
+    tmp_path: Path, throughput: tuple[str, str, str, str], hint: str
+) -> None:
+    metrics = ("DRAM Throughput", "Compute (SM) Throughput", "L1/TEX Cache Throughput")
+    rows = [("Duration", "us", "12.70")] + [
+        (metric, "%", value)
+        for metric, value in zip((*metrics, "L2 Cache Throughput"), throughput, strict=True)
+    ]
+    p = tmp_path / "ncu.details.csv"
+    sol = "GPU Speed Of Light Throughput"
+    p.write_text("\n".join([_NCU_HEADER, *(_ncu_row("0", "k", sol, *r) for r in rows)]) + "\n")
+    (kernel,) = top_kernels(str(p), 10, tool="ncu")["kernels"]
+    assert kernel["bound_hint"] == hint
+
+
+def _fake_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Stand in for Nsight Compute 2026.3, which writes .ncu-repz reports; log each argv."""
+    log = tmp_path / "ncu_argv.jsonl"
+    script = tmp_path / "fake_ncu.py"
+    script.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "a = sys.argv[1:]\n"
+        f"with open({str(log)!r}, 'a') as f:\n"
+        "    f.write(json.dumps(a) + '\\n')\n"
+        "if '--import' in a:\n"
+        f"    Path(a[a.index('--log-file') + 1]).write_text({NCU_FIXTURE!r})\n"
+        "else:\n"
+        "    Path(a[a.index('-o') + 1] + '.ncu-repz').write_bytes(b'')\n"
+    )
+    exe = tmp_path / "ncu"
+    exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+    exe.chmod(0o700)
+    monkeypatch.setattr(server, "_find_tool", lambda _name: str(exe))
+    return log
+
+
+def test_ncu_profile_reads_compressed_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _fake_ncu(tmp_path, monkeypatch)
+    out = server.profile(["true"], tool="ncu", out_dir=str(tmp_path / "profiles"))
+    assert out["report"].endswith(".ncu-repz"), out
+    imported = json.loads(log.read_text().splitlines()[-1])
+    assert imported[imported.index("--import") + 1] == out["report"]
+    assert out["top"][0]["name"] == "rmsnorm_fwd_kernel"
+    rep = out["report"].removesuffix(".ncu-repz")
+    Path(rep + ".ncu-rep").write_bytes(b"")
+    assert server._ncu_report(rep) == rep + ".ncu-rep"
+    assert server._ncu_report(rep + "-missing") is None
+
+
+def test_ncu_cache_control_reaches_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = _fake_ncu(tmp_path, monkeypatch)
+    out_dir = str(tmp_path / "profiles")
+    bad = server.profile(["true"], tool="ncu", out_dir=out_dir, ncu_cache_control="some")
+    assert "'all' or 'none'" in bad["error"]
+    assert not log.exists()  # rejected before ncu runs
+    for mode in ("all", "none"):
+        server.profile(["true"], tool="ncu", out_dir=out_dir, ncu_cache_control=mode)
+        argv = json.loads(log.read_text().splitlines()[-2])  # the run, before its --import
+        assert argv[argv.index("--cache-control") + 1] == mode
+
+
+def test_profiled_scripts_run_without_calling_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "helper.py").write_text("NAME = 'helper next to the script'\n")
+    script = tmp_path / "target.py"
+    script.write_text(
+        "import json, platform, subprocess, sys\n"
+        "from helper import NAME\n"
+        "def no_file(*a, **k):\n"
+        "    raise AssertionError('platform.architecture shelled out')\n"
+        "subprocess.Popen = no_file\n"
+        "print(json.dumps([__name__, sys.argv, platform.architecture()[0], NAME]))\n"
+        "sys.exit(3)\n"
+    )
+    r = server._run([sys.executable, str(server._SCRIPT_RUNNER), str(script), "--n", "5"])
+    assert r["returncode"] == 3, r["stderr"]  # the target's exit code survives
+    name, argv, bits, helper = json.loads(r["stdout"])
+    assert (name, argv, helper) == (
+        "__main__",
+        [str(script), "--n", "5"],
+        "helper next to the script",
+    )
+    assert bits.endswith("bit")
+    # profile() sends `python <script>.py` through the runner and leaves other commands alone.
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    log = _fake_ncu(tmp_path, monkeypatch)
+    for python_cmd in (["python", "t.py", "--n", "5"], ["python", "-c", "pass"]):
+        server.profile(python_cmd, tool="ncu", out_dir=str(tmp_path / "profiles"))
+        argv = json.loads(log.read_text().splitlines()[-2])
+        runner = [str(server._SCRIPT_RUNNER)] if python_cmd[1] == "t.py" else []
+        assert argv[-len(python_cmd) - len(runner) :] == [sys.executable, *runner, *python_cmd[1:]]
+
+
+def test_gpu_runs_wait_for_the_shared_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = tmp_path / "gpu.lock"
+    monkeypatch.setenv("HOTKERNEL_LOCK", str(lock))
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    script = _contract_script(tmp_path / "t.py")
+    done: list[dict[str, Any]] = []
+    with lock.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)  # someone else is timing on this GPU
+        bench = threading.Thread(target=lambda: done.append(server.bench(script, n=1, warmup=0)))
+        bench.start()
+        bench.join(1.0)
+        assert bench.is_alive()
+        assert not done
+        assert server._run([sys.executable, "-c", "pass"])["returncode"] == 0  # not a GPU run
+    bench.join(60)
+    assert done[0]["all_ok"] is True
+
+
+def test_disasm_prefers_the_exact_kernel_and_lists_other_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def cached(directory: str, name: str, mtime: int) -> Path:
+        p = tmp_path / directory / f"{name}.ptx"
+        p.parent.mkdir()
+        p.write_text(f"// {directory}/{name}\n")
+        os.utime(p, (mtime, mtime))
+        return p
+
+    oldest = cached("a", "foo", 100)
+    cached("b", "foo_rows", 300)  # newest, but only contains the name
+    newer = cached("c", "foo", 200)  # another specialization of foo
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    out = server.disasm("triton-cache", level="ptx", kernel="foo")
+    assert out["path"] == str(newer)
+    assert out["other_matches"] == [str(oldest)]
+    out = server.disasm("triton-cache", level="ptx", kernel="foo_r")
+    assert out["path"].endswith("foo_rows.ptx")
+    assert "other_matches" not in out
+
+
 def test_ncu_details_missing_header(tmp_path: Path) -> None:
     p = tmp_path / "junk.csv"
     p.write_text("nothing,here\n1,2\n")
     assert "error" in top_kernels(str(p), 5, tool="ncu")
-
-
-def test_ncu_real_report_if_present() -> None:
-    """Read the ncu report in results/profiles, if one is there.
-
-    It was produced on the RTX 5090 with Nsight Compute 2026.2.1 (--set basic, --launch-count 2,
-    --kernel-name regex:elementwise_kernel).
-    """
-    files = sorted((REPO / "results" / "profiles").glob("ncu-*.details.csv"))
-    if not files:
-        pytest.skip("no ncu details CSV in results/profiles")
-    out = top_kernels(str(files[-1]), 5, tool="ncu")
-    assert "error" not in out, out
-    top = out["kernels"][0]
-    m = top["metrics"]
-    assert top["duration_us"] > 0
-    for key in (
-        "dram_throughput_pct",
-        "sm_throughput_pct",
-        "achieved_occupancy_pct",
-        "registers_per_thread",
-        "theoretical_occupancy_pct",
-    ):
-        assert key in m, key
-    assert 0 <= m["dram_throughput_pct"] <= 100
-    assert 0 <= m["achieved_occupancy_pct"] <= 100
-    assert top["bound_hint"] in ("memory", "compute") or top["bound_hint"].startswith("latency")
-    assert len(top["name"]) <= 160
-
-
-def test_nsys_real_csv_if_present() -> None:
-    files = sorted((REPO / "results" / "profiles").glob("nsys-*.kern_sum.csv"))
-    if not files:
-        pytest.skip("no nsys CSV in results/profiles")
-    out = top_kernels(str(files[-1]), 5)
-    assert "error" not in out, out
-    assert out["kernels"], out
-    top = out["kernels"][0]
-    assert top["calls"] > 0
-    assert top["avg_ns"] > 0
-    assert "med_ns" in top
-    assert "std_ns" in top
-    assert top["short_name"] == "elementwise_kernel"
-    assert out["n_kernels_total"] >= len(out["kernels"])
-    assert 0 < top["time_pct"] <= 100
 
 
 def test_short_kernel_name() -> None:
@@ -262,9 +368,9 @@ def test_roofline_rtx5090_rmsnorm_is_memory_bound() -> None:
     assert r["attainable_ms"] == r["memory_floor_ms"] > r["compute_floor_ms"]
     assert "attainable_ms_measured" not in r
     rm = gpus.roofline(
-        spec, flops=3 * 4096 * 8192, bytes_=2 * 4096 * 8192 * 2, dtype="bf16", measured_mem_gbs=1501
+        spec, flops=3 * 4096 * 8192, bytes_=2 * 4096 * 8192 * 2, dtype="bf16", measured_mem_gbs=1500
     )
-    assert rm["attainable_ms_measured"] == pytest.approx(0.0894, abs=1e-4)
+    assert rm["attainable_ms_measured"] == pytest.approx(0.0895, abs=1e-4)
     assert rm["attainable_ms_measured"] > rm["attainable_ms"]
 
 
@@ -307,10 +413,84 @@ def test_lookup_aliases_and_unknown() -> None:
     assert h100 is not None
     assert h100.sm == "sm_90"
     assert rtx3090 is not None
-    assert rtx3090.fp8_tflops is None
+    assert rtx3090.peak("fp8") is None
     assert gpus.lookup("some other card") is None
     with pytest.raises(ValueError, match="fp8"):
         gpus.roofline(gpus.lookup("3090"), dtype="fp8")
+    with pytest.raises(ValueError, match="sm_90 has no int4"):
+        gpus.roofline(h100, dtype="int4")
+    with pytest.raises(ValueError, match="unknown roofline dtype"):
+        gpus.roofline(rtx4090, dtype="fp12")
+
+
+def test_tensor_types_follow_the_ptx_isa() -> None:
+    ada, hopper, b300, gb10 = (
+        gpus.tensor_types(s) for s in ("sm_89", "sm_90a", "sm_103a", "sm_121")
+    )
+    assert ada is not None
+    assert hopper is not None
+    assert b300 is not None
+    assert gb10 is not None
+    assert list(ada) == ["tf32", "fp16", "bf16", "fp8", "int8", "int4"]
+    assert ada["fp8"] == ("fp16", "fp32")
+    assert hopper["fp64"] == ("fp64",)
+    assert "int4" not in hopper
+    assert {"int8", "fp64"}.isdisjoint(b300)
+    assert b300["nvfp4"] == ("fp32",)
+    assert {"mxfp8", "fp6", "nvfp4", "mxfp4", "int8"} <= set(gb10)
+    assert gpus.tensor_types("sm_70") is None
+    assert gpus.tensor_types(None) is None
+    for spec in gpus.SPECS.values():
+        assert set(spec.tensor_tflops) <= set(gpus.tensor_types(spec.sm) or ())
+
+
+@pytest.mark.parametrize("dtype", sorted(gpus.BITS))
+def test_roofline_takes_every_type(dtype: str) -> None:
+    r = gpus.roofline(None, 1e9, 1e6, dtype, peak_tflops=10, mem_gbs=100)
+    assert (r["dtype"], r["attainable_ms"]) == (dtype, 0.1)
+    assert "precisions" not in r
+
+
+def test_precisions_scale_traffic_by_bits_and_block_scales() -> None:
+    flops, traffic = 2 * 8192**3, 3 * 8192 * 8192 * 2
+    r = gpus.roofline(gpus.lookup("rtx5090"), flops, traffic, "bf16")
+    rows = r["precisions"]["types"]
+    assert list(rows) == [
+        *("fp32", "tf32", "fp16", "bf16", "fp8", "mxfp8", "fp6", "mxfp6", "nvfp4", "mxfp4"),
+        "int8",
+    ]
+    bf16 = rows["bf16"]
+    assert (bf16["memory_floor_ms"], bf16["attainable_ms"]) == (
+        r["memory_floor_ms"],
+        r["attainable_ms"],
+    )
+    for name, bits in (("nvfp4", 4.5), ("mxfp4", 4.25), ("mxfp8", 8.25), ("fp6", 6), ("fp32", 32)):
+        assert rows[name]["bits"] == bits
+        assert rows[name]["memory_floor_ms"] == pytest.approx(
+            traffic * bits / 16 / 1792e6, abs=1e-5
+        )
+    assert rows["nvfp4"]["compute_floor_ms"] == pytest.approx(flops / 1676e9, abs=1e-5)
+    assert rows["nvfp4"]["attainable_ms"] < rows["fp8"]["attainable_ms"] < bf16["attainable_ms"]
+    assert (rows["fp6"]["peak_tflops"], rows["fp6"]["source"]) == (None, None)
+    assert "attainable_ms" not in rows["fp6"]
+    assert rows["fp16"]["spec_by_accumulate"] == {"fp32": 209.5, "fp16": 419.0}
+    assert "spec_by_accumulate" not in rows["fp32"]
+    assert "relative to bf16 (16)" in r["precisions"]["assumption"]
+
+
+def test_precisions_take_manual_then_measured_then_spec() -> None:
+    measured = {"mem_gbs": 900.0, "bf16_tflops": 160.0, "fp8_tflops": 320.0}
+    r = gpus.roofline(gpus.lookup("rtx4090"), 1e12, 1e8, "fp8", peak_tflops=300, measured=measured)
+    precisions = r["precisions"]
+    rows = precisions["types"]
+    assert (r["peak_tflops"], r["peak_tflops_measured"]) == (300, 320.0)
+    assert (rows["fp8"]["peak_tflops"], rows["fp8"]["source"]) == (300, "manual")
+    assert (rows["bf16"]["peak_tflops"], rows["bf16"]["source"]) == (160.0, "measured")
+    assert rows["fp8"]["spec_by_accumulate"] == {"fp32": 330.3, "fp16": 660.6}
+    assert (rows["int4"]["peak_tflops"], rows["int4"]["source"]) == (1321.2, "spec")
+    assert (precisions["mem_gbs"], precisions["mem_source"]) == (900.0, "measured")
+    assert rows["bf16"]["memory_floor_ms"] == pytest.approx(2e8 / 900e6, abs=1e-5)
+    assert rows["int4"]["memory_floor_ms"] == pytest.approx(0.5e8 / 900e6, abs=1e-5)
 
 
 def test_unlisted_device_uses_driver_architecture(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -618,6 +798,85 @@ def test_examples_vendor_the_same_contract() -> None:
     ) == contract_source()
     assert contract_protocol() == 3
     assert "import hotkernel" not in contract_source()  # runs where hotkernel is not installed
+
+
+def _contract_target(**kw: object) -> Any:  # noqa: ANN401 -- the contract's Target, torch-typed
+    """Build a Target from the shipped contract; checking an output needs torch, not a GPU."""
+    pytest.importorskip("torch")
+    spec = importlib.util.spec_from_file_location("_hk_contract", server._CONTRACT)
+    assert spec is not None
+    assert spec.loader is not None
+    contract = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(contract)
+    return contract.Target(
+        name="t", dtype="fp32", shapes={"x": (4,)}, rotate=("x",), reference=lambda x: x, **kw
+    )
+
+
+def test_contract_exact_mode_compares_bits() -> None:
+    torch = pytest.importorskip("torch")
+    loose, exact = _contract_target(), _contract_target(exact=True)
+    b = torch.tensor([1.0, 2.0, 3.0])
+    nudged = b.clone()
+    nudged[2] = torch.nextafter(nudged[2], torch.tensor(4.0))
+    assert loose._matches(nudged, (b,))
+    assert not exact._matches(nudged, (b,))  # one ulp
+    a = torch.tensor([1.0, -0.0, float("nan"), 3.0])
+    assert not loose._matches(a.clone(), (a,))  # allclose: NaN is not close to NaN
+    assert exact._matches(a.clone(), (a,))  # same NaN payload, same signed zero
+    zero = a.clone()
+    zero[1] = 0.0
+    assert not exact._matches(zero, (a,))  # -0.0 is not 0.0 bit for bit
+    assert not exact._matches(a.double(), (a,))  # nor is the same value in another dtype
+    assert not exact._matches(a[:2], (a,))  # nor a different shape
+    u8 = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
+    assert exact._matches(u8.t().contiguous().t(), (u8,))  # layout does not matter, values do
+
+
+def test_contract_cases_name_the_first_failure() -> None:
+    torch = pytest.importorskip("torch")
+
+    def edge_cases() -> list[tuple[Any, ...]]:
+        return [(torch.ones(3),), (torch.arange(5.0)[::2],), (-torch.zeros(7),)]
+
+    t = _contract_target(exact=True, cases=edge_cases)
+    assert t.first_failing_case(lambda x: x.clone()) is None
+    assert t.first_failing_case(lambda x: x.contiguous() + 0.0) == 2  # -0.0 + 0.0 is +0.0
+    assert t.first_failing_case(lambda x: x.as_strided(x.shape, (1,)) * 1) == 1  # stride ignored
+    assert _contract_target().first_failing_case(lambda _x: None) is None  # no cases given
+
+
+def test_verify_holds_exact_mode_and_cases_to_the_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    base = _contract_script(
+        tmp_path / "base.py", exact=True, cases="edge_cases", cases_failed_at=None
+    )
+    loose = _contract_script(tmp_path / "loose.py", cases="edge_cases", cases_failed_at=None)
+    fewer = _contract_script(tmp_path / "fewer.py", exact=True)
+    for candidate, dropped in ((loose, "exact"), (fewer, "cases")):
+        v = server.verify(candidate, base, n=2, warmup=0)
+        assert v["contract_mismatch"] == [dropped], v
+    wrong = _contract_script(
+        tmp_path / "wrong.py", ok=False, exact=True, cases="edge_cases", cases_failed_at=1
+    )
+    assert server.verify(wrong, base, n=2, warmup=0)["verdict"] == "incorrect"
+
+
+def test_new_target_exact_flag(tmp_path: Path) -> None:
+    r = new_target("cvt", "torch:relu", "16", dtype="fp32", out_dir=str(tmp_path), exact=True)
+    assert "error" not in r, r
+    baseline = Path(r["files"]["baseline"]).read_text(encoding="utf-8")
+    ast.parse(baseline)
+    assert "EXACT = True" in baseline
+    assert "exact=EXACT" in baseline
+    plain = new_target("cvt2", "torch:relu", "16", out_dir=str(tmp_path))
+    assert "EXACT = False" in Path(plain["files"]["baseline"]).read_text(encoding="utf-8")
+    args = build_parser().parse_args(["cvt", "--from", "torch:relu", "--shape", "16", "--exact"])
+    assert args.exact is True
+    tool = server.new_target("cvt3", "torch:relu", "16", out_dir=str(tmp_path), exact=True)
+    assert "EXACT = True" in Path(tool["files"]["baseline"]).read_text(encoding="utf-8")
 
 
 def test_new_target_scaffolds_three_files(  # noqa: PLR0915 -- one scenario, end to end

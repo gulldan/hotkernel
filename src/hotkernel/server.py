@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
 import functools
 import glob
 import io
@@ -48,7 +49,7 @@ import time
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, overload
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from . import __version__, gpus, newtarget
 from .hub import HUB_KERNELS, candidate_script, compare_traces
@@ -151,25 +152,6 @@ def _python() -> str:
     return py if isinstance(py, str) else sys.executable
 
 
-@overload
-def _local_path(p: str) -> str: ...
-@overload
-def _local_path(p: None) -> None: ...
-def _local_path(p: str | None) -> str | None:
-    r"""Map a Windows path to its WSL mount when this server runs inside WSL.
-
-    An agent on Windows may talk to a server that runs inside WSL (claude mcp add ... wsl.exe)
-    and pass C:\... paths. Map them to /mnt/<drive>/... when that mount exists; everything
-    else passes through untouched.
-    """
-    if p is None or sys.platform != "linux":
-        return p
-    m = re.match(r"^([A-Za-z]):[\\/](.*)$", p)
-    if m and Path("/mnt", m.group(1).lower()).is_dir():
-        return str(Path("/mnt", m.group(1).lower(), m.group(2).replace("\\", "/")))
-    return p
-
-
 def _run(
     cmd: list[str],
     cwd: str | None = None,
@@ -183,8 +165,6 @@ def _run(
     whole files write them to disk.
     """
     t0 = time.perf_counter()
-    cmd = [_local_path(c) for c in cmd]
-    cwd = _local_path(cwd)
     try:
         p = subprocess.run(  # noqa: S603 -- argv list, no shell; running it is the tool's job
             cmd,
@@ -206,6 +186,22 @@ def _run(
         "stderr": p.stderr[-max_out:],
         "wall_s": round(time.perf_counter() - t0, 3),
     }
+
+
+def _run_gpu(
+    cmd: list[str], cwd: str | None = None, timeout: int = _DEFAULT_TIMEOUT, max_out: int = 20000
+) -> dict[str, Any]:
+    """Run a command that times or profiles the GPU, as _run does.
+
+    With HOTKERNEL_LOCK set it first takes an exclusive flock on that file, so everyone who
+    points it at the same file runs one at a time (`flock <file> <cmd>` takes the same lock).
+    """
+    lock = os.environ.get("HOTKERNEL_LOCK", "").strip()
+    if not lock:
+        return _run(cmd, cwd=cwd, timeout=timeout, max_out=max_out)
+    with Path(lock).expanduser().open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return _run(cmd, cwd=cwd, timeout=timeout, max_out=max_out)
 
 
 def _last_json_line(text: str) -> dict[str, Any] | None:
@@ -234,8 +230,8 @@ def _triton_bin_dir(py: str) -> Path | None:
 
 
 _TOOL_GLOBS: dict[str, list[str]] = {
-    # Linux / WSL2: apt installs under /opt/nvidia; `dpkg-deb -x` into ~/opt/nvidia keeps the
-    # same layout one level down. Windows: standalone Nsight installers and the CUDA toolkit.
+    # apt installs under /opt/nvidia; `dpkg-deb -x` into ~/opt/nvidia keeps the same layout
+    # one level down.
     "nsys": [
         "/opt/nvidia/nsight-systems/*/bin",
         "/opt/nvidia/nsight-systems-cli/*/bin",
@@ -243,22 +239,14 @@ _TOOL_GLOBS: dict[str, list[str]] = {
         "~/opt/nvidia/opt/nvidia/nsight-systems-cli/*/bin",
         "/usr/local/cuda/bin",
         "/usr/local/cuda-*/bin",
-        "C:/Program Files/NVIDIA Corporation/Nsight Systems */target-windows-x64",
-        "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v*/bin",
     ],
     "ncu": [
         "/opt/nvidia/nsight-compute/*",
         "~/opt/nvidia/opt/nvidia/nsight-compute/*",
         "/usr/local/cuda/bin",
         "/usr/local/cuda-*/bin",
-        "C:/Program Files/NVIDIA Corporation/Nsight Compute *",
-        "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v*/bin",
     ],
-    "cuobjdump": [
-        "/usr/local/cuda/bin",
-        "/usr/local/cuda-*/bin",
-        "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v*/bin",
-    ],
+    "cuobjdump": ["/usr/local/cuda/bin", "/usr/local/cuda-*/bin"],
 }
 _TOOL_GLOBS["nvdisasm"] = _TOOL_GLOBS["cuobjdump"]
 _TOOL_GLOBS["trtexec"] = ["/opt/tensorrt/bin", "/usr/src/tensorrt/bin"]
@@ -285,10 +273,9 @@ def _find_tool(name: str) -> str | None:
         found = glob.glob(str(Path(pattern).expanduser()))  # noqa: PTH207
         dirs += [Path(p) for p in sorted(found, reverse=True)]
     for d in dirs:
-        for exe in (name, name + ".exe"):
-            p = d / exe
-            if p.is_file():
-                return str(p)
+        p = d / name
+        if p.is_file():
+            return str(p)
     return None
 
 
@@ -297,12 +284,10 @@ def _which_or_error(name: str) -> str | dict[str, Any]:
     if path is not None:
         return path
     hint = {
-        "nsys": "Nsight Systems: Linux/WSL2 `apt install nsight-systems-<ver>` from NVIDIA's "
-        "CUDA apt repo (or `dpkg-deb -x` the .deb under ~/opt/nvidia); "
-        "Windows: developer.nvidia.com/nsight-systems.",
-        "ncu": "Nsight Compute: Linux/WSL2 `apt install nsight-compute-<ver>` from NVIDIA's "
-        "CUDA apt repo (or `dpkg-deb -x` the .deb under ~/opt/nvidia); "
-        "Windows: developer.nvidia.com/nsight-compute.",
+        "nsys": "Nsight Systems: `apt install nsight-systems-<ver>` from NVIDIA's "
+        "CUDA apt repo (or `dpkg-deb -x` the .deb under ~/opt/nvidia).",
+        "ncu": "Nsight Compute: `apt install nsight-compute-<ver>` from NVIDIA's "
+        "CUDA apt repo (or `dpkg-deb -x` the .deb under ~/opt/nvidia).",
     }.get(
         name,
         "It ships with the CUDA toolkit; Triton wheels also bundle cuobjdump/nvdisasm "
@@ -324,7 +309,8 @@ def gpu_info() -> dict[str, Any]:
 
     nvidia-smi gives name, driver, memory, power limit, compute capability (as an SM target)
     and max SM clock. The driver adds the SM count, clocks, bus width and L2, and the bandwidth
-    and FP32 peaks that follow from them. Known cards also get their roofline table entry.
+    and FP32 peaks that follow from them. tensor_types lists the types the SM's tensor cores
+    take, each with its accumulate types. Known cards also get their roofline table entry.
     """
     q = "name,driver_version,memory.total,power.limit,compute_cap,clocks.max.sm,uuid"
     r = _run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"])
@@ -351,16 +337,11 @@ def gpu_info() -> dict[str, Any]:
                 "uuid": uuid,
                 **{k: v for k, v in fact.items() if k != "uuid"},
                 "derived_peaks": gpus.derived_peaks({**fact, "sm": sm}) if fact else None,
+                "tensor_types": gpus.tensor_types(sm),
                 "roofline_entry": spec.as_dict() if spec else None,
             }
         )
-    return {
-        "gpus": gpus_out,
-        "platform": sys.platform,
-        "wsl": "microsoft" in Path("/proc/version").read_text().lower()
-        if Path("/proc/version").exists()
-        else False,
-    }
+    return {"gpus": gpus_out, "platform": sys.platform}
 
 
 def _workload_device() -> dict[str, Any]:
@@ -394,6 +375,10 @@ _TORCH_VERSION = (
     "text = (pathlib.Path(spec.origin).parent / 'version.py').read_text(); "
     "print(re.search(r\"__version__ = '([^']+)'\", text)[1])"
 )
+
+
+# Raised whenever calibrate() measures something an older cache lacks, so it measures again.
+_CALIBRATION_FORMAT = 2
 
 
 def _calibration_file(row: dict[str, Any], py: str) -> Path | None:
@@ -442,8 +427,11 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     bandwidth and GEMM TFLOPS give attainable_ms_measured, the floor a kernel can realistically
     get within 10% of; measured_mem_gbs overrides the measured bandwidth. `sources` says where
     each number came from. For offline estimates pass a GPU name or arch such as 'sm_89' or
-    '12.1'; an SM identifies an instruction set, not a model's peaks. dtype: bf16 | fp16 | fp8
-    | fp32.
+    '12.1'; an SM identifies an instruction set, not a model's peaks. dtype: fp64 | fp32 | tf32
+    | fp16 | bf16 | fp8 | mxfp8 | fp6 | mxfp6 | nvfp4 | mxfp4 | int8 | int4. `precisions` gives
+    every type the device runs, with its peak, its source and, for the given flops and bytes,
+    the floors and attainable_ms the same work would have in it (traffic scaled by element
+    width, block scales included): what lowering the precision could win.
     """
     gpu_arch = gpus.cuda_arch(gpu)
     sm = gpus.cuda_arch(arch) if arch else gpu_arch
@@ -485,9 +473,12 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
 def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- each early return is an error
     """Measure what this card reaches under the repo's timer and cache it for roofline().
 
-    Times a streaming device copy and a large GEMM in bf16, fp16, fp32 (TF32 off) and fp8
-    (sm_89 and newer) on the active CUDA device in HOTKERNEL_PYTHON. A cached result for the
-    same GPU, driver, torch version and power limit is returned unless force=True.
+    Times a streaming device copy and a large GEMM in every type torch runs on the active CUDA
+    device in HOTKERNEL_PYTHON: fp64, fp32 (TF32 off), tf32, fp16, bf16, int8, fp8, and the
+    block-scaled mxfp8, nvfp4 and mxfp4. Each low-precision result is checked against the fp32
+    product of its exact inputs before its rate counts; a type this torch or GPU cannot run is
+    reported as unsupported with the reason. A cached result for the same GPU, driver, torch
+    version and power limit is returned unless force=True or it predates these types.
     """
     py = _python_or_error()
     if isinstance(py, dict):
@@ -500,14 +491,16 @@ def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- eac
     path = _calibration_file(row, py)
     if path is None:
         return {"error": f"{py} cannot report its torch version. " + _PYTHON_HELP}
-    if path.is_file() and not force:
-        return {**json.loads(path.read_text()), "cached": True, "calibration_file": str(path)}
+    cached = json.loads(path.read_text()) if path.is_file() and not force else {}
+    if cached.get("format") == _CALIBRATION_FORMAT:
+        return {**cached, "cached": True, "calibration_file": str(path)}
     result = _run_torch_worker(
         "calibrate", str(_CONTRACT), 0, args=None, cwd=None, timeout=_DEFAULT_TIMEOUT
     )
     if "error" in result:
         return result
     result.update(
+        format=_CALIBRATION_FORMAT,
         driver=row["driver"],
         power_limit_w=row["power_limit_w"],
         measured_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -563,6 +556,7 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
 
 
 _TORCH_RUNNER = Path(__file__).resolve().with_name("torch_runner.py")
+_SCRIPT_RUNNER = Path(__file__).resolve().with_name("script_runner.py")
 _CONTRACT = Path(__file__).resolve().with_name("templates") / "contract.py"
 
 
@@ -590,7 +584,7 @@ def _run_torch_worker(  # noqa: PLR0913 -- forwards the tool's arguments
         str(int(try_compile)),
         *(args or []),
     ]
-    run = _run(cmd, cwd=cwd, timeout=timeout, max_out=1_000_000)
+    run = _run_gpu(cmd, cwd=cwd, timeout=timeout, max_out=1_000_000)
     if "error" in run:
         return run
     if run["returncode"] != 0:
@@ -653,22 +647,28 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
     timeout: int = _DEFAULT_TIMEOUT,
     ncu_kernel_regex: str = "",
     ncu_launch_count: int = 20,
+    ncu_cache_control: str = "all",
 ) -> dict[str, Any]:
     """Run a command under Nsight Systems or Nsight Compute and summarize its kernels.
 
     tool='nsys' or tool='ncu'; returns the path of the report plus a parsed kernel summary.
     nsys gives the per-kernel time breakdown; ncu gives per-kernel metrics (achieved occupancy,
     DRAM throughput, SM throughput) and is much slower, so use ncu_kernel_regex to target one
-    kernel.
+    kernel. ncu_cache_control: 'all' (ncu's default) flushes the caches before every replay
+    pass, a cold-cache view; 'none' leaves them as the previous pass did, a warm-L2 view, as
+    when the kernel's input was written just before. Neither is a steady stream: time a
+    streaming kernel with verify().
     """
+    if ncu_cache_control not in ("all", "none"):
+        return {"error": f"ncu_cache_control must be 'all' or 'none', got {ncu_cache_control!r}"}
     # out_dir is relative to cwd (the directory the command runs in); report paths come back
     # absolute so the agent can pass them straight to top_kernels() or read them.
-    cwd, out_dir = _local_path(cwd), _local_path(out_dir) or out_dir
-    if cmd and cmd[0] in ("python", "python3", "py"):
+    if cmd and cmd[0] in ("python", "python3"):
         py = _python_or_error()  # the interpreter that has the user's torch, not PATH's
         if isinstance(py, dict):
             return py
-        cmd = [py, *cmd[1:]]
+        runner = [str(_SCRIPT_RUNNER)] if cmd[1:2] and cmd[1].endswith(".py") else []
+        cmd = [py, *runner, *cmd[1:]]  # see script_runner.py for why a script goes through it
     base = Path(cwd) if cwd is not None and cwd != "" else Path.cwd()
     out = Path(out_dir) if Path(out_dir).is_absolute() else base / out_dir
     out = out.resolve()
@@ -679,7 +679,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
         if isinstance(exe, dict):
             return exe
         rep = str(out / f"nsys-{stamp}")
-        r = _run(
+        r = _run_gpu(
             [
                 exe,
                 "profile",
@@ -752,13 +752,15 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             "basic",
             "--launch-count",
             str(ncu_launch_count),
+            "--cache-control",
+            ncu_cache_control,
             "-o",
             rep,
             "--force-overwrite",
         ]
         if ncu_kernel_regex:
             ncu_cmd += ["--kernel-name", f"regex:{ncu_kernel_regex}"]
-        r = _run([*ncu_cmd, *cmd], cwd=cwd, timeout=timeout)
+        r = _run_gpu([*ncu_cmd, *cmd], cwd=cwd, timeout=timeout)
         if "error" in r:
             return r
         if "ERR_NVGPUCTRPERM" in (r["stdout"] + r["stderr"]):
@@ -766,12 +768,6 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
                 "error": "ncu ran but the driver refused GPU performance-counter access "
                 "(ERR_NVGPUCTRPERM). This is a one-time driver setting, not a hotkernel bug.",
                 "fix": {
-                    "windows_or_wsl2": "On Windows (also for WSL2 guests): NVIDIA App > System > "
-                    "Advanced > Developer > Manage GPU Performance Counters > allow "
-                    "all users; or NVIDIA Control Panel (run as administrator) > "
-                    "Desktop > Enable Developer Settings, then Developer > Manage GPU "
-                    "Performance Counters > 'Allow access to the GPU performance "
-                    "counters to all users'. No reboot needed.",
                     "linux": "/etc/modprobe.d/nvidia.conf: options nvidia "
                     "NVreg_RestrictProfilingToAdminUsers=0, then reboot (or run ncu as root).",
                     "docs": "https://developer.nvidia.com/ERR_NVGPUCTRPERM",
@@ -779,7 +775,8 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
                 "fallback": "profile(tool='nsys') and torch_trace work without this permission.",
                 "detail": r,
             }
-        if r["returncode"] != 0 or not Path(rep + ".ncu-rep").exists():
+        report = _ncu_report(rep)
+        if r["returncode"] != 0 or report is None:
             return {"error": "ncu failed", "detail": r}
         # --log-file makes ncu write the CSV itself; a details page is one row per metric per
         # launch (hundreds of KB for a few launches) and would not survive the stdout tail.
@@ -788,7 +785,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             [
                 exe,
                 "--import",
-                rep + ".ncu-rep",
+                report,
                 "--csv",
                 "--page",
                 "details",
@@ -799,11 +796,11 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             timeout=timeout,
         )
         if "error" in imp or imp["returncode"] != 0 or not Path(csv_path).exists():
-            return {"error": "ncu --import failed", "detail": imp, "report": rep + ".ncu-rep"}
+            return {"error": "ncu --import failed", "detail": imp, "report": report}
         parsed = top_kernels(csv_path, 10, tool="ncu")
         return {
             "tool": "ncu",
-            "report": rep + ".ncu-rep",
+            "report": report,
             "details_csv": csv_path,
             "top": parsed.get("kernels"),
             "parse_error": parsed.get("error"),
@@ -813,6 +810,11 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             "occupancy and registers, verify() for time",
         }
     return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}
+
+
+def _ncu_report(rep: str) -> str | None:
+    """Return the report `ncu -o rep` wrote: .ncu-rep, or .ncu-repz (Nsight Compute 2026.3)."""
+    return next((rep + ext for ext in (".ncu-rep", ".ncu-repz") if Path(rep + ext).exists()), None)
 
 
 def _num(s: str | None) -> float | None:
@@ -919,7 +921,22 @@ _DURATION_TO_US = {
 }
 
 
-_BOUND_PCT = 60  # % of peak DRAM or SM throughput that makes a kernel memory or compute bound
+_BOUND_PCT = 60  # % of peak memory or SM throughput that makes a kernel memory or compute bound
+
+
+def _bound_hint(m: dict[str, Any]) -> str:
+    """Name what limits a launch: the SMs or the busiest memory unit, DRAM, L2 or L1.
+
+    Not DRAM alone: narrow accesses can saturate L2 or L1 while DRAM idles.
+    """
+    units = {k: m.get(f"{k.lower()}_throughput_pct") for k in ("DRAM", "L2", "L1")}
+    unit, mem = max(((u, v) for u, v in units.items() if v is not None), key=lambda x: x[1])
+    sm = m["sm_throughput_pct"]
+    if max(mem, sm) < _BOUND_PCT:
+        return f"latency (neither memory nor SM above {_BOUND_PCT}% of peak)"
+    if mem < sm:
+        return "compute"
+    return "memory" if unit == "DRAM" else f"memory ({unit} {mem:.0f}%)"
 
 
 def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
@@ -992,13 +1009,8 @@ def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
     out = sorted(launches.values(), key=lambda k: -(k.get("duration_us") or 0.0))[:n]
     for k in out:
         m = k["metrics"]
-        dram, sm = m.get("dram_throughput_pct"), m.get("sm_throughput_pct")
-        if dram is not None and sm is not None:
-            k["bound_hint"] = (
-                ("memory" if dram >= sm else "compute")
-                if max(dram, sm) >= _BOUND_PCT
-                else f"latency (neither DRAM nor SM above {_BOUND_PCT}% of peak)"
-            )
+        if m.get("dram_throughput_pct") is not None and m.get("sm_throughput_pct") is not None:
+            k["bound_hint"] = _bound_hint(m)
     return {
         "tool": "ncu",
         "source": str(p),
@@ -1020,7 +1032,7 @@ def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict[str, 
     tool='ncu': details CSV -> per-launch duration, achieved occupancy, DRAM / SM throughput %,
     registers per thread, and a memory/compute/latency hint.
     """
-    p = Path(_local_path(summary_csv) or summary_csv)
+    p = Path(summary_csv)
     if not p.exists():
         return {"error": f"no such file: {summary_csv}"}
     if tool == "nsys":
@@ -1036,7 +1048,7 @@ def memory_transfers(sqlite_file: str) -> dict[str, Any]:
 
     Total copy time sums individual event durations, including any overlap.
     """
-    path = Path(_local_path(sqlite_file)).expanduser().resolve()
+    path = Path(sqlite_file).expanduser().resolve()
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             tables = {
@@ -1101,7 +1113,7 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
                     "error": f"Use an engine with n >= {_MIN_RUNS} and a positive timeout, "
                     "or two exports"
                 }
-            plan = Path(_local_path(engine)).expanduser().resolve()
+            plan = Path(engine).expanduser().resolve()
             if not plan.is_file():
                 return {"error": f"engine file not found: {plan}"}
             exe = _find_tool("trtexec")
@@ -1110,7 +1122,7 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
                     "error": "Install TensorRT's trtexec or set HOTKERNEL_TOOL_DIRS to its bin "
                     "directory"
                 }
-            root = Path(_local_path(out_dir)).expanduser().resolve()
+            root = Path(out_dir).expanduser().resolve()
             root.mkdir(parents=True, exist_ok=True)
             directory = Path(tempfile.mkdtemp(prefix="trtexec-", dir=root))
             times, layers = directory / "times.json", directory / "layers.json"
@@ -1128,15 +1140,15 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
                 cmd.append(f"--shapes={shapes}")
             if load_inputs:
                 cmd.append(f"--loadInputs={load_inputs}")
-            run = _run(cmd, timeout=timeout)
+            run = _run_gpu(cmd, timeout=timeout)
             if run.get("returncode") != 0:
                 return {"error": "trtexec failed", "detail": run}
             capture = {"engine": str(plan), "cmd": cmd, "profile_wall_s": run["wall_s"]}
         else:
             if not times_file or not layers_file or shapes or load_inputs:
                 return {"error": "Supply an engine, or both times_file and layers_file"}
-            times = Path(_local_path(times_file)).expanduser()
-            layers = Path(_local_path(layers_file)).expanduser()
+            times = Path(times_file).expanduser()
+            layers = Path(layers_file).expanduser()
         return {**capture, **summarize(times, layers, top)}
     except (OSError, ValueError) as error:
         return {**capture, "error": str(error)}
@@ -1148,11 +1160,14 @@ def disasm(
 ) -> dict[str, Any]:
     """Disassemble a kernel.
 
-    target is a .cubin/.ptx/.so/.exe path, or 'triton-cache' to search ~/.triton/cache (and
+    target is a .cubin/.ptx/.so/executable path, or 'triton-cache' to search ~/.triton/cache (and
     TRITON_CACHE_DIR) for the most recent kernel whose name contains `kernel`. level: 'sass'
     (via cuobjdump -sass) or 'ptx' (cuobjdump -ptx / the .ptx file). A real kernel is 500-3000
-    SASS lines; max_lines<=0 returns all of them.
+    SASS lines; max_lines<=0 returns all of them. A kernel named exactly `kernel` wins over
+    longer names that contain it; the next newest matches, such as other specializations of the
+    same kernel, come back in `other_matches`; pass one as target to read it.
     """
+    others: list[str] = []
     if target == "triton-cache":
         roots = [Path(os.environ.get("TRITON_CACHE_DIR", Path.home() / ".triton" / "cache"))]
         cands: list[Path] = []
@@ -1160,14 +1175,16 @@ def disasm(
             if root.exists():
                 ext = "*.cubin" if level == "sass" else "*.ptx"
                 cands += [p for p in root.rglob(ext) if kernel in p.stem]
+        cands = [p for p in cands if p.stem == kernel] or cands  # foo before foo_rows
         if not cands:
             return {
                 "error": f"no cached Triton {level} found for kernel '{kernel}'",
                 "searched": [str(r) for r in roots],
             }
-        path = max(cands, key=lambda p: p.stat().st_mtime)
+        cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        path, others = cands[0], [str(p) for p in cands[1:11]]
     else:
-        path = Path(_local_path(target) or target)
+        path = Path(target)
         if not path.exists():
             return {"error": f"no such file: {target}"}
     if level == "ptx" and path.suffix == ".ptx":
@@ -1193,6 +1210,15 @@ def disasm(
         **(
             {"note": f"showing {keep} of {len(lines)} lines; pass max_lines=0 for all"}
             if len(lines) > keep
+            else {}
+        ),
+        **(
+            {
+                "other_matches": others,
+                "match_note": "several cached kernels match; this is the newest, "
+                "other_matches lists the next newest",
+            }
+            if others
             else {}
         ),
     }
@@ -1240,7 +1266,7 @@ def _run_target(cmd: list[str], cwd: str | None, timeout: int) -> dict[str, Any]
     A JSON line with ok=false and a non-zero exit is a valid 'incorrect' result, not a crash;
     no JSON line at all is an error.
     """
-    r = _run(cmd, cwd=cwd, timeout=timeout)
+    r = _run_gpu(cmd, cwd=cwd, timeout=timeout)
     if "error" in r:
         return r
     j = _last_json_line(r["stdout"])
@@ -1290,7 +1316,7 @@ def _decide(
             + ", ".join(mismatch)
             + "; a candidate must hand its function to the baseline's run() and keep "
             "its target, shapes, rotation, derived inputs, dtype, iters, seed, "
-            "tolerances, reference and timing, on the same GPU",
+            "tolerances or exact mode, edge cases, reference and timing, on the same GPU",
         )
         return out
     if not all(b_ok):
@@ -1350,9 +1376,9 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     'faster' or 'slower' when |mean_b - mean_c| > 2*sqrt(std_b^2/n + std_c^2/n),
     'inconclusive' otherwise, 'incorrect' if the candidate printed ok=false in any run (then no
     speedup is reported), 'invalid' if the two scripts disagree on target, shape(s), rotation,
-    derive/inputs, dtype, iters, seed, rtol/atol, reference, protocol/timing or GPU, or the
-    baseline fails its own check. Needs n >= 2. Also records gpu, driver, power limit, timestamp
-    and the exact commands. Pass the result to record().
+    derive/inputs, dtype, iters, seed, rtol/atol, exact, cases, reference, protocol/timing or
+    GPU, or the baseline fails its own check. Needs n >= 2. Also records gpu, driver, power
+    limit, timestamp and the exact commands. Pass the result to record().
     """
     if n < _MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {_MIN_RUNS} and warmup >= 0"}
@@ -1395,6 +1421,8 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
             "reference",
             "derive",
             "inputs",
+            "exact",
+            "cases",
         )
         if k in b_json and b_json.get(k) != c_json.get(k)
     ]
@@ -1468,8 +1496,8 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
     warmed trace comparisons and a next diagnostic check. An unknown operation reports
     the supported operations.
     """
-    base = Path(_local_path(cwd) or Path.cwd())
-    target = (base / (_local_path(baseline) or baseline)).resolve()
+    base = Path(cwd or Path.cwd())
+    target = (base / baseline).resolve()
     operation = operation or target.stem.removesuffix("_baseline")
     if operation not in HUB_KERNELS:
         return {
@@ -1819,7 +1847,6 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
             "error": "verify_result must be the object returned by verify() "
             "(it needs verdict, baseline and candidate)"
         }
-    cwd = _local_path(cwd)
     base = Path(cwd) if cwd is not None and cwd != "" else Path.cwd()
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", target).strip("_") or "target"
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -1939,6 +1966,7 @@ def new_target(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     derive: str | None = None,
     inputs: list[str] | str | None = None,
     min_bytes: int | None = None,
+    exact: bool = False,
 ) -> dict[str, Any]:
     """Scaffold a target from the user's own PyTorch function so the loop can run on it.
 
@@ -1957,6 +1985,7 @@ def new_target(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     ['x', 'w_q', 'scales'] or 'x,w_q,scales', which become the candidate's signature; reference
     is then required and gets the derived inputs as they are (it must do its own fp32 math);
     min_bytes: the bytes one call must read (one weight layout), which sizes the rotation K.
+    exact: require bit-for-bit equality with the reference instead of tolerances.
     Same as the CLI `hotkernel new`. Then bench() the baseline and verify() the blank candidate
     (expect 'inconclusive') before changing anything.
     """
@@ -1967,7 +1996,7 @@ def new_target(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         dtype=dtype,
         extra=extra,
         rotate=rotate,
-        out_dir=_local_path(out_dir) or out_dir,
+        out_dir=out_dir,
         flops=flops,
         iters=iters,
         seed=seed,
@@ -1978,6 +2007,7 @@ def new_target(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         derive=derive,
         inputs=inputs,
         min_bytes=min_bytes,
+        exact=exact,
     )
 
 

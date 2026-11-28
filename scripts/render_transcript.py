@@ -53,9 +53,8 @@ def main(src: str, dst: str) -> None:  # noqa: C901, PLR0912, PLR0915 -- one pas
             continue  # hook, thinking_tokens and other bookkeeping records: nothing to show
         if t == "system":
             model = ev.get("model", model)
-            # Only the hotkernel server is ever named: the transcript is published, and the
-            # machine's other MCP servers, plugins and hooks are not part of the experiment
-            # (scripts/scrub_agent_run.py removes them from stream.jsonl as well).
+            # Only the hotkernel server is ever named: the machine's other MCP servers, plugins
+            # and hooks are not part of the experiment.
             tools = [t for t in (ev.get("tools") or []) if str(t).startswith("mcp__hotkernel__")]
             servers = (
                 "hotkernel"

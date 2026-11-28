@@ -1,10 +1,11 @@
+import json
 import re
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from hotkernel import server
+from hotkernel import gpus, server
 
 GB10_UUID = "GPU-e744c973-81fc-8b8f-7baf-2c0c4d8fceb2"
 GB10_ROW = f"NVIDIA GB10, 580.178.04, [N/A], [N/A], 12.1, 3003, {GB10_UUID}\n"
@@ -19,6 +20,28 @@ GB10_FACTS = {
     "integrated": True,
 }
 RMSNORM: dict[str, Any] = {"flops": 134217728, "bytes": 134217728}
+# What calibrate()'s worker measured on a GB10, torch 2.15.0+cu132, without the detail rows.
+GB10_CALIBRATION: dict[str, Any] = {
+    "uuid": GB10_UUID,
+    "mem_gbs": 217.4,
+    "gemm": {
+        "nvfp4": {"ms": 3.11787, "tflops": 352.6, "rel_err": 0.0017},
+        "mxfp4": {
+            "unsupported": "NotImplementedError: MXFP4 scaling only supported in CUDA for B200/B300"
+        },
+        "fp6": {"unsupported": "torch has no fp6 dtype"},
+    },
+    "fp64_tflops": 0.4,
+    "fp32_tflops": 19.2,
+    "tf32_tflops": 37.6,
+    "fp16_tflops": 95.4,
+    "bf16_tflops": 95.8,
+    "int8_tflops": 155.4,
+    "fp8_tflops": 197.4,
+    "mxfp8_tflops": 176.2,
+    "nvfp4_tflops": 352.6,
+    "mxfp4_tflops": None,
+}
 
 
 @pytest.fixture
@@ -46,6 +69,8 @@ def test_gpu_info_reads_gb10_unknown_fields() -> None:
     )
     assert (gpu["sm"], gpu["sms"], gpu["roofline_entry"]) == ("sm_121", 48, None)
     assert gpu["derived_peaks"] == {"mem_gbs": None, "fp32_tflops": 29.7}
+    assert gpu["tensor_types"] == gpus.tensor_types("sm_121")
+    assert gpu["tensor_types"]["nvfp4"] == ("fp32",)
 
 
 @pytest.mark.usefixtures("gb10")
@@ -93,6 +118,39 @@ def test_calibrate_caches_and_feeds_roofline(monkeypatch: pytest.MonkeyPatch) ->
     }
     manual = server.roofline(**RMSNORM, measured_mem_gbs=200)
     assert (manual["mem_gbs_measured"], manual["sources"]["mem_gbs_measured"]) == (200, "manual")
+
+
+@pytest.mark.usefixtures("gb10")
+def test_calibrated_types_feed_roofline_precisions(monkeypatch: pytest.MonkeyPatch) -> None:
+    runs = []
+
+    def worker(*_: object, **__: object) -> dict[str, Any]:
+        runs.append(1)
+        return dict(GB10_CALIBRATION)
+
+    monkeypatch.setattr(server, "_run_torch_worker", worker)
+    path = Path(server.calibrate()["calibration_file"])
+    precisions = server.roofline(**RMSNORM)["precisions"]
+    assert (precisions["mem_gbs"], precisions["mem_source"]) == (217.4, "measured")
+    rows = precisions["types"]
+    assert "fp64" not in rows
+    assert (rows["nvfp4"]["peak_tflops"], rows["nvfp4"]["source"]) == (352.6, "measured")
+    assert (rows["fp32"]["peak_tflops"], rows["fp32"]["source"]) == (19.2, "measured")
+    assert (rows["mxfp4"]["peak_tflops"], rows["mxfp4"]["source"]) == (None, None)
+    assert rows["mxfp4"]["memory_floor_ms"] == pytest.approx(
+        134217728 * 4.25 / 16 / 217.4e6, abs=1e-5
+    )
+    assert (
+        rows["nvfp4"]["attainable_ms"]
+        < rows["fp8"]["attainable_ms"]
+        < rows["bf16"]["attainable_ms"]
+    )
+
+    old = json.loads(path.read_text())
+    del old["format"], old["nvfp4_tflops"]
+    path.write_text(json.dumps(old))
+    assert (server.calibrate()["cached"], len(runs)) == (False, 2)
+    assert (server.calibrate()["cached"], len(runs)) == (True, 2)
 
 
 @pytest.mark.usefixtures("gb10")

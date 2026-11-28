@@ -21,7 +21,9 @@ target, then rerun the full workload with the candidate in place.
 - A target is a pair of scripts: `<target>_baseline.py` (fixed; never edited) and
   `<target>_candidate.py` (yours). Each prints one JSON line `{"ms": <float>, "ok": <bool>, ...}`:
   `ms` is the mean kernel time per call for a fixed shape, `ok` is a correctness check against
-  the reference with the tolerances written in the baseline.
+  the reference with the tolerances written in the baseline. A baseline with `"exact": true`
+  in its line wants the output bit for bit; one with `cases` also checks the candidate on
+  edge-case inputs before timing, and `cases_failed_at` names the first one it got wrong.
 - The baseline owns everything that makes the number honest in its `run(fn, impl, extra)`:
   shape, dtype, seed, reference, tolerances, input rotation and the timer
   (`examples/_hotkernel_contract.py`, protocol 3: K input buffers cycled so every call reads a cold input
@@ -37,6 +39,12 @@ target, then rerun the full workload with the candidate in place.
   spec-sheet `attainable_ms` is a bound no streaming kernel reaches on GDDR cards. For a known
   memory-bound kernel with only a measured bandwidth, use `memory_floor_ms_measured`. Use
   `attainable_ms` only when roofline returns no `*_measured` fields (no calibration).
+- Lower precision is a legitimate hypothesis when the user wants maximum speed: a candidate
+  may compute in fp8, int8 or nvfp4 inside the call. The baseline's tolerances still decide
+  `ok`, and `verify()` returns `invalid` for a candidate that changes rtol/atol. To explore it,
+  scaffold a target whose tolerances are the user's acceptance criteria
+  (`new_target(..., rtol=..., atol=...)`, `hotkernel new ... --rtol --atol`), or one whose
+  inputs and reference are already quantized (`derive=`/`reference=`, `--derive`/`--reference`).
 - `verify()` decides, you do not. `record()` writes the row, you do not. Never edit
   `LEADERBOARD.md`, the baseline, the reference or the timing code by hand.
 - Speedup is only ever relative to the baseline in this repo, never to cuBLAS, FlashAttention
@@ -58,10 +66,16 @@ target, then rerun the full workload with the candidate in place.
 3. Find the hot kernel: `torch_trace(baseline)` (always works), or `profile(cmd, tool="nsys")`
    for a kernel timeline and `profile(cmd, tool="ncu", ncu_kernel_regex=...)` for achieved
    occupancy and DRAM / SM throughput of one kernel. `top_kernels(csv, tool=...)` re-reads a
-   saved report. `ncu` rows carry a `bound_hint` and ncu's own `hints`.
+   saved report. `ncu` rows carry a `bound_hint` (it names L2 or L1 when a cache, not DRAM, is
+   the busiest memory unit) and ncu's own `hints`. ncu flushes the caches before every replay
+   pass; `ncu_cache_control="none"` shows the warm-L2 view instead.
 4. For the dominant kernel estimate flops and bytes for the shape and call
    `roofline(flops=..., bytes=...)`. Memory-bound kernels want fusion and fewer passes over
    memory; compute-bound kernels want tensor cores, larger tiles, better occupancy.
+   `roofline(...)["precisions"]["types"]` repeats the floors for every type this GPU's tensor
+   cores take (`gpu_info()` lists them as `tensor_types`): `bits` with block scales counted,
+   `peak_tflops` and its `source`, and `attainable_ms` for the same work in that type. Compare
+   the fp8, int8 or nvfp4 row with the baseline dtype's row to see what lowering it could win.
 5. After the candidate's first compile, `disasm("triton-cache", kernel=<kernel name>)`. Look
    for register spills (`STL`/`LDL`), uncoalesced or narrow loads (`LDG.E` without `.128`),
    long dependency chains, and compare occupancy limits from `ncu`.

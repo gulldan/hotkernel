@@ -6,10 +6,7 @@ Shape of the target: q (1, 32, 1, 128), k and v (1, 8, 32768, 128), bf16: the de
 Llama-3-8B / Qwen-class model (32 query heads, 8 KV heads, head_dim 128) at a 32k context.
 The 128 MiB KV cache is read once per step; that is the traffic that sets the floor.
 
-The baseline for the target is whichever of these backends is fastest *and correct* on the
-card at hand, chosen by examples/decode_attn_backends.py under the repo's timer (protocol 3),
-never by assumption. Measured choice and the other backends' numbers live in
-results/decode_attn/baseline_choice.json.
+The decode_attn target uses the cuDNN backend (attn_cudnn) as its baseline.
 """
 
 import torch
@@ -77,11 +74,3 @@ def attn_reference_fp32(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> to
     vf = v.float().repeat_interleave(g, dim=1)
     scores = (qf @ kf.transpose(-1, -2)) / (q.shape[-1] ** 0.5)
     return torch.softmax(scores, dim=-1) @ vf
-
-
-BACKENDS = {
-    "flash": attn_flash,
-    "cudnn": attn_cudnn,
-    "efficient": attn_efficient,
-    "math": attn_math,
-}

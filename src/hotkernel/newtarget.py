@@ -129,6 +129,7 @@ ROTATE = {rotate}  # streamed inputs that get K distinct copies (> 2x L2 in tota
 {derive_consts}ITERS = {iters}
 SEED = {seed}
 RTOL, ATOL = {rtol}, {atol}  # None = default for DTYPE (see DEFAULT_TOLERANCES in the contract)
+EXACT = {exact}  # True: the output must match the reference bit for bit; RTOL, ATOL unused
 FLOPS = {flops}  # nominal flops per call for roofline(); None = not stated
 
 assert PROTOCOL == {protocol}, "contract file does not match the protocol this target was generated for"
@@ -139,7 +140,7 @@ def reference({params}):
 
 
 TARGET = Target(name={target!r}, dtype=DTYPE, shapes=SHAPES, rotate=ROTATE, reference=reference,
-                rtol=RTOL, atol=ATOL, iters=ITERS, seed=SEED, flops=FLOPS{min_bytes_kw},
+                rtol=RTOL, atol=ATOL, exact=EXACT, iters=ITERS, seed=SEED, flops=FLOPS{min_bytes_kw},
                 reference_name={refname!r}{derive_kw})
 
 
@@ -246,6 +247,7 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
     derive: str | None = None,
     inputs: str | list[str] | None = None,
     min_bytes: int | None = None,
+    exact: bool = False,
 ) -> dict[str, Any]:
     """Write the three files and return what was written plus the next commands.
 
@@ -258,7 +260,7 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
     and `reference` is then required and gets the derived inputs as they are (integer codes
     cannot be cast to fp32, so it must do its own fp32 math). `min_bytes` is what one call must
     read; the contract sizes the rotation K from it (with derive, one weight layout, not every
-    layout).
+    layout). `exact` requires bit-for-bit equality with the reference instead of tolerances.
     """
     # An empty string or list from a client means the option was not given.
     reference, derive, inputs, rotate = (
@@ -362,6 +364,7 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
         seed=int(seed),
         rtol=repr(rtol),
         atol=repr(atol),
+        exact=repr(bool(exact)),
         flops=repr(None if flops is None else int(flops)),
         params=params,
         args=args,
@@ -448,6 +451,11 @@ def build_parser(prog: str = "hotkernel new") -> argparse.ArgumentParser:
     p.add_argument("--rtol", type=float, default=None, help="override the dtype default")
     p.add_argument("--atol", type=float, default=None, help="override the dtype default")
     p.add_argument(
+        "--exact",
+        action="store_true",
+        help="require bit-for-bit equality with the reference (tolerances unused)",
+    )
+    p.add_argument(
         "--reference",
         default=None,
         metavar="MODULE:FUNCTION",
@@ -502,6 +510,7 @@ def main(argv: list[str]) -> int:
         derive=args.derive,
         inputs=args.inputs,
         min_bytes=args.min_bytes,
+        exact=args.exact,
     )
     print(json.dumps(result, indent=1))  # noqa: T201 -- CLI output
     return 1 if "error" in result else 0
