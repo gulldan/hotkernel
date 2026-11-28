@@ -8,6 +8,7 @@ can read them instead of crashing):
   bench         run a script n times, collect the JSON timing line it prints, return mean/std/min
   torch_trace   run a script under torch.profiler, return the top CUDA kernels by GPU time
   analyze_model measure a prepared model, profile hotspots, and optionally try torch.compile
+  profile_tensorrt measure an engine with trtexec or read its timing and layer exports
   profile       run a command under Nsight Systems or Nsight Compute, return a parsed report
   top_kernels   read a saved profile report and return the n heaviest kernels
   disasm        PTX/SASS for a cubin/ptx file or a Triton-cache kernel via cuobjdump/nvdisasm
@@ -42,11 +43,6 @@ import tempfile
 import time
 from pathlib import Path
 
-try:  # mcp >= 2.0 renamed FastMCP to MCPServer; the decorator API is the same.
-    from mcp.server.mcpserver import MCPServer as _Server
-except ImportError:  # mcp 1.x
-    from mcp.server.fastmcp import FastMCP as _Server
-
 from . import __version__, gpus
 
 _INSTRUCTIONS = (
@@ -57,12 +53,37 @@ _INSTRUCTIONS = (
     "interpreter). profile needs nsys/ncu on PATH; without them use torch_trace. Every "
     "timing carries n/mean/std; report speedups only against the measured baseline. "
     "For a full PyTorch workload with prepare_profile(), start with analyze_model. "
+    "For a TensorRT engine, use profile_tensorrt for latency and layer timings. "
     "For supported operations, compare_hub tries ready Hugging Face kernels first."
 )
-try:
-    mcp = _Server("hotkernel", version=__version__, instructions=_INSTRUCTIONS)
-except TypeError:  # older mcp 1.x FastMCP without a `version` argument
-    mcp = _Server("hotkernel", instructions=_INSTRUCTIONS)
+_TOOLS = []
+
+
+def _tool(func):
+    _TOOLS.append(func)
+    return func
+
+
+@functools.cache
+def _mcp_server():
+    # The CLI reads profiles without starting the MCP runtime.
+    try:
+        from mcp.server.mcpserver import MCPServer as Server
+    except ImportError:
+        from mcp.server.fastmcp import FastMCP as Server
+    try:
+        server = Server("hotkernel", version=__version__, instructions=_INSTRUCTIONS)
+    except TypeError:
+        server = Server("hotkernel", instructions=_INSTRUCTIONS)
+    for func in _TOOLS:
+        server.tool()(func)
+    return server
+
+
+def __getattr__(name):
+    if name == "mcp":  # Keep hotkernel.server:mcp available to MCP loaders.
+        return _mcp_server()
+    raise AttributeError(name)
 
 _DEFAULT_TIMEOUT = 600
 
@@ -184,6 +205,7 @@ _TOOL_GLOBS: dict[str, list[str]] = {
                   "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v*/bin"],
 }
 _TOOL_GLOBS["nvdisasm"] = _TOOL_GLOBS["cuobjdump"]
+_TOOL_GLOBS["trtexec"] = ["/opt/tensorrt/bin", "/usr/src/tensorrt/bin"]
 
 
 def _find_tool(name: str) -> str | None:
@@ -225,7 +247,7 @@ def _which_or_error(name: str) -> str | dict:
 
 # --------------------------------------------------------------------------- tools
 
-@mcp.tool()
+@_tool
 def gpu_info() -> dict:
     """Identify the GPU(s) in this machine via nvidia-smi: name, driver, memory, power limit,
     compute capability, max SM clock. Also returns the matching roofline table entry if known."""
@@ -250,7 +272,7 @@ def gpu_info() -> dict:
             if Path("/proc/version").exists() else False}
 
 
-@mcp.tool()
+@_tool
 def roofline(gpu: str = "", flops: float | None = None, bytes: float | None = None,
              dtype: str = "bf16", measured_mem_gbs: float | None = None) -> dict:
     """Roofline for a GPU (default: the first GPU in this machine). Pass the kernel's flops and
@@ -273,7 +295,7 @@ def roofline(gpu: str = "", flops: float | None = None, bytes: float | None = No
         return {"error": str(e)}
 
 
-@mcp.tool()
+@_tool
 def bench(script: str, n: int = 5, args: list[str] | None = None, cwd: str | None = None,
           timeout: int = _DEFAULT_TIMEOUT, warmup: int = 1) -> dict:
     """Run a Python script n times in the user's interpreter and aggregate its timing.
@@ -342,7 +364,7 @@ def _shorten_profile_names(trace: dict) -> None:
         entry["name"] = entry["name"][:160]
 
 
-@mcp.tool()
+@_tool
 def torch_trace(script: str, top: int = 15, args: list[str] | None = None,
                 cwd: str | None = None, timeout: int = _DEFAULT_TIMEOUT,
                 warm: bool = False) -> dict:
@@ -364,7 +386,7 @@ def torch_trace(script: str, top: int = 15, args: list[str] | None = None,
     return out
 
 
-@mcp.tool()
+@_tool
 def profile(cmd: list[str], tool: str = "nsys", out_dir: str = "results/profiles",
             cwd: str | None = None, timeout: int = _DEFAULT_TIMEOUT,
             ncu_kernel_regex: str = "", ncu_launch_count: int = 20) -> dict:
@@ -600,7 +622,7 @@ def _top_kernels_ncu(p: Path, n: int) -> dict:
                           "decides."}
 
 
-@mcp.tool()
+@_tool
 def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict:
     """Read a saved profile CSV (from profile()) and return the n heaviest kernels.
     tool='nsys': cuda_gpu_kern_sum CSV -> share of GPU time, calls, avg/med/min/max/std ns.
@@ -616,7 +638,56 @@ def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict:
     return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}
 
 
-@mcp.tool()
+@_tool
+def profile_tensorrt(engine: str = "", shapes: str = "", load_inputs: str = "",
+                     n: int = 40, top: int = 10, times_file: str = "", layers_file: str = "",
+                     out_dir: str = "results/profiles", timeout: int = _DEFAULT_TIMEOUT) -> dict:
+    """Measure a serialized engine with trtexec, or re-read a pair of saved exports.
+
+    shapes and load_inputs use trtexec's name:value syntax. Layer timings are from a
+    separate profiler pass. To re-rank a saved profile, pass times_file and layers_file.
+    """
+    from .trt_profile import summarize
+
+    if top < 1:
+        return {"error": "top must be positive"}
+    capture = {}
+    try:
+        if engine:
+            if times_file or layers_file or n < 2 or timeout <= 0:
+                return {"error": "Use an engine with n >= 2 and a positive timeout, or two exports"}
+            plan = Path(_local_path(engine)).expanduser().resolve()
+            if not plan.is_file():
+                return {"error": f"engine file not found: {plan}"}
+            exe = _find_tool("trtexec")
+            if not exe:
+                return {"error": "Install TensorRT's trtexec or set HOTKERNEL_TOOL_DIRS to its bin directory"}
+            root = Path(_local_path(out_dir)).expanduser().resolve()
+            root.mkdir(parents=True, exist_ok=True)
+            directory = Path(tempfile.mkdtemp(prefix="trtexec-", dir=root))
+            times, layers = directory / "times.json", directory / "layers.json"
+            cmd = [exe, f"--loadEngine={plan}", f"--iterations={n}", "--duration=0",
+                   "--warmUp=250", "--separateProfileRun", f"--exportTimes={times}",
+                   f"--exportProfile={layers}"]
+            if shapes:
+                cmd.append(f"--shapes={shapes}")
+            if load_inputs:
+                cmd.append(f"--loadInputs={load_inputs}")
+            run = _run(cmd, timeout=timeout)
+            if run.get("returncode") != 0:
+                return {"error": "trtexec failed", "detail": run}
+            capture = {"engine": str(plan), "cmd": cmd, "profile_wall_s": run["wall_s"]}
+        else:
+            if not times_file or not layers_file or shapes or load_inputs:
+                return {"error": "Supply an engine, or both times_file and layers_file"}
+            times = Path(_local_path(times_file)).expanduser()
+            layers = Path(_local_path(layers_file)).expanduser()
+        return {**capture, **summarize(times, layers, top)}
+    except (OSError, ValueError) as error:
+        return {**capture, "error": str(error)}
+
+
+@_tool
 def disasm(target: str, level: str = "sass", kernel: str = "", max_lines: int = 1500) -> dict:
     """Disassemble a kernel. target is a .cubin/.ptx/.so/.exe path, or 'triton-cache' to search
     ~/.triton/cache (and TRITON_CACHE_DIR) for the most recent kernel whose name contains
@@ -732,7 +803,7 @@ def _decide(b: list[float], c: list[float], b_ok: list[bool], c_ok: list[bool],
     return out
 
 
-@mcp.tool()
+@_tool
 def verify(candidate: str, baseline: str, n: int = 7, warmup: int = 2,
            args: list[str] | None = None, cwd: str | None = None,
            timeout: int = _DEFAULT_TIMEOUT) -> dict:
@@ -797,7 +868,7 @@ def verify(candidate: str, baseline: str, n: int = 7, warmup: int = 2,
     return out
 
 
-@mcp.tool()
+@_tool
 def compare_hub(baseline: str, operation: str | None = None, n: int = 5, warmup: int = 1,
                 args: list[str] | None = None, cwd: str | None = None,
                 timeout: int = _DEFAULT_TIMEOUT) -> dict:
@@ -910,7 +981,7 @@ def _model_hub_candidates(aten_ops: set[str]) -> list[dict]:
     ]
 
 
-@mcp.tool()
+@_tool
 def analyze_model(script: str, n: int = 20, top: int = 10, try_compile: bool = False,
                   args: list[str] | None = None, cwd: str | None = None,
                   timeout: int = _DEFAULT_TIMEOUT) -> dict:
@@ -1053,7 +1124,7 @@ def _rebuild_leaderboard(base: Path) -> dict:
     return {"rows": len(current), "superseded_rows": len(superseded)}
 
 
-@mcp.tool()
+@_tool
 def record(target: str, verify_result: dict | str, note: str = "", who: str = "",
            cwd: str | None = None) -> dict:
     """Write a verify() result to results/<target>/<timestamp>.json, then regenerate
@@ -1138,7 +1209,7 @@ def record(target: str, verify_result: dict | str, note: str = "", who: str = ""
             "advice": advice, **counts}
 
 
-@mcp.tool()
+@_tool
 def new_target(target: str, from_: str, shape: str, dtype: str = "bf16",
                extra: list[str] | None = None, rotate: list[str] | None = None,
                out_dir: str = ".", flops: int | None = None, iters: int = 50, seed: int = 0,
@@ -1203,6 +1274,22 @@ def main() -> None:
         result = analyze_model(options.script, options.n, options.top, options.try_compile)
         print(json.dumps(result, indent=2))
         sys.exit(int("error" in result))
+    if argv and argv[0] == "tensorrt":
+        import argparse
+
+        parser = argparse.ArgumentParser(prog="hotkernel tensorrt",
+                                         description="Profile an engine or read trtexec exports.")
+        parser.add_argument("engine", nargs="?", default="")
+        parser.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")
+        parser.add_argument("--load-inputs", default="", help="trtexec input files, e.g. input:pixels.bin")
+        parser.add_argument("-n", type=int, default=40, help="Minimum number of timed inferences")
+        parser.add_argument("--top", type=int, default=10)
+        parser.add_argument("--times", dest="times_file", default="", help="Saved --exportTimes JSON")
+        parser.add_argument("--layers", dest="layers_file", default="", help="Saved --exportProfile JSON")
+        parser.add_argument("--out-dir", default="results/profiles")
+        result = profile_tensorrt(**vars(parser.parse_args(argv[1:])))
+        print(json.dumps(result, indent=2))
+        sys.exit(int("error" in result))
     if argv and argv[0] in ("--version", "-V"):
         print(f"hotkernel {__version__}")
         return
@@ -1211,9 +1298,10 @@ def main() -> None:
               "       hotkernel new ...    scaffold a target from your function (see `hotkernel new -h`)\n"
               "       hotkernel hub ...    compare ready Hub kernels (see hotkernel hub -h)\n"
               "       hotkernel analyze ... profile a PyTorch model (see hotkernel analyze -h)\n"
+              "       hotkernel tensorrt ... profile a TensorRT engine or read saved timings\n"
               "       hotkernel --version")
         return
-    mcp.run()
+    _mcp_server().run()
 
 
 if __name__ == "__main__":

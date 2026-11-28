@@ -13,7 +13,7 @@ English | [中文](./README_zh.md)
 
 </div>
 
-Ask Claude to "make this kernel faster" today and it guesses: it cannot see the Nsight report, does not know which kernel eats 60% of the step, has never read the SASS the compiler produced, and cannot benchmark its own rewrite on your card. hotkernel is the missing pair of hands. Twelve tools wrap `nsys`, `ncu`, `cuobjdump`, `torch.profiler` and a strict verify-and-record contract; one skill turns them into a loop: profile, pick the hot kernel, read its SASS, check it against the roofline, rewrite it in Triton, verify against the baseline, record the verdict, keep or revert, repeat.
+Ask Claude to "make this kernel faster" today and it guesses: it cannot see the Nsight report, does not know which kernel eats 60% of the step, has never read the SASS the compiler produced, and cannot benchmark its own rewrite on your card. hotkernel is the missing pair of hands. Its tools wrap `nsys`, `ncu`, `cuobjdump`, `torch.profiler`, `trtexec` and a strict verify-and-record contract; one skill turns them into a loop: profile, pick the hot kernel, read its SASS, check it against the roofline, rewrite it in Triton, verify against the baseline, record the verdict, keep or revert, repeat.
 
 **Five targets, five autonomous agent runs, one RTX 5090: rmsnorm 3.2× faster than eager PyTorch, softmax 1.2× faster than `torch.softmax`, gemv level with cuBLAS. Every kernel the agent kept runs at 95–105% of the card's measured streaming bandwidth. Where the library already sat near that ceiling (cuDNN decode attention, tinygemm int4 GEMV), the agent found nothing, stopped on its own, and the board says so.**¹
 
@@ -78,6 +78,20 @@ which PyTorch estimates FLOPs, such as matrix multiplication and 2D convolution.
 `bytes` to give a workload with known operation count and minimum DRAM traffic its own estimate.
 Profile latency and estimates cover the workload and settings you supply.
 
+### Profile a TensorRT engine
+
+`hotkernel tensorrt` runs a warmed inference benchmark and a separate layer profiling pass.
+Supply the input shape for a dynamic engine and a binary input file to reproduce a workload.
+
+```bash
+hotkernel tensorrt model.plan --shapes input:1x3x224x224 --load-inputs input:pixels.bin
+hotkernel tensorrt --times path/to/times.json --layers path/to/layers.json --top 5
+```
+
+The report gives p50 and p95 inference and GPU compute times. Layer shares use the sum of
+the profiled layer times. You can reopen both exports from `results/profiles` on a CPU
+machine. The MCP tool is `profile_tensorrt`.
+
 ## Compare kernels from Hugging Face
 
 `compare_hub` tries the supported kernels from Hugging Face in the same benchmark as your
@@ -138,6 +152,7 @@ Every row on [LEADERBOARD.md](./LEADERBOARD.md) was written by `record()`, inclu
 | `bench` | run a script n times, collect its `{"ms": …, "ok": …}` line, return mean/std/min | your torch |
 | `verify` | run baseline and candidate interleaved, n times each; speedup and a verdict: `faster`, `slower`, `inconclusive`, `incorrect` (any `ok=false`, no speedup reported), `invalid` (shape, dtype, seed or timing protocol changed) | your torch |
 | `analyze_model` | measure and profile a prepared inference workload and optionally try `torch.compile` | your torch |
+| `profile_tensorrt` | measure engine latency and rank layers, or re-read saved JSON exports | `trtexec` for capture |
 | `compare_hub` | verify pinned Hub kernels and profile warmed calls | your torch + kernels |
 | `record` | write the verify result to `results/<target>/`, regenerate the leaderboard from the logs, and say whether the change beats the run's best so far | nothing |
 | `new_target` | scaffold a target from your own function: baseline, blank candidate and the vendored contract, the same as `hotkernel new` | nothing |
