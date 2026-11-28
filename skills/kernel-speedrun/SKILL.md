@@ -35,11 +35,13 @@ target, then rerun the full workload with the candidate in place.
   the call's inputs from the random tensors (a quantized weight, for instance): the JSON
   line then lists them under `inputs`, the baseline's docstring says what each one holds,
   and `min_bytes` is the traffic one call must read.
-- The roofline floor to aim for is `roofline(...).attainable_ms_measured`, from the copy
-  bandwidth and GEMM peaks `calibrate()` measured on this device under the same timer; the
-  spec-sheet `attainable_ms` is a bound no streaming kernel reaches on GDDR cards. For a known
-  memory-bound kernel with only a measured bandwidth, use `memory_floor_ms_measured`. Use
-  `attainable_ms` only when roofline returns no `*_measured` fields (no calibration).
+- The reference to aim for is `roofline(...).attainable_ms_measured`: the time at the copy
+  bandwidth and library (cuBLAS) GEMM peaks `calibrate()` measured on this device under the
+  same timer. It is a measured reference ceiling, not a hard floor: a read-heavy kernel can
+  stream faster than a copy, and a tuned kernel can beat the library. The spec-sheet
+  `attainable_ms` is the hard bound, and no streaming kernel reaches it on GDDR cards. For a
+  known memory-bound kernel with only a measured bandwidth, use `memory_floor_ms_measured`.
+  Use `attainable_ms` only when roofline returns no `*_measured` fields (no calibration).
 - Lower precision is a legitimate hypothesis when the user wants maximum speed: a candidate
   may compute in fp8, int8 or nvfp4 inside the call. The baseline's tolerances still decide
   `ok`, and `verify()` returns `invalid` for a candidate that changes rtol/atol. To explore it,
@@ -58,8 +60,8 @@ target, then rerun the full workload with the candidate in place.
    uses the active CUDA device; look for the ridge point when both peaks are known.
 2. `bench(baseline, n=5)` to see the number to beat and its noise. Write it in your notes.
    Call `roofline(flops=..., bytes=...)` with the `roofline_inputs` bench returned: if the
-   baseline mean is already within 10% of the floor in step 8, stop here and say so in your
-   notes. Neither stop rule in step 8 fires when nothing is ever kept.
+   baseline mean is already within 10% of the measured reference in step 8, stop here and say
+   so in your notes. Neither stop rule in step 8 fires when nothing is ever kept.
    When `compare_hub` is available for a `silu_and_mul` or `rmsnorm` target, call `compare_hub(baseline)` before
    writing a candidate. Use the paired timings to choose a ready implementation and the warm
    traces to pick a follow-up check. If the Hub call reports an unavailable kernel or package,
@@ -67,12 +69,18 @@ target, then rerun the full workload with the candidate in place.
 3. Find the hot kernel: `torch_trace(baseline)` (always works), or `profile(cmd, tool="nsys")`
    for a kernel timeline and `profile(cmd, tool="ncu", ncu_kernel_regex=...)` for achieved
    occupancy and DRAM / SM throughput of one kernel. `top_kernels(csv, tool=...)` re-reads a
-   saved report. `ncu` rows carry a `bound_hint` (it names L2 or L1 when a cache, not DRAM, is
-   the busiest memory unit) and ncu's own `hints`. ncu flushes the caches before every replay
-   pass; `ncu_cache_control="none"` shows the warm-L2 view instead.
+   saved report. `ncu` rows carry a `bound_hint` and ncu's own `hints`. The hint is `latency`
+   when memory and SM throughput are both below 60% of peak; above that it names the busier
+   resource (L2 or L1 when a cache, not DRAM, is the busiest memory unit), which is near its
+   limit only above ~80%. ncu flushes the caches before every replay pass
+   (`ncu_cache_control="none"` shows the warm-L2 view instead) and locks the clocks
+   (`--clock-control`: base before Nsight Compute 2026.1, boost from 2026.1), so compare times
+   with `verify()`, never with ncu durations.
 4. For the dominant kernel estimate flops and bytes for the shape and call
    `roofline(flops=..., bytes=...)`. Memory-bound kernels want fusion and fewer passes over
-   memory; compute-bound kernels want tensor cores, larger tiles, better occupancy.
+   memory; compute-bound kernels want tensor cores and larger tiles. Raise occupancy only when
+   the warps are starved of issue (low issue-active in ncu): higher occupancy does not always
+   mean higher performance, and tensor-core kernels are exempt from NVIDIA's occupancy rule.
    `roofline(...)["precisions"]["types"]` repeats the floors for every type this GPU's tensor
    cores take (`gpu_info()` lists them as `tensor_types`): `bits` with block scales counted,
    `peak_tflops` and its `source`, and `attainable_ms` for the same work in that type. Compare
@@ -83,8 +91,10 @@ target, then rerun the full workload with the candidate in place.
    match came from. All configs of one Triton kernel share its name: `other_matches` lists them
    with `num_warps`, `num_stages` and block sizes; pass the one you mean as the target. Its
    `sass_summary` lists the tensor-core opcodes and the types they take, and the spills. In the
-   text look for uncoalesced or narrow loads (`LDG.E` without `.128`) and long dependency
-   chains, and compare occupancy limits from `ncu`.
+   text, the load width shows vectorization (`LDG.E.128` against `LDG.E`), and long dependency
+   chains are visible. Coalescing is not: it depends on the warp's addresses at run time, and
+   ncu measures it as sectors per request in its memory tables (above 4 for 32-bit loads means
+   uncoalesced; the `basic` set `profile` runs does not collect them).
 6. State one hypothesis in one sentence. Make one change in the candidate. Then
    `verify(candidate, baseline, n=7, warmup=2)`. It runs the two scripts interleaved, back to
    back, and returns a verdict:
@@ -105,8 +115,9 @@ target, then rerun the full workload with the candidate in place.
    hypothesis.
 8. Go back to 6. Stop when three consecutive hypotheses come back `keep: false` (rows before
    your first reproduced `keep: true`, such as the unchanged-candidate control, do not count), when the
-   best candidate mean is within 10% of `roofline(...).attainable_ms_measured`
-   (`attainable_ms` if there is no calibration), or when the time budget
+   best candidate mean is within 10% of the measured reference
+   `roofline(...).attainable_ms_measured` (copy bandwidth / library GEMM; `attainable_ms` if
+   there is no calibration), or when the time budget
    is up. If your candidate autotunes, print the chosen config in its JSON line (for example
    `"config": "BLOCK_M=2,BLOCK_N=1024,warps=4"`): the tools cannot see it otherwise, and a
    row whose config is unknown cannot be reproduced. Leave a short `results/<target>/log.md` (or the notes file you were given) with what
@@ -120,8 +131,12 @@ target, then rerun the full workload with the candidate in place.
   `registers_per_sm` (`threads_per_sm` and `shared_per_sm_bytes` bound how many blocks share
   an SM).
 - Then check that `disasm()`'s `sass_summary.tensor_core_types` shows the type you intended.
-  If it does not, or the summary says there are no tensor-core instructions, the kernel is
-  emulated or runs on CUDA cores. `sass_summary.spills` counts local-memory stores and loads
+  On sm_100/103/110 the `UTC*MMA` opcodes keep their types in the instruction descriptor, so
+  the summary names the family's kind (`fp16/bf16/tf32`, `fp8/fp6/fp4`, `int8`, `nvfp4`,
+  `mxfp4`); your type inside that kind counts as a match. Another type means the compiler
+  runs yours through it (int4 shows as int8 on sm_90 and later). No tensor-core instruction at
+  all means the math runs on CUDA cores or is emulated; `unknown` is an MMA the summary could
+  not type, not emulation. `sass_summary.spills` counts local-memory stores and loads
   (`STL`/`LDL`); non-zero usually means the tile does not fit the registers.
 - With Triton `dot_scaled`, the scale tensor's dtype selects the format: uint8 scales are read
   as e8m0, so nvfp4 needs `float8_e4m3fn` (e4m3) scales.

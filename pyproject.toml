@@ -1,7 +1,7 @@
 [project]
 name = "hotkernel"
 version = "0.1.1"
-description = "Find the hot kernel, cool it down: an Nsight/SASS MCP server with a verify-and-record contract and a kernel-speedrun loop for coding agents."
+description = "MCP server and skill that let a coding agent take a PyTorch or TensorRT model apart, find its hot GPU kernels and make them faster, verified on your NVIDIA GPU."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"

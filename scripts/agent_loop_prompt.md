@@ -15,9 +15,9 @@ Rules
 3. Budget: at most {VERIFY_LIMIT} verify() calls in total and {TIME_LIMIT_MIN} minutes of wall
    time (the run is killed at the limit, so leave time for your final message). Stop earlier
    when three consecutive record() calls answer `keep: false`, or when the best candidate mean
-   is within 10% of `roofline(...).attainable_ms_measured` (`attainable_ms` only if roofline
-   reports no calibration). If the baseline's first bench() is already within 10% of that
-   floor, stop right there.
+   is within 10% of the measured reference `roofline(...).attainable_ms_measured` (copy
+   bandwidth / library GEMM; `attainable_ms` only if roofline reports no calibration). If the
+   baseline's first bench() is already within 10% of that reference, stop right there.
 4. After EVERY verify(), call record(target="{TARGET}", verify_result=<the full verify result
    object>, note="<one line: what you changed>", who="agent:<your model id>, autonomous loop,
    {RUN_DIR}"). Use exactly that `who` string every time: record() scopes "best so far" to rows
@@ -31,9 +31,10 @@ Rules
    impl="...", extra={...})` call at the bottom; keep that structure and the import from the
    baseline exactly as they are (run() owns shape, dtype, seed, reference, tolerances, buffer
    rotation and the timer). Triton (`import triton`, `import triton.language as tl`) and
-   torch.compile use the active device's CUDA architecture. For the roofline floor call
+   torch.compile use the active device's CUDA architecture. For the measured reference call
    `calibrate()` once, then `roofline(flops=..., bytes=...)`, and compare with
-   `attainable_ms_measured` (the spec-sheet floor is not reachable on GDDR cards), or with
+   `attainable_ms_measured` (the spec-sheet bound is not reachable on GDDR cards; the measured
+   reference can be beaten, it is not a hard floor), or with
    `memory_floor_ms_measured` for a known memory-bound kernel when only bandwidth is measured.
 7. You cannot run shell commands. The only ways to run, profile or time code are bench(),
    verify(), calibrate(), torch_trace(), profile(), top_kernels() and disasm()

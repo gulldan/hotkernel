@@ -27,7 +27,7 @@ _SHT_SYMTAB, _SHT_DYNSYM, _STT_FUNC = 2, 11, 2
 # The opcode of a SASS line: /*0a30*/ [@!P0] HMMA.16816.F32.BF16 R24, ...
 _OPCODE = re.compile(r"^\s*/\*[0-9a-f]+\*/\s+(?:@!?U?P\w*\s+)?([A-Z]\w*(?:\.\w+)*)")
 # Element-type tokens of an MMA opcode suffix, named as hotkernel names types; a block-scale
-# token prefixes the name (E2M1 with UE4M3 scales is nvfp4, with UE8M0 scales mxfp4).
+# token prefixes the name (E2M1 with UE4M3 scales is nvfp4, with UE8M0 or E8 scales mxfp4).
 _ELEMENT_TOKENS = {
     "E2M1": "fp4",
     "E2M3": "fp6",
@@ -41,8 +41,20 @@ _ELEMENT_TOKENS = {
     "S4": "int4",
     "U4": "int4",
 }
-_SCALE_TOKENS = {"UE4M3": "nv", "UE8M0": "mx"}
+_SCALE_TOKENS = {"UE4M3": "nv", "UE8M0": "mx", "E8": "mx"}
+# sm_100/103/110 tcgen05 opcodes keep their input types in the instruction descriptor
+# (idesc[...]), not in the opcode, so the family names the kind (cuBLASDx Blackwell performance
+# guide). UTCOMMA is nvfp4 with .4X (e4m3 scales per 16) and mxfp4 without.
+_TCGEN05_KINDS = {"UTCHMMA": "fp16/bf16/tf32", "UTCQMMA": "fp8/fp6/fp4", "UTCIMMA": "int8"}
 _NO_TENSOR_CORE = "no tensor-core instructions: the math runs on CUDA cores or is emulated"
+_TCGEN05_NOTE = (
+    "UTC*MMA opcodes keep their types in the instruction descriptor, so tensor_core_types "
+    "names the family's kind; the type you intended inside that kind is a match"
+)
+_UNKNOWN_NOTE = (
+    "unknown: an MMA opcode whose type this summary cannot read; it still runs on the tensor "
+    "cores, so it is not emulation"
+)
 
 
 def disasm(
@@ -64,7 +76,9 @@ def disasm(
     config of one Triton kernel shares its name). Pass one's path as target to read it.
     For SASS, `sass_summary` counts every tensor-core (MMA-family) instruction by opcode and by
     the input type its suffix names, and the local-memory loads and stores (spills); with no
-    tensor-core instruction it says the math runs on CUDA cores or is emulated.
+    tensor-core instruction it says the math runs on CUDA cores or is emulated. On sm_100/103/110
+    the UTC*MMA opcodes keep their types in the instruction descriptor, so the type is the
+    family's kind (fp16/bf16/tf32, fp8/fp6/fp4, int8, nvfp4 or mxfp4).
     """
     match: dict[str, Any] = {}
     found: list[dict[str, Any]] = []
@@ -131,17 +145,30 @@ def sass_summary(text: str) -> dict[str, Any]:
     spills = {
         k: sum(n for op, n in opcodes.items() if op.split(".")[0] == k) for k in ("STL", "LDL")
     }
+    notes = [
+        note
+        for note, applies in (
+            (_NO_TENSOR_CORE, not mma),
+            (_TCGEN05_NOTE, any(op.startswith("UTC") for op in mma)),
+            (_UNKNOWN_NOTE, "unknown" in types),
+        )
+        if applies
+    ]
     return {
         "tensor_core_ops": mma,
         "tensor_core_types": dict(types),
         "spills": spills,
-        **({} if mma else {"note": _NO_TENSOR_CORE}),
+        **({"note": "; ".join(notes)} if notes else {}),
     }
 
 
 def _mma_type(opcode: str) -> str:
     """Name the input type an MMA opcode's suffix states (HMMA leaves fp16 unsaid, DMMA fp64)."""
     family, *tokens = opcode.split(".")
+    if family == "UTCOMMA":
+        return "nvfp4" if "4X" in tokens else "mxfp4"
+    if family in _TCGEN05_KINDS:
+        return _TCGEN05_KINDS[family]
     elements = "/".join(dict.fromkeys(_ELEMENT_TOKENS[t] for t in tokens if t in _ELEMENT_TOKENS))
     if elements:
         return next((_SCALE_TOKENS[t] for t in tokens if t in _SCALE_TOKENS), "") + elements

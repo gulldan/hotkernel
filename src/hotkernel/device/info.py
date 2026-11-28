@@ -19,7 +19,8 @@ def gpu_info() -> dict[str, Any]:
     and max SM clock. The driver adds the SM count, clocks and bus width, the bandwidth and FP32
     peaks that follow from them, and the limits a kernel's tile has to fit: opt-in shared memory
     per block, shared memory and registers per SM, registers per block, threads per SM and L2.
-    tensor_types lists the types the SM's tensor cores take, each with its accumulate types.
+    tensor_types lists the types the SM's tensor cores run natively, each with its accumulate
+    types (int4 stops at sm_89: later targets accept it but ptxas emulates it with int8).
     Known cards also get their roofline table entry.
     """
     q = "name,driver_version,memory.total,power.limit,compute_cap,clocks.max.sm,uuid"

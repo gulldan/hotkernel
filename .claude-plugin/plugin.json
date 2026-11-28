@@ -1,7 +1,7 @@
 {
   "name": "hotkernel",
   "version": "0.1.1",
-  "description": "Nsight, SASS and a verify-and-record contract for the GPU on your desk: model and kernel profiling, Hub comparisons and the kernel-speedrun loop.",
+  "description": "Take a PyTorch or TensorRT model apart, find its hot GPU kernels and make them faster with the kernel-speedrun loop, every speedup verified on your NVIDIA GPU.",
   "author": { "name": "Xinhua Gu", "url": "https://github.com/xinhuagu" },
   "homepage": "https://github.com/gulldan/hotkernel",
   "repository": "https://github.com/gulldan/hotkernel",

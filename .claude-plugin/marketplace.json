@@ -1,12 +1,12 @@
 {
   "name": "hotkernel",
   "owner": { "name": "gulldan", "url": "https://github.com/gulldan" },
-  "description": "hotkernel: Nsight/SASS tools and the kernel-speedrun loop for coding agents, measured on the GPU in your machine.",
+  "description": "hotkernel: from a model to its hot kernels to faster kernels, measured on the GPU in your machine.",
   "plugins": [
     {
       "name": "hotkernel",
       "source": ".",
-      "description": "MCP tools for model and kernel profiling, Hub and compile comparisons, and reproducible verification and the kernel-speedrun skill. Needs an NVIDIA GPU and a Python with PyTorch; Nsight is optional.",
+      "description": "MCP tools and the kernel-speedrun skill: analyze a PyTorch or TensorRT model, isolate its hot kernels and speed them up, each change verified against a fixed baseline. Needs Linux, an NVIDIA GPU and a Python with PyTorch; Nsight is optional.",
       "category": "gpu",
       "tags": ["gpu", "cuda", "triton", "nsight", "profiling", "benchmark"]
     }

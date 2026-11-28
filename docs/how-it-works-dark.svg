@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 880 372" width="880" height="372" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="how-it-works-dark-title how-it-works-dark-desc" id="how-it-works-dark-root">
+<title id="how-it-works-dark-title">How hotkernel works</title>
+<desc id="how-it-works-dark-desc">A model is analyzed, a hot op becomes a target, the kernel-speedrun loop looks, changes, verifies and records on this GPU, and the winner goes back into the model.</desc>
+<defs>
+      <style>#how-it-works-dark-root { font-family: 'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif; color: #f5f5f5; }
+      #how-it-works-dark-root .diagram-container { width: 100%; overflow-x: auto; }
+      @media print {
+#how-it-works-dark-root .diagram-container { overflow-x: visible; }
+}</style>
+<marker id="how-it-works-dark-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bfc0c0"/></marker>
+<marker id="how-it-works-dark-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#f08a59"/></marker>
+<marker id="how-it-works-dark-arrow-soft" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#949eb2"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#2d3142"/>
+<rect x="24" y="172" width="832" height="176" rx="8" fill="#f5f5f5" stroke="#f5f5f5" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.10"/>
+<rect x="148" y="176" width="124" height="12" rx="2" fill="#2d3142"/>
+<text x="210" y="185" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.14em">KERNEL-SPEEDRUN LOOP</text>
+<line x1="212" y1="76" x2="252" y2="76" stroke="#bfc0c0" stroke-width="1.2" fill="none" marker-end="url(#how-it-works-dark-arrow)"/>
+<line x1="420" y1="76" x2="460" y2="76" stroke="#bfc0c0" stroke-width="1.2" fill="none" marker-end="url(#how-it-works-dark-arrow)"/>
+<path d="M 544,112 V 140 Q 544,148 552,148 H 716 Q 724,148 724,156 V 204" stroke="#bfc0c0" stroke-width="1.2" fill="none" marker-end="url(#how-it-works-dark-arrow)"/>
+<line x1="780" y1="112" x2="780" y2="204" stroke="#949eb2" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#how-it-works-dark-arrow-soft)"/>
+<line x1="668" y1="240" x2="628" y2="240" stroke="#bfc0c0" stroke-width="1.2" fill="none" marker-end="url(#how-it-works-dark-arrow)"/>
+<line x1="460" y1="240" x2="420" y2="240" stroke="#bfc0c0" stroke-width="1.2" fill="none" marker-end="url(#how-it-works-dark-arrow)"/>
+<line x1="252" y1="240" x2="212" y2="240" stroke="#bfc0c0" stroke-width="1.2" fill="none" marker-end="url(#how-it-works-dark-arrow)"/>
+<path d="M 128,276 V 316 Q 128,324 136,324 H 744 Q 752,324 752,316 V 276" stroke="#bfc0c0" stroke-width="1.2" fill="none" marker-end="url(#how-it-works-dark-arrow)"/>
+<line x1="128" y1="204" x2="128" y2="112" stroke="#f08a59" stroke-width="1.4" marker-end="url(#how-it-works-dark-arrow-accent)"/>
+<rect x="412" y="304" width="56" height="12" rx="2" fill="#2d3142"/>
+<text x="440" y="313" fill="#949eb2" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.06em">NEXT IDEA</text>
+<rect x="136" y="128" width="84" height="12" rx="2" fill="#2d3142"/>
+<text x="178" y="137" fill="#f08a59" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle" letter-spacing="0.06em">WINNER BACK IN</text>
+<rect x="44" y="40" width="168" height="72" rx="20" fill="#2d3142"/>
+<rect x="44" y="40" width="168" height="72" rx="20" fill="#f5f5f5" stroke="#f5f5f5" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.30"/>
+<text x="128" y="74" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Your model</text>
+<text x="128" y="92" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">prepare_profile()</text>
+<rect x="252" y="40" width="168" height="72" rx="6" fill="#2d3142"/>
+<rect x="252" y="40" width="168" height="72" rx="6" fill="#f5f5f5" stroke="#f5f5f5" stroke-width="1" fill-opacity="0.04"/>
+<rect x="260" y="48" width="16" height="12" rx="2" fill="none" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.40"/>
+<text x="268" y="57" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle" font-weight="500">1</text>
+<text x="336" y="70" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Analyze the model</text>
+<text x="336" y="88" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">analyze_model</text>
+<text x="336" y="102" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">latency · hot kernels</text>
+<rect x="460" y="40" width="168" height="72" rx="6" fill="#2d3142"/>
+<rect x="460" y="40" width="168" height="72" rx="6" fill="#f5f5f5" stroke="#f5f5f5" stroke-width="1" fill-opacity="0.04"/>
+<rect x="468" y="48" width="16" height="12" rx="2" fill="none" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.40"/>
+<text x="476" y="57" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle" font-weight="500">2</text>
+<text x="544" y="70" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Isolate a hot op</text>
+<text x="544" y="88" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">new_target</text>
+<text x="544" y="102" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">baseline + candidate</text>
+<rect x="668" y="40" width="168" height="72" rx="6" fill="#2d3142"/>
+<rect x="668" y="40" width="168" height="72" rx="6" fill="#f5f5f5" stroke="#bfc0c0" stroke-width="1" fill-opacity="0.05"/>
+<rect x="676" y="48" width="16" height="12" rx="2" fill="none" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.40"/>
+<text x="684" y="57" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle" font-weight="500">3</text>
+<text x="752" y="70" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Learn this GPU</text>
+<text x="752" y="88" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">gpu_info · calibrate</text>
+<text x="752" y="102" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">limits · peaks</text>
+<rect x="668" y="204" width="168" height="72" rx="6" fill="#2d3142"/>
+<rect x="668" y="204" width="168" height="72" rx="6" fill="#f5f5f5" stroke="#f5f5f5" stroke-width="1" fill-opacity="0.04"/>
+<rect x="676" y="212" width="16" height="12" rx="2" fill="none" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.40"/>
+<text x="684" y="221" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle" font-weight="500">4</text>
+<text x="752" y="234" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Look</text>
+<text x="752" y="252" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">torch_trace · profile</text>
+<text x="752" y="266" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">disasm · roofline</text>
+<rect x="460" y="204" width="168" height="72" rx="6" fill="#2d3142"/>
+<rect x="460" y="204" width="168" height="72" rx="6" fill="#f5f5f5" stroke="#f5f5f5" stroke-width="1" fill-opacity="0.04"/>
+<rect x="468" y="212" width="16" height="12" rx="2" fill="none" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.40"/>
+<text x="476" y="221" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle" font-weight="500">5</text>
+<text x="544" y="234" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Change one thing</text>
+<text x="544" y="252" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">*_candidate.py</text>
+<text x="544" y="266" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">one hypothesis</text>
+<rect x="252" y="204" width="168" height="72" rx="6" fill="#2d3142"/>
+<rect x="252" y="204" width="168" height="72" rx="6" fill="#f08a59" stroke="#f08a59" stroke-width="1" fill-opacity="0.10"/>
+<rect x="260" y="212" width="16" height="12" rx="2" fill="none" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.40"/>
+<text x="268" y="221" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle" font-weight="500">6</text>
+<text x="336" y="234" fill="#f08a59" font-size="12" font-weight="600" font-family="'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Verify</text>
+<text x="336" y="252" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">verify</text>
+<text x="336" y="266" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">against the baseline</text>
+<rect x="44" y="204" width="168" height="72" rx="6" fill="#2d3142"/>
+<rect x="44" y="204" width="168" height="72" rx="6" fill="#f5f5f5" stroke="#f5f5f5" stroke-width="1" fill-opacity="0.04"/>
+<rect x="52" y="212" width="16" height="12" rx="2" fill="none" stroke="#f5f5f5" stroke-width="0.8" stroke-opacity="0.40"/>
+<text x="60" y="221" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle" font-weight="500">7</text>
+<text x="128" y="234" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Keep or revert</text>
+<text x="128" y="252" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">record</text>
+<text x="128" y="266" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">log · stop rule</text>
+</svg>

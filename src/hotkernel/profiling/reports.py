@@ -105,13 +105,17 @@ _DURATION_TO_US = {
 }
 
 
-_BOUND_PCT = 60  # % of peak memory or SM throughput that makes a kernel memory or compute bound
+# NVIDIA's speed-of-light rule: below 60% of peak on both memory and SM throughput means
+# latency issues; above ~80% means close to that limit; in between, one is just more heavily
+# used than the other.
+_BOUND_PCT = 60
 
 
 def _bound_hint(m: dict[str, Any]) -> str:
-    """Name what limits a launch: the SMs or the busiest memory unit, DRAM, L2 or L1.
+    """Name the more heavily used resource of a launch: the SMs or the busiest memory unit.
 
-    Not DRAM alone: narrow accesses can saturate L2 or L1 while DRAM idles.
+    Not DRAM alone: narrow accesses can saturate L2 or L1 while DRAM idles. Below 60% of peak
+    on both the hint is latency; between 60% and ~80% it names the busier one, not a limit.
     """
     units = {k: m.get(f"{k.lower()}_throughput_pct") for k in ("DRAM", "L2", "L1")}
     unit, mem = max(((u, v) for u, v in units.items() if v is not None), key=lambda x: x[1])

@@ -52,7 +52,8 @@ if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
 
 _INSTRUCTIONS = (
-    "GPU kernel profiling tools for the card in this machine. Start with gpu_info (it gives the "
+    "Tools to find and speed up the hot GPU kernels of a PyTorch or TensorRT workload on the "
+    "card in this machine. Start with gpu_info (it gives the "
     "shared-memory, register and thread limits a tile has to fit), then "
     "bench(baseline, n>=5) for the number to beat, then torch_trace to find the dominant "
     "kernel, roofline to classify it (run calibrate once per card for measured peaks), "
