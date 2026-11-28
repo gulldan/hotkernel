@@ -24,6 +24,7 @@ import json
 import pathlib
 import subprocess
 import sys
+from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -69,7 +70,7 @@ print("PROBE " + json.dumps(out))
 """
 
 
-def probe(python: str) -> dict:
+def probe(python: str) -> dict[str, Any]:
     """Run PROBE in the torch interpreter and return what it found."""
     p = subprocess.run(  # noqa: S603 -- argv list with our own probe source
         [python, "-c", PROBE, str(ROOT / "examples")],
@@ -97,15 +98,15 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901, PLR0915 -- one li
     ap.add_argument("--out", default=str(ROOT / "results" / "decode_attn"))
     a = ap.parse_args(argv)
 
-    python, err = server._python_or_error()  # noqa: SLF001 -- the server's interpreter lookup
-    if err:
-        raise SystemExit(json.dumps(err))
+    python = server._python_or_error()  # noqa: SLF001 -- the server's interpreter lookup
+    if isinstance(python, dict):
+        raise SystemExit(json.dumps(python))
 
     avail = probe(python)
     env = avail.pop("_env")
     script = str(ROOT / "examples" / "decode_attn_backends.py")
 
-    rows: dict[str, dict] = {}
+    rows: dict[str, dict[str, Any]] = {}
     for be in BACKENDS:
         r = server.bench(script, n=a.n, args=["--backend", be], timeout=900)
         if "error" in r:

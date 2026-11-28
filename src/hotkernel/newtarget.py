@@ -20,6 +20,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 CONTRACT_FILE = "_hotkernel_contract.py"
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -73,7 +74,7 @@ def parse_inputs(shape: str, extra: list[str] | None) -> dict[str, tuple[int, ..
 def parse_derived_inputs(spec: str | list[str] | tuple[str, ...]) -> tuple[str, ...]:
     """'x,w_q,scales' (or a list of names) -> the names derive() returns, in call order."""
     names = re.split(r"[,\s]+", spec.strip()) if isinstance(spec, str) else list(spec)
-    names = [n for n in names if n]
+    names = [str(n) for n in names if n]
     if not names:
         msg = "--inputs must name what derive() returns, in call order, e.g. x,w_q,scales"
         raise ValueError(msg)
@@ -245,7 +246,7 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
     derive: str | None = None,
     inputs: str | list[str] | None = None,
     min_bytes: int | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Write the three files and return what was written plus the next commands.
 
     Errors come back as {"error": ...} so an agent can read them. `reference` names a different
@@ -259,28 +260,37 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
     read; the contract sizes the rotation K from it (with derive, one weight layout, not every
     layout).
     """
+    # An empty string or list from a client means the option was not given.
+    reference, derive, inputs, rotate = (
+        reference or None,
+        derive or None,
+        inputs or None,
+        rotate or None,
+    )
     try:
         if not _NAME_RE.match(target):
             return {"error": f"target name {target!r} must be lowercase letters, digits and _"}
         shapes = parse_inputs(shape, extra)
         module, function, is_file = parse_from(from_)
-        ref_parsed = parse_from(reference) if reference else None
-        rotate_names = tuple(rotate) if rotate else ("x",)
+        ref_parsed = parse_from(reference) if reference is not None else None
+        rotate_names = tuple(rotate) if rotate is not None else ("x",)
         if any(r not in shapes for r in rotate_names):
             return {"error": f"--rotate names must be inputs: {list(shapes)}"}
-        derive_parsed = parse_from(derive) if derive else None
-        if derive_parsed and not inputs:
+        derive_parsed = parse_from(derive) if derive is not None else None
+        if derive_parsed and inputs is None:
             return {"error": "--derive needs --inputs: the names derive() returns, in call order"}
         if derive_parsed and not ref_parsed:
             return {
                 "error": "--derive needs --reference: the scaffold cannot cast derived inputs to "
                 "fp32, so a separate reference function must do its own fp32 math"
             }
-        if inputs and not derive_parsed:
+        if inputs is not None and not derive_parsed:
             return {
                 "error": "--inputs only goes with --derive; without derive the inputs are SHAPES"
             }
-        derived_names = parse_derived_inputs(inputs) if derive_parsed else None
+        derived_names = (
+            parse_derived_inputs(inputs) if derive_parsed and inputs is not None else None
+        )
         if min_bytes is not None:
             min_bytes = int(min_bytes)
             if min_bytes <= 0:
@@ -326,7 +336,7 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
         derive_consts += _MIN_BYTES_DERIVED_LINE.format(min_bytes=repr(min_bytes))
         derive_kw = f",\n                derive=derive_fn, derive_name={derivespec!r}"
     else:
-        derive_binding, derive_kw = "", ""
+        derive_binding, derive_kw, derivespec = "", "", ""
         ref_doc = _REF_DOC.format(refspec=refspec)
         shapes_note, refname = "inputs in call order", f"{refspec} in fp32"
         args, cast = ", ".join(f"{n}.float()" for n in shapes), f"{primary}.dtype"

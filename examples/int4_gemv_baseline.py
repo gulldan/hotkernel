@@ -24,6 +24,7 @@ default tolerances. A candidate gets the same six inputs and may read either lay
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -80,7 +81,7 @@ baseline_fn, INNER_K_TILES = PATHS[BASELINE_PATH]
 TARGET = make_target(INNER_K_TILES)
 
 
-def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict | None = None) -> None:
+def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None) -> None:
     """Check fn against the reference, time it under protocol 3, print the JSON line, exit."""
     TARGET.run(fn, impl=impl, extra=extra)
 

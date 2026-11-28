@@ -20,7 +20,7 @@ HEAD_DIM = 128
 
 
 def _gqa_groups(q: torch.Tensor, k: torch.Tensor) -> int:
-    return q.shape[1] // k.shape[1]
+    return int(q.shape[1] // k.shape[1])
 
 
 def _sdpa(backend: SDPBackend, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:

@@ -1,6 +1,7 @@
 """Packed BF16 gate and values for the activation used in a SwiGLU layer."""
 
 from collections.abc import Callable
+from typing import Any
 
 import torch
 from _hotkernel_contract import Target
@@ -28,7 +29,7 @@ TARGET = Target(
 )
 
 
-def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict | None = None) -> None:
+def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None) -> None:
     """Check fn against the reference, time it under protocol 3, print the JSON line, exit."""
     TARGET.run(fn, impl, extra)
 

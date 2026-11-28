@@ -19,7 +19,7 @@ NUM_WARPS = 8
 
 
 # A Triton kernel takes its pointers and sizes positionally and its body keeps no docstring.
-@triton.jit
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- triton is untyped in the dev env
 def rmsnorm_fwd_kernel(x_ptr, w_ptr, y_ptr, n_cols, row_stride, eps, BLOCK: tl.constexpr):  # noqa: D103, PLR0913, PLR0917
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK)

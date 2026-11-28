@@ -17,9 +17,11 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.types import ContentBlock, TextContent
 
 REPEATS = 3
 N, WARMUP = 7, 2
@@ -78,13 +80,22 @@ JOBS = [
 ]
 
 
+def _payload(content: list[ContentBlock]) -> dict[str, Any]:
+    """Return the JSON a hotkernel tool sent back in its first text block."""
+    first = content[0]
+    if not isinstance(first, TextContent):
+        msg = f"expected a text result, got {type(first).__name__}"
+        raise TypeError(msg)
+    return json.loads(first.text)
+
+
 async def main(repo: str) -> None:
     """Verify and record every job REPEATS times through a stdio MCP session."""
     env = dict(os.environ)
     params = StdioServerParameters(
         command="uv", args=["run", "--directory", repo, "hotkernel"], env=env
     )
-    summary: list[dict] = []
+    summary: list[dict[str, Any]] = []
     t0 = time.time()
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
         await s.initialize()
@@ -100,7 +111,7 @@ async def main(repo: str) -> None:
                         "cwd": repo,
                     },
                 )
-                v = json.loads(res.content[0].text)
+                v = _payload(res.content)
                 if "error" in v:
                     print(f"[{rep}] {target} {candidate}: ERROR {v['error']}", flush=True)
                     summary.append(
@@ -117,7 +128,7 @@ async def main(repo: str) -> None:
                         "cwd": repo,
                     },
                 )
-                rec = json.loads(res.content[0].text)
+                rec = _payload(res.content)
                 row = {
                     "rep": rep,
                     "target": target,

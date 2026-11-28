@@ -34,6 +34,7 @@ import json
 import pathlib
 import re
 import sys
+from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -50,11 +51,11 @@ HK = "mcp__hotkernel__"
 
 
 # ----------------------------------------------------------------------------- parsing
-def parse(stream: pathlib.Path) -> dict:  # noqa: C901 -- one pass over the recorded events
+def parse(stream: pathlib.Path) -> dict[str, Any]:  # noqa: C901 -- one pass over the recorded events
     """Events in recorded order: init, text, call, result; tool results joined to their call."""
     init = final = None
-    events: list[tuple] = []  # (index, kind, payload)
-    calls: dict[str, dict] = {}
+    events: list[tuple[int, str, Any]] = []  # (index, kind, payload)
+    calls: dict[str, dict[str, Any]] = {}
     for line in stream.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -148,7 +149,7 @@ def pick_hypothesis(
     return None
 
 
-def fmt_call(c: dict, keys: tuple[str, ...]) -> str:
+def fmt_call(c: dict[str, Any], keys: tuple[str, ...]) -> str:
     """Format a recorded tool call as name(key=value, ...) for the given keys."""
     args = []
     for k in keys:
@@ -163,13 +164,13 @@ def fmt_call(c: dict, keys: tuple[str, ...]) -> str:
 def first_sentence(text: str, limit: int = 170) -> str:
     """Return the first sentence of text without Markdown marks, cut to limit characters."""
     t = re.sub(r"[*`_#>]+", "", text).strip()
-    t = re.split(r"(?<=[.!?])\s+|\n", t, maxsplit=1)[0].strip()
+    t = str(re.split(r"(?<=[.!?])\s+|\n", t, maxsplit=1)[0]).strip()
     return t if len(t) <= limit else t[: limit - 1].rstrip() + "…"
 
 
 # ----------------------------------------------------------------------------- moments
 def moments(  # noqa: C901, PLR0915 -- the moments in recorded order, one after another
-    run: dict,
+    run: dict[str, Any],
 ) -> list[tuple[int, list[tuple[str, str]]]]:
     """Each moment: (recorded index, [(kind, text), ...]). kind: cmd/out/hi/agent/sass/sys."""
     out: list[tuple[int, list[tuple[str, str]]]] = []
@@ -370,7 +371,8 @@ class Terminal:
         cont = "cmd2" if kind == "cmd" else kind
         if len(text) <= self.cols - 2:
             return [(kind, text)]
-        words, out, cur = text.split(" "), [], ""
+        words, cur = text.split(" "), ""
+        out: list[tuple[str, str]] = []
         for w in words:
             if len(cur) + len(w) + 1 > self.cols - 4 and cur:
                 out.append((kind if not out else cont, cur))
@@ -421,7 +423,7 @@ class Terminal:
             else:
                 dr.text((x, y), text, fill=self.color(kind), font=self.font)
             y += self.lh
-        if note:
+        if note is not None and note != "":
             dr.text(
                 (self.pad, self.height - self.foot - 6), note, fill=FG, font=self.small, anchor="ls"
             )
@@ -475,7 +477,7 @@ def build(  # noqa: PLR0913 -- one argument per command-line option
     rows: int,
     font: str,
     final_note: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Render the run's GIF to out and return its size, length and moments."""
     stream = run_dir / "stream.jsonl"
     run = parse(stream)
@@ -499,7 +501,7 @@ def build(  # noqa: PLR0913 -- one argument per command-line option
             else:
                 term.put_line(kind, text)
         term.hold(1500)
-    if final_note:
+    if final_note is not None and final_note != "":
         # The closing frame alone carries the note; every earlier frame is unchanged.
         term.frames.append(term.render(note=final_note))
         term.durations.append(2500)

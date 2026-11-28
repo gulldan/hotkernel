@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,18 +18,18 @@ GB10_FACTS = {
     "l2_bytes": 25165824,
     "integrated": True,
 }
-RMSNORM = {"flops": 134217728, "bytes": 134217728}
+RMSNORM: dict[str, Any] = {"flops": 134217728, "bytes": 134217728}
 
 
 @pytest.fixture
 def gb10(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    def run(cmd: list[str], **_: object) -> dict:
+    def run(cmd: list[str], **_: object) -> dict[str, Any]:
         return {"returncode": 0, "stdout": GB10_ROW if cmd[0] == "nvidia-smi" else "2.15.0+cu132\n"}
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(server, "_run", run)
     monkeypatch.setattr(server.gpus, "device_facts", lambda: [GB10_FACTS])
-    monkeypatch.setattr(server, "_python_or_error", lambda: ("workload-python", None))
+    monkeypatch.setattr(server, "_python_or_error", lambda: "workload-python")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
 
 
@@ -66,7 +67,7 @@ def test_roofline_on_gb10_without_calibration_invents_nothing() -> None:
 def test_calibrate_caches_and_feeds_roofline(monkeypatch: pytest.MonkeyPatch) -> None:
     runs = []
 
-    def worker(mode: str, script: str, *_: object, **__: object) -> dict:
+    def worker(mode: str, script: str, *_: object, **__: object) -> dict[str, Any]:
         runs.append((mode, Path(script).name))
         return {"uuid": GB10_UUID, "mem_gbs": 240.0, "bf16_tflops": 90.0, "fp32_tflops": 28.0}
 
@@ -96,7 +97,7 @@ def test_calibrate_caches_and_feeds_roofline(monkeypatch: pytest.MonkeyPatch) ->
 
 @pytest.mark.usefixtures("gb10")
 def test_analyze_model_resolves_gb10_peaks(monkeypatch: pytest.MonkeyPatch) -> None:
-    def worker(mode: str, *_: object, **__: object) -> dict:
+    def worker(mode: str, *_: object, **__: object) -> dict[str, Any]:
         if mode == "calibrate":
             return {"uuid": GB10_UUID, "mem_gbs": 220.0, "bf16_tflops": 100.0}
         trace = {

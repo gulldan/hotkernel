@@ -35,6 +35,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 KEEP_INIT = (
     "type",
@@ -138,7 +139,7 @@ def normalize_paths(text: str) -> str:
 
 
 # ----------------------------------------------------------------------------- records
-def _hotkernel_calls(events: list[dict]) -> bool:
+def _hotkernel_calls(events: list[dict[str, Any]]) -> bool:
     for ev in events:
         if ev.get("type") != "assistant":
             continue
@@ -157,7 +158,7 @@ def _is_hk(name: object) -> bool:
     return str(name).startswith("mcp__hotkernel__")
 
 
-def _filter_tool_search(ev: dict) -> bool:
+def _filter_tool_search(ev: dict[str, Any]) -> bool:
     """Drop other servers' names from a ToolSearch result in place; True if anything changed."""
     changed = False
     content = ev.get("message", {}).get("content")
@@ -194,13 +195,13 @@ def scrub_stream(path: Path) -> tuple[list[str], int, int, bool]:
     raw_lines = [
         s for s in path.read_text(encoding="utf-8", errors="replace").splitlines() if s.strip()
     ]
-    parsed: list[dict | None] = []
+    parsed: list[dict[str, Any] | None] = []
     for line in raw_lines:
         try:
             parsed.append(json.loads(line))
         except json.JSONDecodeError:
             parsed.append(None)
-    called = _hotkernel_calls([ev for ev in parsed if ev])
+    called = _hotkernel_calls([ev for ev in parsed if ev is not None])
     out: list[str] = []
     dropped = changed = 0
     has_hk = False

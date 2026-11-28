@@ -15,6 +15,7 @@ import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -300,9 +301,13 @@ def test_derived_peaks_match_spec_sheets(key: str) -> None:
 
 
 def test_lookup_aliases_and_unknown() -> None:
-    assert gpus.lookup("rtx 4090").sm == "sm_89"
-    assert gpus.lookup("NVIDIA H100 80GB HBM3").sm == "sm_90"
-    assert gpus.lookup("3090").fp8_tflops is None
+    rtx4090, h100, rtx3090 = (gpus.lookup(n) for n in ("rtx 4090", "NVIDIA H100 80GB HBM3", "3090"))
+    assert rtx4090 is not None
+    assert rtx4090.sm == "sm_89"
+    assert h100 is not None
+    assert h100.sm == "sm_90"
+    assert rtx3090 is not None
+    assert rtx3090.fp8_tflops is None
     assert gpus.lookup("some other card") is None
     with pytest.raises(ValueError, match="fp8"):
         gpus.roofline(gpus.lookup("3090"), dtype="fp8")
@@ -349,7 +354,7 @@ def test_default_architecture_follows_visible_cuda_device(
     monkeypatch.setattr(
         server, "gpu_info", lambda: {"gpus": [{"name": "first"}, {"name": "second"}]}
     )
-    monkeypatch.setattr(server, "_python_or_error", lambda: ("workload-python", None))
+    monkeypatch.setattr(server, "_python_or_error", lambda: "workload-python")
     monkeypatch.setattr(
         server,
         "_run",
@@ -362,7 +367,7 @@ def test_default_architecture_follows_visible_cuda_device(
     monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 1})
     assert "error" in server.roofline()
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
-    monkeypatch.setattr(server, "_python_or_error", lambda: (None, {"error": "no torch"}))
+    monkeypatch.setattr(server, "_python_or_error", lambda: {"error": "no torch"})
     assert "error" in server.roofline()
 
 
@@ -451,7 +456,7 @@ def test_verify_and_bench_on_stub_scripts(tmp_path: Path, monkeypatch: pytest.Mo
     assert "error" in server.bench(base, n=0)
 
 
-def _fake_verify(verdict: str, speedup: float | None = None) -> dict:
+def _fake_verify(verdict: str, speedup: float | None = None) -> dict[str, Any]:
     return {
         "verdict": verdict,
         "speedup": speedup,
@@ -575,7 +580,7 @@ def test_record_lists_superseded_logs_separately(tmp_path: Path) -> None:
 
 
 def test_record_separates_models_with_the_same_architecture(tmp_path: Path) -> None:
-    first = _fake_verify("faster", 2) | {"gpu": "GPU A", "sm": "sm_89"}
+    first: dict[str, Any] = _fake_verify("faster", 2) | {"gpu": "GPU A", "sm": "sm_89"}
     second = first | {"gpu": "GPU B"}
     for sample in (first, second):
         result = record("target", sample, who="runner", cwd=str(tmp_path))
@@ -846,12 +851,13 @@ def test_python_or_error_treats_placeholder_as_unset(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("HOTKERNEL_PYTHON", "/some/venv/bin/python")
-    assert server._python_or_error() == ("/some/venv/bin/python", None)
+    assert server._python_or_error() == "/some/venv/bin/python"
     monkeypatch.setattr(server, "_probe_torch_python", lambda: None)  # pretend PATH has no torch
+    err: str | dict[str, Any] = {}
     for unset in ("", "   ", "${user_config.hotkernel_python}"):
         monkeypatch.setenv("HOTKERNEL_PYTHON", unset)
-        py, err = server._python_or_error()
-        assert py is None
+        err = server._python_or_error()
+        assert isinstance(err, dict)
         assert "HOTKERNEL_PYTHON is not set" in err["error"]
         assert "claude plugin configure" in err["error"]
     monkeypatch.delenv("HOTKERNEL_PYTHON")

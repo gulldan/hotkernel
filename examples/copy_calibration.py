@@ -23,7 +23,7 @@ DTYPE = torch.bfloat16
 ITERS = 50
 
 
-@triton.jit
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- triton is untyped in the dev env
 def _copy_rows(x_ptr, y_ptr, n_cols, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK)
@@ -33,7 +33,7 @@ def _copy_rows(x_ptr, y_ptr, n_cols, BLOCK: tl.constexpr):
     )
 
 
-@triton.jit
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- triton is untyped in the dev env
 def _sum_rows(x_ptr, out_ptr, n_cols, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK)

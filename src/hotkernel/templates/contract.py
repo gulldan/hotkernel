@@ -23,7 +23,7 @@ import collections
 import json
 import math
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -83,10 +83,10 @@ def rotation_k(pair_bytes: int) -> int:
 
 def time_kernel(
     fn: Callable[..., torch.Tensor],
-    inputs: list[tuple],
+    inputs: list[tuple[torch.Tensor, ...]],
     iters: int = 50,
     warmup: int | None = None,
-    outputs: list | None = None,
+    outputs: list[torch.Tensor] | None = None,
 ) -> float:
     """Return the mean milliseconds per call of fn(*inputs[i % K]) over `iters` timed calls.
 
@@ -96,7 +96,7 @@ def time_kernel(
     appended to it, oldest first.
     """
     k = len(inputs)
-    held: collections.deque = collections.deque(maxlen=k)
+    held: collections.deque[torch.Tensor] = collections.deque(maxlen=k)
     for i in range(2 * k + 3 if warmup is None else warmup):
         held.append(fn(*inputs[i % k]))
     torch.cuda.synchronize()
@@ -111,7 +111,7 @@ def time_kernel(
     torch.cuda.synchronize()
     if outputs is not None:
         outputs.extend(list(held)[-min(iters, k) :])
-    return sum(s.elapsed_time(e) for s, e in events) / iters
+    return float(sum(s.elapsed_time(e) for s, e in events) / iters)
 
 
 def _nbytes(t: object) -> int:
@@ -181,7 +181,7 @@ class Target:
         """Return the first rotated input, the one the JSON line reports as `shape`."""
         return self.rotate[0]
 
-    def make_inputs(self, k: int) -> list[tuple]:
+    def make_inputs(self, k: int) -> list[tuple[torch.Tensor, ...]]:
         """Return K input tuples in call order.
 
         Rotated inputs are fresh per set, the others shared. With derive, each set is passed
@@ -211,16 +211,18 @@ class Target:
                 raise TypeError(msg)
             self.input_names = list(d)
             derived.append(tuple(d.values()))
-            sets[i] = None  # the raw rotated tensor can go once its derived forms exist
+            sets[i] = ()  # the raw rotated tensor can go once its derived forms exist
             for n in self.rotate:
                 rotated[n][i] = None
         return derived
 
-    def _matches(self, out: torch.Tensor, args: tuple) -> bool:
+    def _matches(self, out: torch.Tensor, args: tuple[torch.Tensor, ...]) -> bool:
         ref = self.reference(*args)
         return bool(torch.allclose(out.float(), ref.float(), rtol=self.rtol, atol=self.atol))
 
-    def run(self, fn: Callable[..., torch.Tensor], impl: str, extra: dict | None = None) -> None:
+    def run(
+        self, fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None
+    ) -> None:
         """Check fn, time it under protocol 3, print the JSON line and exit 0 if it matched.
 
         fn is checked against the reference on its first call and on every timed call still
@@ -253,7 +255,7 @@ class Target:
             k = k_needed
         del out
 
-        timed: list = []
+        timed: list[torch.Tensor] = []
         ms = time_kernel(fn, inputs, iters=self.iters, outputs=timed)
         first = self.iters - len(timed)
         ok = ok and all(self._matches(o, inputs[(first + j) % k]) for j, o in enumerate(timed))

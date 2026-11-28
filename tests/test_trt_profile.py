@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -30,7 +31,7 @@ def test_capture_then_reopen_on_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     plan.touch()
     monkeypatch.setattr(server, "_find_tool", lambda _name: "/opt/tensorrt/bin/trtexec")
 
-    def capture(cmd: list[str], **_kwargs: object) -> dict:
+    def capture(cmd: list[str], **_kwargs: object) -> dict[str, Any]:
         options = dict(arg[2:].split("=", 1) for arg in cmd[1:] if "=" in arg)
         assert options["loadEngine"] == str(plan)
         assert options["shapes"] == "data:1x8"

@@ -14,6 +14,7 @@ after.
 
 import importlib
 from collections.abc import Callable
+from typing import Any
 
 import torch
 from _hotkernel_contract import PROTOCOL, Target
@@ -22,7 +23,7 @@ baseline_fn = importlib.import_module("decode_attn_sdpa").attn_cudnn
 reference_fn = importlib.import_module("decode_attn_sdpa").attn_reference_fp32
 
 DTYPE = "bf16"
-SHAPES = {
+SHAPES: dict[str, tuple[int, ...]] = {
     "x": (1, 32, 1, 128),
     "k": (1, 8, 32768, 128),
     "v": (1, 8, 32768, 128),
@@ -58,7 +59,7 @@ TARGET = Target(
 )
 
 
-def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict | None = None) -> None:
+def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None) -> None:
     """Check fn against the reference, time it under protocol 3, print the JSON line, exit."""
     TARGET.run(fn, impl, extra)
 

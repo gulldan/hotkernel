@@ -4,9 +4,10 @@ import json
 import math
 import statistics
 from pathlib import Path
+from typing import Any
 
 
-def _rows(path: Path) -> list[dict]:
+def _rows(path: Path) -> list[dict[str, Any]]:
     with path.open(encoding="utf-8") as source:
         rows = json.load(source)
     if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
@@ -15,15 +16,21 @@ def _rows(path: Path) -> list[dict]:
     return rows
 
 
-def _milliseconds(row: dict, key: str) -> float:
+def _milliseconds(row: dict[str, Any], key: str) -> float:
     value = row.get(key)
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+    # JSON numbers only: bool is an int subclass but not a time.
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
         msg = f"invalid or missing {key} in trtexec export"
         raise ValueError(msg)
     return value
 
 
-def summarize(times: Path, layers: Path, top: int) -> dict:
+def summarize(times: Path, layers: Path, top: int) -> dict[str, Any]:
     """Summarize end-to-end timings and rank the top layers by mean time."""
     samples = _rows(times)
     timings = {}

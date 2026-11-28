@@ -80,7 +80,7 @@ class HubKernel:
     entry: str
     adapter: Callable[[ModuleType, dict[str, Any]], Callable[..., torch.Tensor]]
 
-    def provenance(self) -> dict:
+    def provenance(self) -> dict[str, Any]:
         """Return where the kernel comes from, for reports."""
         return {"repo_id": self.repo_id, "revision": self.revision, "entry": self.entry}
 
@@ -140,7 +140,7 @@ def candidate_script(baseline: Path, operation: str, name: str) -> str:
     )
 
 
-def compare_traces(baseline: dict, candidate: dict) -> dict:
+def compare_traces(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
     """Compare two warm traces and name the check that can explain the difference."""
     if (
         "error" in baseline

@@ -13,6 +13,7 @@ import json
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 MAX_ARG = 1500
 MAX_RESULT = 3000
@@ -22,7 +23,7 @@ def _trunc(s: str, n: int) -> str:
     return s if len(s) <= n else s[:n] + f"\n... [{len(s) - n} more chars]"
 
 
-def _blocks(msg: dict) -> list:
+def _blocks(msg: dict[str, Any]) -> list[dict[str, Any]]:
     content = msg.get("content")
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
@@ -33,11 +34,11 @@ def main(src: str, dst: str) -> None:  # noqa: C901, PLR0912, PLR0915 -- one pas
     """Render the stream-json transcript at src as Markdown at dst."""
     lines = Path(src).read_text(encoding="utf-8", errors="replace").splitlines()
     out: list[str] = []
-    calls: Counter = Counter()
+    calls: Counter[str] = Counter()
     verdicts: list[str] = []
     pending: dict[str, str] = {}  # tool_use id -> tool name
     model = "?"
-    final: dict | None = None
+    final: dict[str, Any] | None = None
     for line in lines:
         raw = line.strip()
         if not raw:

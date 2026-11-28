@@ -25,6 +25,7 @@ import math
 import re
 import sys
 from dataclasses import asdict, dataclass
+from typing import Any, TypeGuard
 
 
 @dataclass(frozen=True)
@@ -43,7 +44,7 @@ class GpuSpec:
     tdp_w: int
     source: str
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, Any]:
         """Return the spec as a JSON-ready dict."""
         return asdict(self)
 
@@ -207,7 +208,12 @@ _FP32_PER_CLOCK = {
 }
 
 
-def device_facts() -> list[dict]:
+def _nonzero(value: float | None) -> TypeGuard[float]:
+    """Tell whether a rate or a driver attribute is known: None and 0 both mean unknown."""
+    return value is not None and value != 0
+
+
+def device_facts() -> list[dict[str, Any]]:
     """Read each CUDA device's rates from the driver API; gpu_info() joins them by UUID.
 
     Returns [] without a driver. An attribute the driver reports as 0 comes back as None.
@@ -234,9 +240,9 @@ def device_facts() -> list[dict]:
             {
                 "uuid": f"GPU-{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}",
                 "sms": attr["sms"] or None,
-                "clock_mhz": attr["clock_khz"] / 1000 if attr["clock_khz"] else None,
+                "clock_mhz": attr["clock_khz"] / 1000 if _nonzero(attr["clock_khz"]) else None,
                 "memory_clock_mhz": (
-                    attr["memory_clock_khz"] / 1000 if attr["memory_clock_khz"] else None
+                    attr["memory_clock_khz"] / 1000 if _nonzero(attr["memory_clock_khz"]) else None
                 ),
                 "bus_width_bits": attr["bus_width_bits"] or None,
                 "l2_bytes": attr["l2_bytes"] or None,
@@ -246,7 +252,7 @@ def device_facts() -> list[dict]:
     return facts
 
 
-def derived_peaks(facts: dict) -> dict:
+def derived_peaks(facts: dict[str, Any]) -> dict[str, Any]:
     """Return the theoretical peaks that follow from device_facts() and the device's sm.
 
     DRAM bandwidth is two transfers per memory clock over the bus; CUDA-core FP32 is one FMA
@@ -260,25 +266,29 @@ def derived_peaks(facts: dict) -> dict:
     if facts.get("integrated"):
         mem = None
     per_clock = _FP32_PER_CLOCK.get(facts.get("sm", ""))
-    fp32 = sms * per_clock * 2 * clock / 1e6 if sms and per_clock and clock else None
+    fp32 = (
+        sms * per_clock * 2 * clock / 1e6
+        if _nonzero(sms) and _nonzero(per_clock) and _nonzero(clock)
+        else None
+    )
     return {
         "mem_gbs": round(2 * mem * bus / 8 / 1e3, 1) if mem and bus else None,
-        "fp32_tflops": round(fp32, 1) if fp32 else None,
+        "fp32_tflops": round(fp32, 1) if _nonzero(fp32) else None,
     }
 
 
 def _floors(
     peak: float | None, mem: float | None, flops: float | None, bytes_: float | None
-) -> dict:
+) -> dict[str, Any]:
     """Ridge, floors and bound for one pair of rates; whatever needs a missing one is left out."""
-    out: dict = {}
-    if peak and mem:
+    out: dict[str, Any] = {}
+    if _nonzero(peak) and _nonzero(mem):
         out["ridge_arithmetic_intensity_flop_per_byte"] = round(peak * 1e3 / mem, 2)
-    if flops is not None and peak:
+    if flops is not None and _nonzero(peak):
         out["compute_floor_ms"] = round(flops / (peak * 1e9), 5)
-    if bytes_ is not None and mem:
+    if bytes_ is not None and _nonzero(mem):
         out["memory_floor_ms"] = round(bytes_ / (mem * 1e6), 5)
-    if flops is not None and bytes_ is not None and peak and mem:
+    if flops is not None and bytes_ is not None and _nonzero(peak) and _nonzero(mem):
         ai = flops / bytes_
         out["bound"] = "memory" if ai * mem < peak * 1e3 else "compute"
         out["attainable_tflops"] = round(min(peak, ai * mem / 1e3), 2)
@@ -294,7 +304,7 @@ def _check(
     if dtype not in ("bf16", "fp16", "fp8", "fp32"):
         msg = f"unknown roofline dtype: {dtype}"
         raise ValueError(msg)
-    if spec and sm and sm.rstrip("af") != spec.sm:
+    if spec and sm is not None and sm.rstrip("af") != spec.sm:
         msg = f"{spec.name} uses {spec.sm}, incompatible with {sm}"
         raise ValueError(msg)
     if flops is not None and (not math.isfinite(flops) or flops < 0):
@@ -316,9 +326,9 @@ def roofline(  # noqa: PLR0913 -- every rate has its own source; callers name ea
     sm: str | None = None,
     peak_tflops: float | None = None,
     mem_gbs: float | None = None,
-    derived: dict | None = None,
-    measured: dict | None = None,
-) -> dict:
+    derived: dict[str, Any] | None = None,
+    measured: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Return the ridge point and, if flops/bytes are given, where a kernel sits.
 
     arithmetic intensity (AI) = flops / bytes. Below the ridge the kernel is memory bound,
@@ -367,7 +377,7 @@ def roofline(  # noqa: PLR0913 -- every rate has its own source; callers name ea
     if spec and peak is None:
         msg = f"{spec.name} has no {dtype} tensor-core peak in the table"
         raise ValueError(msg)
-    out: dict = {
+    out: dict[str, Any] = {
         "gpu": spec.name if spec else gpu,
         "sm": sm or (spec.sm if spec else None),
         "dtype": dtype,
@@ -383,7 +393,7 @@ def roofline(  # noqa: PLR0913 -- every rate has its own source; callers name ea
         out["kernel_arithmetic_intensity"] = round(flops / bytes_, 3)
     out.update(_floors(peak, mem, flops, bytes_))
     peak_m, mem_m = rates["peak_tflops_measured"], rates["mem_gbs_measured"]
-    if peak_m or mem_m:
+    if _nonzero(peak_m) or _nonzero(mem_m):
         sources["peak_tflops_measured"] = sources["peak_tflops_measured"] or sources["peak_tflops"]
         sources["mem_gbs_measured"] = sources["mem_gbs_measured"] or sources["mem_gbs"]
         out.update({"peak_tflops_measured": peak_m or peak, "mem_gbs_measured": mem_m or mem})
@@ -402,7 +412,7 @@ def roofline(  # noqa: PLR0913 -- every rate has its own source; callers name ea
     gaps = [
         (what, m)
         for what, t, m in ((f"{dtype} peak", peak, peak_m), ("memory bandwidth", mem, mem_m))
-        if not t
+        if not _nonzero(t)
     ]
     if gaps:
         out["note"] = (

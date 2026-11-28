@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -24,10 +25,12 @@ def test_compare_hub_candidates(
     baseline.touch()
     checked = []
     profiles = []
-    monkeypatch.setattr(server, "_python_or_error", lambda: ("python", None))
+    monkeypatch.setattr(server, "_python_or_error", lambda: "python")
     monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 0})
 
-    def verify(candidate: str, reference: str, *, n: int, warmup: int, **_kwargs: object) -> dict:
+    def verify(
+        candidate: str, reference: str, *, n: int, warmup: int, **_kwargs: object
+    ) -> dict[str, Any]:
         script = Path(candidate)
         checked.append(script)
         assert Path(reference) == baseline.resolve()
@@ -38,7 +41,7 @@ def test_compare_hub_candidates(
             return {"error": "no compatible build"}
         return {"verdict": result, "candidate": {"mean_ms": 0.1 if result == "faster" else 0.01}}
 
-    def trace(script: str, *, warm: bool, **_kwargs: object) -> dict:
+    def trace(script: str, *, warm: bool, **_kwargs: object) -> dict[str, Any]:
         assert warm
         name = Path(script).stem
         profiles.append(name)
@@ -74,6 +77,6 @@ def test_compare_hub_missing_optional_dependency(
 ) -> None:
     baseline = tmp_path / "rmsnorm_baseline.py"
     baseline.touch()
-    monkeypatch.setattr(server, "_python_or_error", lambda: ("python", None))
+    monkeypatch.setattr(server, "_python_or_error", lambda: "python")
     monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 1})
     assert "HOTKERNEL_PYTHON" in server.compare_hub(str(baseline))["error"]

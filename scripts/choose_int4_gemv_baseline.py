@@ -24,6 +24,7 @@ import json
 import pathlib
 import subprocess
 import sys
+from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -111,7 +112,7 @@ print("PROBE " + json.dumps(out))
 """  # noqa: E501 -- probe source for the torch interpreter, kept as written
 
 
-def probe(python: str) -> dict:
+def probe(python: str) -> dict[str, Any]:
     """Run PROBE in the torch interpreter and return what it found."""
     p = subprocess.run(  # noqa: S603 -- argv list with our own probe source
         [python, "-c", PROBE, str(ROOT / "examples")],
@@ -139,16 +140,16 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901, PLR0912, PLR0915 
     ap.add_argument("--out", default=str(ROOT / "results" / "int4_gemv"))
     a = ap.parse_args(argv)
 
-    python, err = server._python_or_error()  # noqa: SLF001 -- the server's interpreter lookup
-    if err:
-        raise SystemExit(json.dumps(err))
+    python = server._python_or_error()  # noqa: SLF001 -- the server's interpreter lookup
+    if isinstance(python, dict):
+        raise SystemExit(json.dumps(python))
 
     pr = probe(python)
     env = pr["env"]
     script = str(ROOT / "examples" / "int4_gemv_backends.py")
     paths = list(pr["contract_paths_warm_l2"])
 
-    rows: dict[str, dict] = {}
+    rows: dict[str, dict[str, Any]] = {}
     for name in paths:
         if not pr["contract_paths_warm_l2"][name].get("runs"):
             rows[name] = {

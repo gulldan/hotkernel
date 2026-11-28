@@ -48,7 +48,7 @@ import time
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from . import __version__, gpus, newtarget
 from .hub import HUB_KERNELS, candidate_script, compare_traces
@@ -69,8 +69,8 @@ _INSTRUCTIONS = (
     "For a TensorRT engine, use profile_tensorrt for latency and layer timings. "
     "For supported operations, compare_hub tries ready Hugging Face kernels first."
 )
-_ToolFunc = TypeVar("_ToolFunc", bound=Callable[..., dict])
-_TOOLS: list[Callable[..., dict]] = []
+_ToolFunc = TypeVar("_ToolFunc", bound=Callable[..., dict[str, Any]])
+_TOOLS: list[Callable[..., dict[str, Any]]] = []
 
 
 def _tool(func: _ToolFunc) -> _ToolFunc:
@@ -84,7 +84,8 @@ def _mcp_server() -> MCPServer:
 
     server = MCPServer("hotkernel", version=__version__, instructions=_INSTRUCTIONS)
     for func in _TOOLS:
-        server.tool()(func)
+        # Text-only results as before; dict[str, Any] hints would otherwise add structured output.
+        server.tool(structured_output=False)(func)
     return server
 
 
@@ -115,26 +116,27 @@ def _probe_torch_python() -> str | None:
     """Return the first python/python3 on PATH that imports torch, or None (probed once)."""
     for name in ("python3", "python"):
         exe = shutil.which(name)
-        if not exe:
+        if exe is None:
             continue
         r = _run([exe, "-c", "import torch, sys; print(sys.executable)"], timeout=120)
         if "error" not in r and r["returncode"] == 0:
-            return r["stdout"].strip().splitlines()[-1] if r["stdout"].strip() else exe
+            out = str(r["stdout"]).strip()
+            return out.splitlines()[-1] if out else exe
     return None
 
 
-def _python_or_error() -> tuple[str | None, dict | None]:
+def _python_or_error() -> str | dict[str, Any]:
     """Return HOTKERNEL_PYTHON, else the first python on PATH that imports torch, else an error.
 
     An empty value or an unexpanded ${...} placeholder counts as unset.
     """
     env = (os.environ.get("HOTKERNEL_PYTHON") or "").strip()
     if env and not env.startswith("${"):
-        return env, None
+        return env
     found = _probe_torch_python()
-    if found:
-        return found, None
-    return None, {
+    if found is not None:
+        return found
+    return {
         "error": "HOTKERNEL_PYTHON is not set and no python/python3 on PATH can import "
         "torch, so this tool cannot run the target. " + _PYTHON_HELP
     }
@@ -145,10 +147,14 @@ def _python() -> str:
 
     Tools that run a target use _python_or_error() and fail loudly.
     """
-    py, _ = _python_or_error()
-    return py or sys.executable
+    py = _python_or_error()
+    return py if isinstance(py, str) else sys.executable
 
 
+@overload
+def _local_path(p: str) -> str: ...
+@overload
+def _local_path(p: None) -> None: ...
 def _local_path(p: str | None) -> str | None:
     r"""Map a Windows path to its WSL mount when this server runs inside WSL.
 
@@ -156,7 +162,7 @@ def _local_path(p: str | None) -> str | None:
     and pass C:\... paths. Map them to /mnt/<drive>/... when that mount exists; everything
     else passes through untouched.
     """
-    if not p or sys.platform != "linux":
+    if p is None or sys.platform != "linux":
         return p
     m = re.match(r"^([A-Za-z]):[\\/](.*)$", p)
     if m and Path("/mnt", m.group(1).lower()).is_dir():
@@ -168,16 +174,16 @@ def _run(
     cmd: list[str],
     cwd: str | None = None,
     timeout: int = _DEFAULT_TIMEOUT,
-    env: dict | None = None,
+    env: dict[str, Any] | None = None,
     max_out: int = 20000,
-) -> dict:
+) -> dict[str, Any]:
     """Run a command and return the tail of its stdout and stderr.
 
     Each keeps max_out chars, so a chatty script cannot blow up the MCP response; tools that need
     whole files write them to disk.
     """
     t0 = time.perf_counter()
-    cmd = [_local_path(c) if isinstance(c, str) else c for c in cmd]
+    cmd = [_local_path(c) for c in cmd]
     cwd = _local_path(cwd)
     try:
         p = subprocess.run(  # noqa: S603 -- argv list, no shell; running it is the tool's job
@@ -202,7 +208,7 @@ def _run(
     }
 
 
-def _last_json_line(text: str) -> dict | None:
+def _last_json_line(text: str) -> dict[str, Any] | None:
     for raw in reversed(text.splitlines()):
         line = raw.strip()
         if line.startswith("{") and line.endswith("}"):
@@ -265,7 +271,7 @@ def _find_tool(name: str) -> str | None:
     then the usual Nsight/CUDA install locations.
     """
     path = shutil.which(name)
-    if path:
+    if path is not None:
         return path
     dirs: list[Path] = [
         Path(d) for d in os.environ.get("HOTKERNEL_TOOL_DIRS", "").split(os.pathsep) if d
@@ -286,9 +292,9 @@ def _find_tool(name: str) -> str | None:
     return None
 
 
-def _which_or_error(name: str) -> str | dict:
+def _which_or_error(name: str) -> str | dict[str, Any]:
     path = _find_tool(name)
-    if path:
+    if path is not None:
         return path
     hint = {
         "nsys": "Nsight Systems: Linux/WSL2 `apt install nsight-systems-<ver>` from NVIDIA's "
@@ -313,7 +319,7 @@ def _which_or_error(name: str) -> str | dict:
 
 
 @_tool
-def gpu_info() -> dict:
+def gpu_info() -> dict[str, Any]:
     """Identify the GPU(s) in this machine via nvidia-smi and the CUDA driver.
 
     nvidia-smi gives name, driver, memory, power limit, compute capability (as an SM target)
@@ -357,14 +363,14 @@ def gpu_info() -> dict:
     }
 
 
-def _workload_device() -> dict:
+def _workload_device() -> dict[str, Any]:
     cards = gpu_info().get("gpus", [])
     masked = "CUDA_VISIBLE_DEVICES" in os.environ
     if len(cards) == 1 and cards[0].get("sm") and not masked:
         return cards[0]
     # CUDA ordinals can be reordered by the driver and by CUDA_VISIBLE_DEVICES.
-    py, err = _python_or_error()
-    if not err:
+    py = _python_or_error()
+    if isinstance(py, str):
         probe = (
             "import json, torch; "
             "p = torch.cuda.get_device_properties(torch.cuda.current_device()); "
@@ -374,7 +380,7 @@ def _workload_device() -> dict:
         run = _run([py, "-c", probe], timeout=30)
         if run.get("returncode") == 0:
             device = _last_json_line(run["stdout"])
-            if device and device.get("name") and device.get("sm"):
+            if device is not None and device.get("name") and device.get("sm"):
                 uuid = device.get("uuid")
                 return next((c for c in cards if uuid and c.get("uuid") == uuid), device)
     if len(cards) == 1 and not masked:
@@ -390,7 +396,7 @@ _TORCH_VERSION = (
 )
 
 
-def _calibration_file(row: dict, py: str) -> Path | None:
+def _calibration_file(row: dict[str, Any], py: str) -> Path | None:
     """Return where calibrate() caches this GPU's peaks, or None if py has no torch.
 
     One file per GPU UUID, driver, torch version and power limit, under XDG_CACHE_HOME or
@@ -404,12 +410,12 @@ def _calibration_file(row: dict, py: str) -> Path | None:
     return cache / "hotkernel" / ("calibration_" + re.sub(r"[^\w.+-]", "_", key) + ".json")
 
 
-def _cached_calibration(row: dict | None) -> tuple[dict | None, Path | None]:
+def _cached_calibration(row: dict[str, Any] | None) -> tuple[dict[str, Any] | None, Path | None]:
     """Return calibrate()'s cached result for this GPU and its file, or (None, None)."""
-    if not row or not row.get("uuid") or "driver" not in row:
+    if row is None or not row.get("uuid") or "driver" not in row:
         return None, None
-    py, _ = _python_or_error()
-    path = _calibration_file(row, py) if py else None
+    py = _python_or_error()
+    path = _calibration_file(row, py) if isinstance(py, str) else None
     if path is None or not path.is_file():
         return None, None
     return json.loads(path.read_text()), path
@@ -426,7 +432,7 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     arch: str = "",
     peak_tflops: float | None = None,
     mem_gbs: float | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Estimate time from work and traffic on the active CUDA device.
 
     Pass the kernel's flops and bytes moved (bench()/verify() return them as roofline_inputs)
@@ -443,16 +449,16 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     sm = gpus.cuda_arch(arch) if arch else gpu_arch
     if arch and sm is None:
         return {"error": f"Invalid CUDA architecture {arch!r}. Use 'sm_89' or '8.9'."}
-    if gpu_arch:
+    if gpu_arch is not None:
         if sm != gpu_arch:
             return {"error": f"Conflicting CUDA architectures: {sm} and {gpu_arch}"}
         gpu = ""
     device = None
-    if not gpu and not sm:
+    if not gpu and sm is None:
         device = _workload_device()
         if "error" in device:
             return device
-        gpu, sm = device["name"], device.get("sm")
+        gpu, sm = str(device["name"]), device.get("sm")
     measured, calibration = _cached_calibration(device)
     try:
         out = gpus.roofline(
@@ -470,22 +476,22 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         )
     except ValueError as e:
         return {"error": str(e)}
-    if measured:
+    if measured is not None:
         out["calibration_file"] = str(calibration)
     return out
 
 
 @_tool
-def calibrate(*, force: bool = False) -> dict:  # noqa: PLR0911 -- each early return is an error
+def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- each early return is an error
     """Measure what this card reaches under the repo's timer and cache it for roofline().
 
     Times a streaming device copy and a large GEMM in bf16, fp16, fp32 (TF32 off) and fp8
     (sm_89 and newer) on the active CUDA device in HOTKERNEL_PYTHON. A cached result for the
     same GPU, driver, torch version and power limit is returned unless force=True.
     """
-    py, err = _python_or_error()
-    if err:
-        return err
+    py = _python_or_error()
+    if isinstance(py, dict):
+        return py
     row = _workload_device()
     if "error" in row:
         return row
@@ -520,7 +526,7 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     cwd: str | None = None,
     timeout: int = _DEFAULT_TIMEOUT,
     warmup: int = 1,
-) -> dict:
+) -> dict[str, Any]:
     """Run a Python script n times in the user's interpreter and aggregate its timing.
 
     Contract: the script prints one JSON line to stdout containing at least {"ms": <float>}
@@ -530,9 +536,9 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     """
     if n < 1 or warmup < 0:
         return {"error": "Use n >= 1 and warmup >= 0"}
-    py, err = _python_or_error()
-    if err:
-        return err
+    py = _python_or_error()
+    if isinstance(py, dict):
+        return py
     cmd = [py, script, *(args or [])]
     runs = []
     for i in range(warmup + n):
@@ -570,10 +576,10 @@ def _run_torch_worker(  # noqa: PLR0913 -- forwards the tool's arguments
     timeout: int,
     n: int = 0,
     try_compile: bool = False,
-) -> dict:
-    py, err = _python_or_error()
-    if err:
-        return err
+) -> dict[str, Any]:
+    py = _python_or_error()
+    if isinstance(py, dict):
+        return py
     cmd = [
         py,
         str(_TORCH_RUNNER),
@@ -600,7 +606,7 @@ def _run_torch_worker(  # noqa: PLR0913 -- forwards the tool's arguments
     return {"error": "no profiler output found", "stdout_tail": run["stdout"][-2000:]}
 
 
-def _shorten_profile_names(trace: dict) -> None:
+def _shorten_profile_names(trace: dict[str, Any]) -> None:
     for entry in trace.get("kernels", []):
         entry["short_name"] = _short_kernel_name(entry["name"])
         entry["name"] = entry["name"][:160]
@@ -615,7 +621,7 @@ def torch_trace(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     cwd: str | None = None,
     timeout: int = _DEFAULT_TIMEOUT,
     warm: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Report CUDA kernels and PyTorch ops by device time in the user's interpreter.
 
     With warm=True, profile eight calls after setup and warmup. The script exports
@@ -647,7 +653,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
     timeout: int = _DEFAULT_TIMEOUT,
     ncu_kernel_regex: str = "",
     ncu_launch_count: int = 20,
-) -> dict:
+) -> dict[str, Any]:
     """Run a command under Nsight Systems or Nsight Compute and summarize its kernels.
 
     tool='nsys' or tool='ncu'; returns the path of the report plus a parsed kernel summary.
@@ -659,11 +665,11 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
     # absolute so the agent can pass them straight to top_kernels() or read them.
     cwd, out_dir = _local_path(cwd), _local_path(out_dir) or out_dir
     if cmd and cmd[0] in ("python", "python3", "py"):
-        py, err = _python_or_error()  # the interpreter that has the user's torch, not PATH's
-        if err:
-            return err
+        py = _python_or_error()  # the interpreter that has the user's torch, not PATH's
+        if isinstance(py, dict):
+            return py
         cmd = [py, *cmd[1:]]
-    base = Path(cwd) if cwd else Path.cwd()
+    base = Path(cwd) if cwd is not None and cwd != "" else Path.cwd()
     out = Path(out_dir) if Path(out_dir).is_absolute() else base / out_dir
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -831,14 +837,14 @@ def _short_kernel_name(name: str) -> str:
     # identifiers (with namespaces) that open a template or call: the first non-junk one is
     # the kernel; cuBLAS names start with `std::enable_if<...>::type internal::gemvx::kernel<`.
     for cand in re.findall(r"((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*)\s*[<(]", name):
-        parts = cand.split("::")
+        parts = str(cand).split("::")
         if parts[-1] in junk or parts[0] == "std":
             continue
         return "::".join(parts[-2:]) if parts[-1] == "kernel" and len(parts) > 1 else parts[-1]
     return name.strip()[:60]
 
 
-def _top_kernels_nsys(p: Path, n: int) -> dict:
+def _top_kernels_nsys(p: Path, n: int) -> dict[str, Any]:
     """Parse `nsys stats --report cuda_gpu_kern_sum --format csv` output.
 
     Verified against nsys 2026.1.3:
@@ -916,7 +922,7 @@ _DURATION_TO_US = {
 _BOUND_PCT = 60  # % of peak DRAM or SM throughput that makes a kernel memory or compute bound
 
 
-def _top_kernels_ncu(p: Path, n: int) -> dict:
+def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
     """Parse the long-format CSV that `ncu --import <rep> --csv --page details` prints.
 
     One row per (kernel launch, metric) with columns ID, Kernel Name, Block Size, Grid Size,
@@ -935,7 +941,7 @@ def _top_kernels_ncu(p: Path, n: int) -> dict:
             "head": lines[:5],
         }
     rows = list(csv.DictReader(io.StringIO("\n".join(lines[start:]))))
-    launches: dict[str, dict] = {}
+    launches: dict[str, dict[str, Any]] = {}
     for r in rows:
         lid = r.get("ID") or r.get("﻿ID") or ""
         full = r.get("Kernel Name") or ""
@@ -971,7 +977,7 @@ def _top_kernels_ncu(p: Path, n: int) -> dict:
         key = _NCU_METRICS.get(mname)
         if key == "duration":
             k["duration_us"] = round(val * _DURATION_TO_US.get(unit, 1.0), 4)
-        elif key:
+        elif key is not None:
             k["metrics"][key] = val
             if unit and key not in (
                 "dram_throughput_pct",
@@ -1007,7 +1013,7 @@ def _top_kernels_ncu(p: Path, n: int) -> dict:
 
 
 @_tool
-def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict:
+def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict[str, Any]:
     """Read a saved profile CSV (from profile()) and return the n heaviest kernels.
 
     tool='nsys': cuda_gpu_kern_sum CSV -> share of GPU time, calls, avg/med/min/max/std ns.
@@ -1025,7 +1031,7 @@ def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict:
 
 
 @_tool
-def memory_transfers(sqlite_file: str) -> dict:
+def memory_transfers(sqlite_file: str) -> dict[str, Any]:
     """Group CUDA memcpy events in an Nsight Systems SQLite export by GPU and direction.
 
     Total copy time sums individual event durations, including any overlap.
@@ -1079,7 +1085,7 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
     layers_file: str = "",
     out_dir: str = "results/profiles",
     timeout: int = _DEFAULT_TIMEOUT,
-) -> dict:
+) -> dict[str, Any]:
     """Measure a serialized engine with trtexec, or re-read a pair of saved exports.
 
     shapes and load_inputs use trtexec's name:value syntax. Layer timings are from a
@@ -1099,7 +1105,7 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
             if not plan.is_file():
                 return {"error": f"engine file not found: {plan}"}
             exe = _find_tool("trtexec")
-            if not exe:
+            if exe is None:
                 return {
                     "error": "Install TensorRT's trtexec or set HOTKERNEL_TOOL_DIRS to its bin "
                     "directory"
@@ -1137,7 +1143,9 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
 
 
 @_tool
-def disasm(target: str, level: str = "sass", kernel: str = "", max_lines: int = 1500) -> dict:
+def disasm(
+    target: str, level: str = "sass", kernel: str = "", max_lines: int = 1500
+) -> dict[str, Any]:
     """Disassemble a kernel.
 
     target is a .cubin/.ptx/.so/.exe path, or 'triton-cache' to search ~/.triton/cache (and
@@ -1193,7 +1201,7 @@ def disasm(target: str, level: str = "sass", kernel: str = "", max_lines: int = 
 # --------------------------------------------------------------------------- verify / record
 
 
-def _nvidia_smi_state(gpu: str | None = None, gpu_uuid: str | None = None) -> dict:
+def _nvidia_smi_state(gpu: str | None = None, gpu_uuid: str | None = None) -> dict[str, Any]:
     """Read what a LEADERBOARD row has to cite from nvidia-smi.
 
     Card, driver, power limit, and the clock/temperature at the moment of the measurement.
@@ -1208,10 +1216,10 @@ def _nvidia_smi_state(gpu: str | None = None, gpu_uuid: str | None = None) -> di
         for row in csv.reader(io.StringIO(r["stdout"]))
         if len(row) >= len(q.split(","))
     ]
-    if gpu_uuid:
+    if gpu_uuid is not None and gpu_uuid != "":
         wanted = gpu_uuid.lower().removeprefix("gpu-")
         rows = [row for row in rows if row[5].lower().removeprefix("gpu-") == wanted]
-    elif gpu:
+    elif gpu is not None and gpu != "":
         rows = [row for row in rows if row[0] == gpu]
     if len(rows) != 1:
         return unknown
@@ -1226,7 +1234,7 @@ def _nvidia_smi_state(gpu: str | None = None, gpu_uuid: str | None = None) -> di
     }
 
 
-def _run_target(cmd: list[str], cwd: str | None, timeout: int) -> dict:
+def _run_target(cmd: list[str], cwd: str | None, timeout: int) -> dict[str, Any]:
     """Run a contract script once.
 
     A JSON line with ok=false and a non-zero exit is a valid 'incorrect' result, not a crash;
@@ -1236,7 +1244,7 @@ def _run_target(cmd: list[str], cwd: str | None, timeout: int) -> dict:
     if "error" in r:
         return r
     j = _last_json_line(r["stdout"])
-    if not j or "ms" not in j:
+    if j is None or "ms" not in j:
         return {
             "error": f"script exited {r['returncode']} without a JSON line carrying 'ms'",
             "stdout_tail": r["stdout"][-2000:],
@@ -1245,7 +1253,7 @@ def _run_target(cmd: list[str], cwd: str | None, timeout: int) -> dict:
     return {"ms": float(j["ms"]), "ok": bool(j.get("ok", True)), "json": j, "wall_s": r["wall_s"]}
 
 
-def _stats(xs: list[float]) -> dict:
+def _stats(xs: list[float]) -> dict[str, Any]:
     n = len(xs)
     return {
         "n": n,
@@ -1259,7 +1267,7 @@ def _stats(xs: list[float]) -> dict:
 
 def _decide(
     b: list[float], c: list[float], b_ok: list[bool], c_ok: list[bool], mismatch: list[str]
-) -> dict:
+) -> dict[str, Any]:
     """Apply the verdict rules, kept free of I/O so they can be unit-tested.
 
     invalid     the two scripts do not measure the same thing, or the baseline fails itself
@@ -1332,7 +1340,7 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     args: list[str] | None = None,
     cwd: str | None = None,
     timeout: int = _DEFAULT_TIMEOUT,
-) -> dict:
+) -> dict[str, Any]:
     """Decide whether a candidate script beats the baseline script.
 
     Both follow the bench contract (print one JSON line with "ms" and "ok"). Runs them
@@ -1348,13 +1356,13 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     """
     if n < _MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {_MIN_RUNS} and warmup >= 0"}
-    py, err = _python_or_error()
-    if err:
-        return err
+    py = _python_or_error()
+    if isinstance(py, dict):
+        return py
     b_cmd = [py, baseline, *(args or [])]
     c_cmd = [py, candidate, *(args or [])]
     t0 = time.perf_counter()
-    runs: dict[str, list[dict]] = {"baseline": [], "candidate": []}
+    runs: dict[str, list[dict[str, Any]]] = {"baseline": [], "candidate": []}
     for i in range(warmup + n):
         for label, cmd in (("baseline", b_cmd), ("candidate", c_cmd)):
             r = _run_target(cmd, cwd, timeout)
@@ -1452,7 +1460,7 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
     args: list[str] | None = None,
     cwd: str | None = None,
     timeout: int = _DEFAULT_TIMEOUT,
-) -> dict:
+) -> dict[str, Any]:
     """Try the pinned Hub kernels for silu_and_mul or rmsnorm using the baseline's contract.
 
     The operation defaults to the baseline filename without _baseline.py. Install kernels
@@ -1473,9 +1481,9 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
     if n < _MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {_MIN_RUNS} and warmup >= 0"}
 
-    py, err = _python_or_error()
-    if err:
-        return err
+    py = _python_or_error()
+    if isinstance(py, dict):
+        return py
     check_import = (
         "from importlib.util import find_spec\nraise SystemExit(find_spec('kernels') is None)"
     )
@@ -1485,9 +1493,9 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
     if probe["returncode"]:
         return {"error": f"Install kernels>=0.19.1 in {py}, the HOTKERNEL_PYTHON interpreter."}
 
-    attempts = []
+    attempts: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="hotkernel-hub-") as directory:
-        scripts = {}
+        scripts: dict[str, str] = {}
         for name, spec in HUB_KERNELS[operation].items():
             script = Path(directory) / f"{name}.py"
             script.write_text(candidate_script(target, operation, name), encoding="utf-8")
@@ -1519,20 +1527,20 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
         "baseline": str(target),
         "baseline_trace": baseline_trace,
         "candidates": attempts,
-        "recommended": winner["name"] if winner else None,
+        "recommended": winner["name"] if winner is not None else None,
     }
 
 
 def _model_roofline(
     device: str,
     flops_per_call: int,
-    assumptions: dict,
+    assumptions: object,
     sm: str | None = None,
     uuid: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Peaks for the device the workload ran on, resolved as roofline() resolves them."""
     spec = gpus.lookup(device)
-    rows = gpu_info().get("gpus", []) if uuid else []
+    rows = gpu_info().get("gpus", []) if uuid is not None and uuid != "" else []
     row = next((r for r in rows if r.get("uuid") == uuid), None)
     measured, calibration = _cached_calibration(row)
     result = {
@@ -1587,7 +1595,7 @@ def _model_roofline(
     return result
 
 
-def _model_hub_candidates(aten_ops: set[str]) -> list[dict]:
+def _model_hub_candidates(aten_ops: set[str]) -> list[dict[str, Any]]:
     matches = []
     if "aten::rms_norm" in aten_ops:
         matches.append(("rmsnorm", "Check epsilon, weight, dtype and input shape."))
@@ -1615,7 +1623,7 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     args: list[str] | None = None,
     cwd: str | None = None,
     timeout: int = _DEFAULT_TIMEOUT,
-) -> dict:
+) -> dict[str, Any]:
     """Run a repeatable single-GPU PyTorch inference workload in one interpreter.
 
     The script exports prepare_profile(), which prepares the model and representative inputs
@@ -1701,7 +1709,7 @@ timing protocol and are not comparable with the table above; they stay so nothin
 """
 
 
-def _speedup_cell(v: dict) -> str:
+def _speedup_cell(v: dict[str, Any]) -> str:
     verdict = v.get("verdict")
     if verdict == "faster" and v.get("speedup"):
         return f"{v['speedup']:.2f}x"
@@ -1710,7 +1718,7 @@ def _speedup_cell(v: dict) -> str:
     return str(verdict)  # incorrect / invalid
 
 
-def _leaderboard_row(payload: dict, log_path: Path, base: Path) -> str:
+def _leaderboard_row(payload: dict[str, Any], log_path: Path, base: Path) -> str:
     v = payload["verify"]
     b, c = v["baseline"], v["candidate"]
     power = f"{v['power_limit_w']:.0f} W" if v.get("power_limit_w") else ""
@@ -1726,7 +1734,7 @@ def _leaderboard_row(payload: dict, log_path: Path, base: Path) -> str:
     )
 
 
-def _read_record(p: Path) -> dict | None:
+def _read_record(p: Path) -> dict[str, Any] | None:
     """Return a record() log, or None for any other JSON that happens to live under results/."""
     try:
         d = json.loads(p.read_text())
@@ -1738,7 +1746,7 @@ def _read_record(p: Path) -> dict | None:
     return None
 
 
-def _rebuild_leaderboard(base: Path) -> dict:
+def _rebuild_leaderboard(base: Path) -> dict[str, Any]:
     """Regenerate LEADERBOARD.md from the record() logs under results/.
 
     Current rows come from results/<target>/*.json, sorted by target then time;
@@ -1751,7 +1759,7 @@ def _rebuild_leaderboard(base: Path) -> dict:
         for tdir in sorted(p for p in results.iterdir() if p.is_dir()):
             for p in sorted(tdir.glob("*.json")):
                 d = _read_record(p)
-                if d:
+                if d is not None:
                     current.append(
                         (
                             d.get("target", ""),
@@ -1763,7 +1771,7 @@ def _rebuild_leaderboard(base: Path) -> dict:
                 reason = sdir.name.removeprefix("superseded").strip("-_ ") or "superseded"
                 for p in sorted(sdir.glob("*.json")):
                     d = _read_record(p)
-                    if d:
+                    if d is not None:
                         superseded.append(
                             (
                                 d.get("target", ""),
@@ -1785,8 +1793,12 @@ def _rebuild_leaderboard(base: Path) -> dict:
 
 @_tool
 def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert advice
-    target: str, verify_result: dict | str, note: str = "", who: str = "", cwd: str | None = None
-) -> dict:
+    target: str,
+    verify_result: dict[str, Any] | str,
+    note: str = "",
+    who: str = "",
+    cwd: str | None = None,
+) -> dict[str, Any]:
     """Write a verify() result to results/<target>/ and regenerate LEADERBOARD.md.
 
     The log is results/<target>/<timestamp>.json; the table is rebuilt from every log under
@@ -1808,7 +1820,7 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
             "(it needs verdict, baseline and candidate)"
         }
     cwd = _local_path(cwd)
-    base = Path(cwd) if cwd else Path.cwd()
+    base = Path(cwd) if cwd is not None and cwd != "" else Path.cwd()
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", target).strip("_") or "target"
     stamp = time.strftime("%Y%m%d-%H%M%S")
     log_dir = base / "results" / safe
@@ -1830,14 +1842,14 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
     best_all: tuple[float, str] | None = None
     for p in sorted(log_dir.glob("*.json")):
         d = _read_record(p)
-        if not d or d["verify"].get("verdict") != "faster":
+        if d is None or d["verify"].get("verdict") != "faster":
             continue
         previous = d["verify"]
         if any(previous.get(key) != v.get(key) for key in ("gpu", "power_limit_w")):
             continue
         if previous.get("sm") and v.get("sm") and previous["sm"] != v["sm"]:
             continue
-        c_ms, rel = previous["candidate"]["mean_ms"], p.relative_to(base).as_posix()
+        c_ms, rel = float(previous["candidate"]["mean_ms"]), p.relative_to(base).as_posix()
         if best_all is None or c_ms < best_all[0]:
             best_all = (c_ms, rel)
         if d.get("who") == who and (best_same_who is None or c_ms < best_same_who[0]):
@@ -1878,7 +1890,7 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
             f"'{v['verdict']}'; nothing to revert. If this is a re-run of the kept code, "
             "the earlier win did not reproduce"
         )
-    elif v["verdict"] == "faster":
+    elif v["verdict"] == "faster" and best_same_who is not None:
         advice = (
             f"revert to your own best ({best_same_who[0]:.4f} ms, {best_same_who[1]}); "
             "this row is faster than the baseline but not better than that"
@@ -1927,7 +1939,7 @@ def new_target(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     derive: str | None = None,
     inputs: list[str] | str | None = None,
     min_bytes: int | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Scaffold a target from the user's own PyTorch function so the loop can run on it.
 
     Writes <out_dir>/<target>_baseline.py (the function as the baseline plus the Target
@@ -1981,7 +1993,9 @@ def main() -> None:
     commands = parser.add_subparsers(metavar="command")
     commands.add_parser("new", help="Scaffold a target from your function (see hotkernel new -h).")
 
-    def command(name: str, tool: Callable[..., dict], text: str) -> argparse.ArgumentParser:
+    def command(
+        name: str, tool: Callable[..., dict[str, Any]], text: str
+    ) -> argparse.ArgumentParser:
         sub = commands.add_parser(name, help=text, description=text)
         sub.set_defaults(tool=tool)
         return sub

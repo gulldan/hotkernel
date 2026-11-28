@@ -72,3 +72,21 @@ ignore = [
   "INP001",        # standalone scripts run from their own directory, not a package
   "T201",          # these command-line tools report on stdout
 ]
+
+[tool.ty.src]
+exclude = ["results"]
+
+[tool.ty.environment]
+# tests/fixtures imports the example baselines, which run from examples/.
+extra-paths = ["examples"]
+
+[tool.ty.rules]
+all = "error"
+
+[tool.ty.analysis]
+# Not dev dependencies: torch, Triton and kernels live in the user's GPU interpreter, Pillow in
+# the GIF script's own `uv run --with pillow` environment.
+allowed-unresolved-imports = ["torch", "torch.**", "triton", "triton.**", "kernels", "PIL", "PIL.**"]
+
+[tool.ty.terminal]
+error-on-warning = true

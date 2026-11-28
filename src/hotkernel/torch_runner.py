@@ -9,7 +9,7 @@ import runpy
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch.profiler import ProfilerActivity, profile
@@ -41,7 +41,7 @@ _CALIBRATION_ITERS = 50
 
 def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler row
     call: Callable[[], object], top: int, steps: int | None = None, *, model: bool = False
-) -> dict:
+) -> dict[str, Any]:
     with profile(
         activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
         record_shapes=True,
@@ -108,7 +108,7 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
             stages=stages[:top],
             aten_ops=sorted(aten_ops),
             stages_note="User annotations include child operations and may overlap.",
-            estimated_flops_per_call=int(flops / steps),
+            estimated_flops_per_call=int(flops / (steps or 1)),
         )
     return result
 
@@ -119,7 +119,7 @@ def _prepare_workload(scope: dict[str, Any]) -> Callable[[], object]:
     if not callable(call):
         msg = "The workload must define prepare_profile() returning a callable"
         raise TypeError(msg)
-    return call
+    return cast("Callable[[], object]", call)
 
 
 def _warm(call: Callable[[], object], count: int = 3) -> None:
@@ -128,18 +128,18 @@ def _warm(call: Callable[[], object], count: int = 3) -> None:
     torch.cuda.synchronize()
 
 
-def _trace(script: str, top: int, *, warm: bool) -> dict:
+def _trace(script: str, top: int, *, warm: bool) -> dict[str, Any]:
     if warm:
         scope = runpy.run_path(script)
         if "prepare_profile" in scope:
             call = _prepare_workload(scope)
         else:
             fn = scope.get("profile_fn") or scope.get("baseline_fn") or scope.get(Path(script).stem)
-            fixture = scope.get("TARGET")
-            if not callable(fn) or not callable(getattr(fixture, "make_inputs", None)):
+            make_inputs = getattr(scope.get("TARGET"), "make_inputs", None)
+            if not callable(fn) or not callable(make_inputs):
                 msg = "A warm trace needs TARGET and a target function or prepare_profile()"
                 raise ValueError(msg)
-            inputs = fixture.make_inputs(1)[0]
+            inputs = make_inputs(1)[0]
 
             def call() -> object:
                 return fn(*inputs)
@@ -174,7 +174,7 @@ def _try_compile(
     n: int,
     top: int,
     device: int,
-) -> dict:
+) -> dict[str, Any]:
     trial = {}
     try:
         expected = copy.deepcopy(call())
@@ -207,46 +207,46 @@ def _try_compile(
         return {**trial, "error": f"{type(error).__name__}: {error}"[:1500]}
 
 
-@torch.inference_mode()
-def _analyze(script: str, top: int, n: int, *, try_compile: bool) -> dict:
-    if not torch.cuda.is_available():
-        msg = "Model analysis needs CUDA in the workload interpreter"
-        raise RuntimeError(msg)
-    start = time.perf_counter()
-    scope = runpy.run_path(script)
-    call = _prepare_workload(scope)
-    torch.cuda.synchronize()
-    setup_s = round(time.perf_counter() - start, 4)
-    device = torch.cuda.current_device()
-    properties = torch.cuda.get_device_properties(device)
-    _warm(call)
-    torch.cuda.reset_peak_memory_stats(device)
-    timing = [_elapsed_ms(call) for _ in range(n)]
-    peak = round(torch.cuda.max_memory_allocated(device) / 2**20, 2)
-    start = time.perf_counter()
-    trace = _collect_trace(call, top, steps=3, model=True)
-    report = {
-        "device": {
-            "name": properties.name,
-            "index": device,
-            "memory_mib": properties.total_memory // 2**20,
-            "capability": [properties.major, properties.minor],
-            "sm": f"sm_{properties.major}{properties.minor}",
-            "uuid": f"GPU-{properties.uuid}",
-        },
-        "torch": torch.__version__,
-        "cuda": torch.version.cuda,
-        "setup_s": setup_s,
-        "samples_ms": timing,
-        "peak_allocated_mib": peak,
-        "profile": trace,
-        "profile_s": round(time.perf_counter() - start, 4),
-        "roofline_assumptions": scope.get("ROOFLINE", {}),
-    }
-    if try_compile:
-        check_output = scope.get("assert_output", torch.testing.assert_close)
-        report["compile"] = _try_compile(call, check_output, n, top, device)
-    return report
+def _analyze(script: str, top: int, n: int, *, try_compile: bool) -> dict[str, Any]:
+    with torch.inference_mode():
+        if not torch.cuda.is_available():
+            msg = "Model analysis needs CUDA in the workload interpreter"
+            raise RuntimeError(msg)
+        start = time.perf_counter()
+        scope = runpy.run_path(script)
+        call = _prepare_workload(scope)
+        torch.cuda.synchronize()
+        setup_s = round(time.perf_counter() - start, 4)
+        device = torch.cuda.current_device()
+        properties = torch.cuda.get_device_properties(device)
+        _warm(call)
+        torch.cuda.reset_peak_memory_stats(device)
+        timing = [_elapsed_ms(call) for _ in range(n)]
+        peak = round(torch.cuda.max_memory_allocated(device) / 2**20, 2)
+        start = time.perf_counter()
+        trace = _collect_trace(call, top, steps=3, model=True)
+        report = {
+            "device": {
+                "name": properties.name,
+                "index": device,
+                "memory_mib": properties.total_memory // 2**20,
+                "capability": [properties.major, properties.minor],
+                "sm": f"sm_{properties.major}{properties.minor}",
+                "uuid": f"GPU-{properties.uuid}",
+            },
+            "torch": torch.__version__,
+            "cuda": torch.version.cuda,
+            "setup_s": setup_s,
+            "samples_ms": timing,
+            "peak_allocated_mib": peak,
+            "profile": trace,
+            "profile_s": round(time.perf_counter() - start, 4),
+            "roofline_assumptions": scope.get("ROOFLINE", {}),
+        }
+        if try_compile:
+            check_output = scope.get("assert_output", torch.testing.assert_close)
+            report["compile"] = _try_compile(call, check_output, n, top, device)
+        return report
 
 
 def _gemm(
@@ -254,7 +254,7 @@ def _gemm(
     fn: Callable[..., torch.Tensor],
     a: torch.Tensor,
     b: torch.Tensor,
-) -> dict:
+) -> dict[str, Any]:
     ms = time_kernel(fn, [(a, b)], iters=_CALIBRATION_ITERS)
     flops = 2 * a.shape[0] * a.shape[1] * b.shape[1]
     return {"ms": round(ms, 5), "tflops": round(flops / ms / 1e9, 1)}
@@ -266,7 +266,7 @@ def _scaled_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch._scaled_mm(a, b.t(), scale_a=one, scale_b=one, out_dtype=torch.bfloat16)  # noqa: SLF001
 
 
-def _calibrate(contract: str) -> dict:
+def _calibrate(contract: str) -> dict[str, Any]:
     """Measure what this card reaches under the contract's timer.
 
     Bandwidth: a device memcpy rotated over buffers larger than twice the L2, as

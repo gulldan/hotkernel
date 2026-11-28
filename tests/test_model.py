@@ -1,4 +1,5 @@
 import json
+from typing import Any
 
 import pytest
 
@@ -6,7 +7,7 @@ from hotkernel import server
 
 
 def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(server, "_python_or_error", lambda: ("workload-python", None))
+    monkeypatch.setattr(server, "_python_or_error", lambda: "workload-python")
     calls = []
     shapes = {"name": "aten::rms_norm", "input_shapes": "[[32, 512]]"}
     trace = {
@@ -17,7 +18,7 @@ def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> N
         "ops": [shapes],
     }
 
-    def run(cmd: list[str], **_kwargs: object) -> dict:
+    def run(cmd: list[str], **_kwargs: object) -> dict[str, Any]:
         calls.append(cmd)
         result = {
             "device": {"name": "NVIDIA GeForce RTX 4090"},
