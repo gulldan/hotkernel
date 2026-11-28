@@ -16,7 +16,7 @@ import torch
 from rmsnorm_baseline import EPS, run
 
 
-def rmsnorm_wrong(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+def rmsnorm_wrong(x: torch.Tensor, _w: torch.Tensor) -> torch.Tensor:
     # Bug on purpose: the weight is never applied.
     return x * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + EPS).to(x.dtype)
 

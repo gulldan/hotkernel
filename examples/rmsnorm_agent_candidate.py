@@ -11,6 +11,7 @@ from rmsnorm_baseline import EPS, run
 
 
 def rmsnorm_candidate(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Normalize each row of x by its RMS and scale by w; starts as the baseline."""
     # Starting point: identical to the baseline. Replace with something faster.
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS) * w
 

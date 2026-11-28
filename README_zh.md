@@ -90,7 +90,7 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 
 ## 对比 Hugging Face Hub 的 kernel
 
-在运行 PyTorch 样例的 Python 环境里安装 `kernels>=0.18.3`，再运行
+在运行 PyTorch 样例的 Python 环境里安装 `kernels>=0.19.1`，再运行
 `uv run hotkernel hub examples/silu_and_mul_baseline.py -n 7`。也可以调用 MCP 工具
 `compare_hub`。当前支持 `silu_and_mul` 与 `rmsnorm`。工具使用固定的 Hub revision，
 按基准的规则检查正确性并交错计时，再比较预热后的 CUDA trace。
@@ -99,13 +99,14 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 
 [`skills/kernel-speedrun/SKILL.md`](./skills/kernel-speedrun/SKILL.md) 就是全部方法：
 
-1. `bench` 基线，这是要打败的数字。
-2. `torch_trace` 或 `profile` 找到真正占大头的 kernel。
-3. 用 kernel 的 flops 和 bytes 调 `roofline`：带宽瓶颈的要融合，算力瓶颈的要上 tensor core、加大分块。
-4. Triton kernel 第一次编译后 `disasm`：寄存器溢出、访存不合并、长依赖链在 SASS 里都看得见。
-5. 一个假设、一处改动，然后 `verify(candidate, baseline, n=7)`。只有差距超过 `2 * sqrt(std_b²/n + std_c²/n)` 且候选每次都通过正确性检查，才返回 `faster`。
-6. 无论输赢都 `record()`。它写日志和排行榜，agent 从不改排行榜。只有 `record()` 说这次超过了本轮最好成绩才保留，否则回滚。
-7. 连续三次改动都没超过最好成绩，或 kernel 已在实测带宽地板的 10% 以内，就停。
+1. 每台设备先跑一次 `calibrate`：用同一个计时器测流式带宽和 GEMM 峰值，按 GPU、驱动、torch 和功耗上限缓存。
+2. `bench` 基线，这是要打败的数字。如果 `roofline` 显示它已在实测地板的 10% 以内，就停：没有可赢的空间。
+3. `torch_trace` 或 `profile` 找到真正占大头的 kernel。
+4. 用 kernel 的 flops 和 bytes 调 `roofline`：带宽瓶颈的要融合，算力瓶颈的要上 tensor core、加大分块。
+5. Triton kernel 第一次编译后 `disasm`：寄存器溢出、访存不合并、长依赖链在 SASS 里都看得见。
+6. 一个假设、一处改动，然后 `verify(candidate, baseline, n=7)`。只有差距超过 `2 * sqrt(std_b²/n + std_c²/n)` 且候选每次都通过正确性检查，才返回 `faster`。
+7. 无论输赢都 `record()`。它写日志和排行榜，agent 从不改排行榜。只有 `record()` 说这次超过了本轮最好成绩，并且再跑两次 `verify()` 仍是 `faster`，才保留，否则回滚。
+8. 连续三次改动都没超过最好成绩，或 kernel 已在实测地板（`attainable_ms_measured`）的 10% 以内，就停。
 
 它就是把 [autoresearch](https://github.com/karpathy/autoresearch) 的指标从训练 loss 换成 kernel 墙钟时间。
 
@@ -120,7 +121,7 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 ## 平台
 
 - **CUDA 架构。** PyTorch 和 Triton 使用当前 CUDA 设备。`gpu_info()` 会报告 `sm_89`、`sm_121` 等架构。只要运行环境支持该架构，未收录在规格表里的型号也可以计时和分析。
-- **Roofline 估算。** `roofline()` 默认检测设备，离线估算可传 `arch="sm_121"`。可选的 `peak_tflops` 和 `mem_gbs` 来自具体型号。用本机实测的 `measured_mem_gbs` 和字节数即可计算访存时间下限。
+- **Roofline 估算。** `roofline()` 默认检测设备。规格表里的卡（5090、4090、3090、H100）用规格书数字；其他卡的带宽和 FP32 峰值从 CUDA 驱动属性算出。每个设备先跑一次 `calibrate`（或 `hotkernel calibrate`）：它实测拷贝带宽和 GEMM 峰值，`roofline` 和 `analyze_model` 以 `*_measured` 字段给出，`sources` 说明每个数字的来源。离线估算可传 `arch="sm_121"`，可选的 `peak_tflops` 和 `mem_gbs` 来自具体型号。
 - **WSL2 是参考平台。** 九个工具全部在 RTX 5090、WSL2 Ubuntu 24.04、驱动 617.42 上验证过：`nsys` 2026.1.3 和 `ncu` 2026.2.1 从 NVIDIA 的 apt 源解包到用户目录（不需要 sudo），`cuobjdump` 和 `nvdisasm` 直接来自 Triton 的 wheel（不需要装 CUDA toolkit）。`ncu` 需要一次性开放 GPU 性能计数器权限（NVIDIA 控制面板，开发者设置）。版本、命令和原始输出见 [`docs/platform-matrix.md`](./docs/platform-matrix.md)。
 - **原生 Windows：** server 能跑（纯 Python）。如果你的 torch 在 WSL2 里，通过 `wsl.exe` 启动 server；平台矩阵里有完整的 `claude mcp add` 命令。
 - **Kernel 后端。** decode attention 和 int4 GEMV 的基线选择脚本会在所选设备上，按输入形状和已安装的库，检测可用实现并计时。

@@ -1,5 +1,4 @@
-"""Blank candidate for the int4_gemv target: the file the agent edits in the kernel-speedrun
-loop.
+"""Blank candidate for the int4_gemv target: the file the agent edits in the speedrun loop.
 
 It starts as the baseline's own call (torch._weight_int4pack_mm), so the first verify() is a
 fair "inconclusive" and every later verdict measures only what the agent changed. Define
@@ -13,10 +12,19 @@ scale + zero; w_packed and scales_and_zeros are the same codes in tinygemm's lay
 and torch.compile are fair game.
 """
 
+import torch
 from int4_gemv_baseline import baseline_fn, run
 
 
-def int4_gemv_candidate(x, w_q, scales, zeros, w_packed, scales_and_zeros):
+def int4_gemv_candidate(  # noqa: PLR0913, PLR0917 -- the target's six inputs, in call order
+    x: torch.Tensor,
+    w_q: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    w_packed: torch.Tensor,
+    scales_and_zeros: torch.Tensor,
+) -> torch.Tensor:
+    """Multiply the int4 weight by x; starts as the baseline."""
     # Starting point: identical to the baseline. Replace with something faster.
     return baseline_fn(x, w_q, scales, zeros, w_packed, scales_and_zeros)
 

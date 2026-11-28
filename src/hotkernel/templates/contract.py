@@ -1,6 +1,8 @@
-"""hotkernel target contract, protocol 3. This file is vendored next to every target by
-`hotkernel new` (as `_hotkernel_contract.py`), so a target runs in the interpreter that has
-your PyTorch whether or not hotkernel is installed there. Do not edit the copy; regenerate it.
+"""hotkernel target contract, protocol 3.
+
+This file is vendored next to every target by `hotkernel new` (as `_hotkernel_contract.py`),
+so a target runs in the interpreter that has your PyTorch whether or not hotkernel is
+installed there. Do not edit the copy; regenerate it.
 
 What it owns, so that a candidate cannot change it: the inputs (shapes, dtype, seed), the
 reference and its tolerances, the input rotation, and the timer. A candidate is one function
@@ -21,8 +23,12 @@ import collections
 import json
 import math
 import sys
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 PROTOCOL = 3
 TIMING = "per-call CUDA events, steady-state rotation over K buffer pairs > 2x L2, no flush"
@@ -35,42 +41,62 @@ DEFAULT_TOLERANCES = {
     torch.float32: (1e-4, 1e-5),
     torch.float64: (1e-8, 1e-10),
 }
-_DTYPES = {"bf16": torch.bfloat16, "bfloat16": torch.bfloat16, "fp16": torch.float16,
-           "half": torch.float16, "float16": torch.float16, "fp32": torch.float32,
-           "float32": torch.float32, "float": torch.float32, "fp64": torch.float64,
-           "float64": torch.float64}
+_DTYPES = {
+    "bf16": torch.bfloat16,
+    "bfloat16": torch.bfloat16,
+    "fp16": torch.float16,
+    "half": torch.float16,
+    "float16": torch.float16,
+    "fp32": torch.float32,
+    "float32": torch.float32,
+    "float": torch.float32,
+    "fp64": torch.float64,
+    "float64": torch.float64,
+}
 
 
 def parse_dtype(name: str | torch.dtype) -> torch.dtype:
+    """Return the torch dtype for a name such as 'bf16' or 'torch.float32', or the dtype itself."""
     if isinstance(name, torch.dtype):
         return name
     try:
         return _DTYPES[str(name).lower().removeprefix("torch.")]
     except KeyError:
-        raise ValueError(f"unknown dtype {name!r}; use one of {sorted(_DTYPES)}") from None
+        msg = f"unknown dtype {name!r}; use one of {sorted(_DTYPES)}"
+        raise ValueError(msg) from None
 
 
 def default_tolerances(dtype: torch.dtype) -> tuple[float, float]:
+    """Return the default (rtol, atol) for an output dtype."""
     return DEFAULT_TOLERANCES.get(dtype, (1e-4, 1e-5))
 
 
 def l2_bytes() -> int:
+    """Return the L2 cache size of the current CUDA device in bytes."""
     return int(torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size)
 
 
 def rotation_k(pair_bytes: int) -> int:
-    """Smallest K with K * pair_bytes > 2 * L2, and at least 2."""
+    """Return the smallest K with K * pair_bytes > 2 * L2, and at least 2."""
     return max(2, math.floor(2 * l2_bytes() / max(pair_bytes, 1)) + 1)
 
 
-def time_kernel(fn, inputs: list[tuple], iters: int = 50, warmup: int | None = None,
-                outputs: list | None = None) -> float:
-    """Mean milliseconds per call of fn(*inputs[i % K]) over `iters` timed calls, cycling the
-    K input tuples. fn must return a freshly allocated tensor (its output); the last K outputs
-    are held so outputs rotate too. Warmup covers every input at least twice. If `outputs` is a
-    list, the outputs of the last min(iters, K) timed calls are appended to it, oldest first."""
+def time_kernel(
+    fn: Callable[..., torch.Tensor],
+    inputs: list[tuple[torch.Tensor, ...]],
+    iters: int = 50,
+    warmup: int | None = None,
+    outputs: list[torch.Tensor] | None = None,
+) -> float:
+    """Return the mean milliseconds per call of fn(*inputs[i % K]) over `iters` timed calls.
+
+    The calls cycle through the K input tuples. fn must return a freshly allocated tensor (its
+    output); the last K outputs are held so outputs rotate too. Warmup covers every input at
+    least twice. If `outputs` is a list, the outputs of the last min(iters, K) timed calls are
+    appended to it, oldest first.
+    """
     k = len(inputs)
-    held: collections.deque = collections.deque(maxlen=k)
+    held: collections.deque[torch.Tensor] = collections.deque(maxlen=k)
     for i in range(2 * k + 3 if warmup is None else warmup):
         held.append(fn(*inputs[i % k]))
     torch.cuda.synchronize()
@@ -84,11 +110,11 @@ def time_kernel(fn, inputs: list[tuple], iters: int = 50, warmup: int | None = N
         events.append((start, end))
     torch.cuda.synchronize()
     if outputs is not None:
-        outputs.extend(list(held)[-min(iters, k):])
-    return sum(s.elapsed_time(e) for s, e in events) / iters
+        outputs.extend(list(held)[-min(iters, k) :])
+    return float(sum(s.elapsed_time(e) for s, e in events) / iters)
 
 
-def _nbytes(t) -> int:
+def _nbytes(t: object) -> int:
     return int(t.numel() * t.element_size()) if isinstance(t, torch.Tensor) else 0
 
 
@@ -109,17 +135,32 @@ class Target:
     that every implementation streams more than 2 x L2 per cycle.
     """
 
-    def __init__(self, name: str, dtype, shapes: dict[str, tuple[int, ...]], rotate: tuple[str, ...],
-                 reference, rtol: float | None = None, atol: float | None = None, iters: int = 50,
-                 seed: int = 0, flops: int | None = None, min_bytes: int | None = None,
-                 reference_name: str = "reference", derive=None, derive_name: str | None = None):
+    def __init__(  # noqa: PLR0913, PLR0917 -- one parameter per field a target declares
+        self,
+        name: str,
+        dtype: str | torch.dtype,
+        shapes: dict[str, tuple[int, ...]],
+        rotate: tuple[str, ...],
+        reference: Callable[..., torch.Tensor],
+        rtol: float | None = None,
+        atol: float | None = None,
+        iters: int = 50,
+        seed: int = 0,
+        flops: int | None = None,
+        min_bytes: int | None = None,
+        reference_name: str = "reference",
+        derive: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None,
+        derive_name: str | None = None,
+    ) -> None:
+        """Store the target's fields; dtype and tolerances are resolved to their defaults."""
         self.name = name
         self.dtype = parse_dtype(dtype)
         self.shapes = {k: tuple(int(d) for d in v) for k, v in shapes.items()}
         self.rotate = tuple(rotate)
         unknown = set(self.rotate) - set(self.shapes)
         if unknown or not self.rotate:
-            raise ValueError(f"rotate must name inputs from {list(self.shapes)}; got {self.rotate}")
+            msg = f"rotate must name inputs from {list(self.shapes)}; got {self.rotate}"
+            raise ValueError(msg)
         self.reference = reference
         d_rtol, d_atol = default_tolerances(self.dtype)
         self.rtol = d_rtol if rtol is None else float(rtol)
@@ -130,58 +171,82 @@ class Target:
         self.min_bytes = None if min_bytes is None else int(min_bytes)
         self.reference_name = reference_name
         self.derive = derive
-        self.derive_name = derive_name or (getattr(derive, "__name__", "derive") if derive else None)
+        self.derive_name = derive_name or (
+            getattr(derive, "__name__", "derive") if derive else None
+        )
         self.input_names: list[str] = list(self.shapes)  # replaced by derive's keys on first use
 
     @property
     def primary(self) -> str:
+        """Return the first rotated input, the one the JSON line reports as `shape`."""
         return self.rotate[0]
 
-    def make_inputs(self, k: int) -> list[tuple]:
-        """K tuples in call order: rotated inputs are fresh per set, the others shared. With
-        derive, each set is passed through derive() and the raw tensors are dropped."""
+    def make_inputs(self, k: int) -> list[tuple[torch.Tensor, ...]]:
+        """Return K input tuples in call order.
+
+        Rotated inputs are fresh per set, the others shared. With derive, each set is passed
+        through derive() and the raw tensors are dropped.
+        """
         torch.manual_seed(self.seed)
-        rotated = {n: [torch.randn(*self.shapes[n], device="cuda", dtype=self.dtype) for _ in range(k)]
-                   for n in self.rotate}
-        shared = {n: torch.randn(*self.shapes[n], device="cuda", dtype=self.dtype)
-                  for n in self.shapes if n not in self.rotate}
-        sets = [tuple(rotated[n][i] if n in rotated else shared[n] for n in self.shapes)
-                for i in range(k)]
+        rotated = {
+            n: [torch.randn(*self.shapes[n], device="cuda", dtype=self.dtype) for _ in range(k)]
+            for n in self.rotate
+        }
+        shared = {
+            n: torch.randn(*self.shapes[n], device="cuda", dtype=self.dtype)
+            for n in self.shapes
+            if n not in self.rotate
+        }
+        sets = [
+            tuple(rotated[n][i] if n in rotated else shared[n] for n in self.shapes)
+            for i in range(k)
+        ]
         if self.derive is None:
             return sets
         derived = []
         for i, s in enumerate(sets):
             d = self.derive(dict(zip(self.shapes, s, strict=True)))
             if not isinstance(d, dict) or not d:
-                raise TypeError("derive() must return a non-empty dict of tensors in call order")
+                msg = "derive() must return a non-empty dict of tensors in call order"
+                raise TypeError(msg)
             self.input_names = list(d)
             derived.append(tuple(d.values()))
-            sets[i] = None  # the raw rotated tensor can go once its derived forms exist
+            sets[i] = ()  # the raw rotated tensor can go once its derived forms exist
             for n in self.rotate:
                 rotated[n][i] = None
         return derived
 
-    def _matches(self, out, args: tuple) -> bool:
+    def _matches(self, out: torch.Tensor, args: tuple[torch.Tensor, ...]) -> bool:
         ref = self.reference(*args)
         return bool(torch.allclose(out.float(), ref.float(), rtol=self.rtol, atol=self.atol))
 
-    def run(self, fn, impl: str, extra: dict | None = None) -> None:
-        """Check fn against the reference on its first call and on every timed call still held
-        at the end (one per input set), time it under protocol 3, print the JSON line, exit 0
-        if all match and 1 if not. The candidate's only job is to pass fn."""
-        rotated_bytes = sum(math.prod(self.shapes[n]) * torch.finfo(self.dtype).bits // 8
-                            for n in self.rotate)
+    def run(
+        self, fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None
+    ) -> None:
+        """Check fn, time it under protocol 3, print the JSON line and exit 0 if it matched.
+
+        fn is checked against the reference on its first call and on every timed call still
+        held at the end (one per input set); the exit code is 1 if any of them does not match.
+        The candidate's only job is to pass fn.
+        """
+        rotated_bytes = sum(
+            math.prod(self.shapes[n]) * torch.finfo(self.dtype).bits // 8 for n in self.rotate
+        )
         # K is sized from the bytes one call must read: the rotated inputs plus the output,
         # or min_bytes when the target states a smaller figure (derived inputs may hold the
         # same weight in several layouts, of which a call reads one).
-        sizing = 2 * rotated_bytes if self.min_bytes is None else min(2 * rotated_bytes, self.min_bytes)
+        sizing = (
+            2 * rotated_bytes if self.min_bytes is None else min(2 * rotated_bytes, self.min_bytes)
+        )
         k = rotation_k(sizing)  # assume output ~ input until the first call tells
         inputs = self.make_inputs(k)
 
         out = fn(*inputs[0])
         ok = self._matches(out, inputs[0])
         if self.derive is not None:  # what actually differs between sets after derive()
-            rotated_bytes = sum(_nbytes(a) for a, b in zip(inputs[0], inputs[1], strict=True) if a is not b)
+            rotated_bytes = sum(
+                _nbytes(a) for a, b in zip(inputs[0], inputs[1], strict=True) if a is not b
+            )
         pair_bytes = rotated_bytes + _nbytes(out)
         sizing = pair_bytes if self.min_bytes is None else min(pair_bytes, self.min_bytes)
         k_needed = rotation_k(sizing)
@@ -190,23 +255,35 @@ class Target:
             k = k_needed
         del out
 
-        timed: list = []
+        timed: list[torch.Tensor] = []
         ms = time_kernel(fn, inputs, iters=self.iters, outputs=timed)
         first = self.iters - len(timed)
         ok = ok and all(self._matches(o, inputs[(first + j) % k]) for j, o in enumerate(timed))
         min_bytes = pair_bytes if self.min_bytes is None else self.min_bytes
         properties = torch.cuda.get_device_properties(torch.cuda.current_device())
         line = {
-            "ms": round(ms, 5), "ok": ok,
-            "shape": list(self.shapes[self.primary]), "dtype": str(self.dtype),
-            "iters": self.iters, "seed": self.seed, "protocol": PROTOCOL, "timing": TIMING,
-            "target": self.name, "shapes": {n: list(s) for n, s in self.shapes.items()},
-            "rotate": list(self.rotate), "rtol": self.rtol, "atol": self.atol,
+            "ms": round(ms, 5),
+            "ok": ok,
+            "shape": list(self.shapes[self.primary]),
+            "dtype": str(self.dtype),
+            "iters": self.iters,
+            "seed": self.seed,
+            "protocol": PROTOCOL,
+            "timing": TIMING,
+            "target": self.name,
+            "shapes": {n: list(s) for n, s in self.shapes.items()},
+            "rotate": list(self.rotate),
+            "rtol": self.rtol,
+            "atol": self.atol,
             "reference": self.reference_name,
-            "rotation_k": k, "rotation_bytes": k * pair_bytes, "rotation_sizing_bytes": sizing,
-            "l2_bytes": l2_bytes(), "min_bytes": min_bytes,
+            "rotation_k": k,
+            "rotation_bytes": k * pair_bytes,
+            "rotation_sizing_bytes": sizing,
+            "l2_bytes": l2_bytes(),
+            "min_bytes": min_bytes,
             "achieved_gbs_lower_bound": round(min_bytes / (ms / 1e3) / 1e9, 1),
-            "gpu": properties.name, "sm": f"sm_{properties.major}{properties.minor}",
+            "gpu": properties.name,
+            "sm": f"sm_{properties.major}{properties.minor}",
             "torch": torch.__version__,
             "impl": impl,
         }
@@ -218,5 +295,5 @@ class Target:
         if self.flops is not None:
             line["flops"] = self.flops
         line.update(extra or {})
-        print(json.dumps(line))
+        print(json.dumps(line))  # noqa: T201 -- the target's result is this JSON line
         sys.exit(0 if ok else 1)
