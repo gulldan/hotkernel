@@ -28,9 +28,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from hotkernel import server
-
-MEASURED_MEM_GBS = 1501.0  # best streaming kernel measured on this card under protocol 3
+from hotkernel import gpus, server
 
 PROBE = r"""
 import json, sys, warnings
@@ -55,9 +53,9 @@ def timeit(fn, iters=200):
     torch.cuda.synchronize()
     return round(s.elapsed_time(e) / iters * 1000, 1)
 
-out = {"env": {"gpu": torch.cuda.get_device_name(0),
-               "capability": list(torch.cuda.get_device_capability(0)),
-               "torch": torch.__version__, "l2_bytes": torch.cuda.get_device_properties(0).L2_cache_size}}
+props = torch.cuda.get_device_properties(torch.cuda.current_device())
+out = {"env": {"gpu": props.name, "capability": [props.major, props.minor],
+               "torch": torch.__version__, "l2_bytes": props.L2_cache_size}}
 try:
     import torchao
     from torchao.quantization.utils import groupwise_affine_quantize_tensor
@@ -125,6 +123,8 @@ def probe(python: str) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=5)
+    ap.add_argument("--measured-mem-gbs", type=gpus.positive_rate,
+                    help="Streaming copy bandwidth measured on the current device, in GB/s.")
     ap.add_argument("--out", default=str(ROOT / "results" / "int4_gemv"))
     a = ap.parse_args(argv)
 
@@ -169,7 +169,7 @@ def main(argv=None) -> int:
         raise SystemExit("no path both runs and passes the reference check")
     chosen = min(ok, key=lambda k: ok[k]["mean_ms"])
     min_bytes = ok[chosen].get("min_bytes")
-    floor_ms = (min_bytes / (MEASURED_MEM_GBS * 1e9) * 1e3) if min_bytes else None
+    floor_ms = min_bytes / (a.measured_mem_gbs * 1e6) if min_bytes and a.measured_mem_gbs else None
     k = ok[chosen].get("rotation_k")
     l2 = ok[chosen].get("l2_bytes")
     rotation_ok = bool(k and l2 and min_bytes and k * min_bytes > 2 * l2)
@@ -192,7 +192,7 @@ def main(argv=None) -> int:
                    "compared on warm-L2 time only"),
         "min_bytes": min_bytes, "rotation_k": k, "l2_bytes": l2,
         "rotation_streams_more_than_2x_l2": rotation_ok,
-        "measured_mem_gbs": MEASURED_MEM_GBS,
+        "measured_mem_gbs": a.measured_mem_gbs,
         "floor_ms_at_measured_bandwidth": floor_ms,
         "chosen_pct_of_measured_bandwidth": (
             round(100 * floor_ms / ok[chosen]["mean_ms"], 1) if floor_ms else None),
@@ -235,12 +235,12 @@ def main(argv=None) -> int:
     lines += ["", f"Quantizer vs torchao groupwise-affine on the same weight: {json.dumps(q)}", "",
               f"Chosen baseline: **{chosen}** ({ok[chosen]['mean_ms']:.5f} ms mean), {choice['reason']}."]
     if floor_ms:
-        lines.append(f"Floor at the measured {MEASURED_MEM_GBS:.0f} GB/s for {min_bytes} B: "
+        lines.append(f"Floor at the measured {a.measured_mem_gbs:.0f} GB/s for {min_bytes} B: "
                      f"{floor_ms:.5f} ms; the chosen baseline is at "
-                     f"{choice['chosen_pct_of_measured_bandwidth']}% of it. Rotation K={k} with "
-                     f"min_bytes {min_bytes} B: {k * min_bytes if k and min_bytes else '?'} B per cycle "
-                     f"against 2 x L2 = {2 * l2 if l2 else '?'} B -> "
-                     f"{'ok' if rotation_ok else 'NOT ENOUGH'}.")
+                     f"{choice['chosen_pct_of_measured_bandwidth']}% of it.")
+    if k and min_bytes and l2:
+        lines.append(f"Rotation K={k} streams {k * min_bytes} B per cycle against "
+                     f"2 x L2 = {2 * l2} B ({'ok' if rotation_ok else 'NOT ENOUGH'}).")
     lines.append("")
     log = out_dir / "log.md"
     head = "" if log.exists() else "# int4_gemv\n\n"

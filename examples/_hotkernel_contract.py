@@ -55,7 +55,7 @@ def default_tolerances(dtype: torch.dtype) -> tuple[float, float]:
 
 
 def l2_bytes() -> int:
-    return int(torch.cuda.get_device_properties(0).L2_cache_size)
+    return int(torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size)
 
 
 def rotation_k(pair_bytes: int) -> int:
@@ -195,6 +195,7 @@ class Target:
         first = self.iters - len(timed)
         ok = ok and all(self._matches(o, inputs[(first + j) % k]) for j, o in enumerate(timed))
         min_bytes = pair_bytes if self.min_bytes is None else self.min_bytes
+        properties = torch.cuda.get_device_properties(torch.cuda.current_device())
         line = {
             "ms": round(ms, 5), "ok": ok,
             "shape": list(self.shapes[self.primary]), "dtype": str(self.dtype),
@@ -205,9 +206,12 @@ class Target:
             "rotation_k": k, "rotation_bytes": k * pair_bytes, "rotation_sizing_bytes": sizing,
             "l2_bytes": l2_bytes(), "min_bytes": min_bytes,
             "achieved_gbs_lower_bound": round(min_bytes / (ms / 1e3) / 1e9, 1),
-            "gpu": torch.cuda.get_device_name(0), "torch": torch.__version__,
+            "gpu": properties.name, "sm": f"sm_{properties.major}{properties.minor}",
+            "torch": torch.__version__,
             "impl": impl,
         }
+        if getattr(properties, "uuid", None):
+            line["gpu_uuid"] = str(properties.uuid)
         if self.derive is not None:
             line["derive"] = self.derive_name
             line["inputs"] = list(self.input_names)
