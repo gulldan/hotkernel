@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import struct
 import sys
@@ -454,14 +455,25 @@ def test_disasm_searches_every_kernel_cache(  # noqa: PLR0915 -- one cache of ea
     assert missing["searched"]["cutile"] == str(tmp_path / "cutile")
 
 
-# Lines of cuobjdump -sass cut from real kernels. sm_121a (CUDA 13.0): a CUTLASS Function line
-# that names MMA_Atom, a Triton nvfp4 GEMM, a TIRx bf16 GEMM, a cuTile kernel that spills.
-# sm_89 (Triton 3.9's cuobjdump): Triton bf16 and fp8 GEMMs.
+# Lines of cuobjdump -sass cut from real kernels, a few per opcode family. sm_121a (CUDA 13.0):
+# a CUTLASS Function line that names MMA_Atom, a Triton nvfp4 GEMM, a TIRx bf16 GEMM, a cuTile
+# kernel that spills. sm_89, sm_90a, sm_100a and sm_120a: Triton 3.9 kernels compiled without
+# running them and read with its cuobjdump 13.1 (GEMMs with cp.async or TMA, rmsnorm, softmax,
+# int8 and fp8 dequantization, a GEMM capped at 128 registers), and CUDA 13.0 nvcc kernels (TMA
+# and bulk copies, a block reduction, MUFU, int8 quantization, a stack array, register pressure).
 _FIXTURES = Path(__file__).parent / "fixtures"
 
 
+def _kernels(fixture: str) -> dict[str, str]:
+    """Split a fixture into the SASS of each `Function : name` it holds."""
+    parts = re.split(
+        r"^\s*Function : (\S+)\n", (_FIXTURES / fixture).read_text(), flags=re.MULTILINE
+    )
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
 @pytest.mark.parametrize(
-    ("sass", "ops", "types", "spills"),
+    ("sass", "ops", "types", "local"),
     [
         (
             "sass_sm121a.txt",
@@ -471,26 +483,231 @@ _FIXTURES = Path(__file__).parent / "fixtures"
         ),
         (
             "sass_sm89.txt",
-            {"HMMA.16816.F32.BF16": 2, "QMMA.16832.F32.E4M3.E4M3": 2},
-            {"bf16": 2, "fp8": 2},
-            {"STL": 0, "LDL": 0},
+            {"HMMA.16816.F32.BF16": 1, "QMMA.16832.F32.E4M3.E4M3": 1},
+            {"bf16": 1, "fp8": 1},
+            {"STL": 2, "LDL": 3},
         ),
+        ("sass_sm90a.txt", {"HGMMA.64x128x16.F32.BF16": 1}, {"bf16": 1}, {"STL": 1, "LDL": 2}),
+        ("sass_sm100a.txt", {"UTCHMMA": 2}, {"fp16/bf16/tf32": 2}, {"STL": 2, "LDL": 2}),
+        ("sass_sm120a.txt", {"HMMA.16816.F32.BF16": 1}, {"bf16": 1}, {"STL": 0, "LDL": 0}),
     ],
 )
-def test_sass_summary_counts_tensor_core_ops_types_and_spills(
-    sass: str, ops: dict[str, int], types: dict[str, int], spills: dict[str, int]
+def test_sass_summary_counts_tensor_core_ops_types_and_local_memory(
+    sass: str, ops: dict[str, int], types: dict[str, int], local: dict[str, int]
 ) -> None:
     text = (_FIXTURES / sass).read_text()
-    assert sass_summary(text) == {
-        "tensor_core_ops": ops,
-        "tensor_core_types": types,
-        "spills": spills,
-    }
+    out = sass_summary(text)
+    assert (out["tensor_core_ops"], out["tensor_core_types"]) == (ops, types)
+    assert out["local_memory_ops"] == local
+    assert out["facts"][2] == f"local memory: {sum(local.values())} ops"
+    assert "resources" not in out
+    assert "source_lines" not in out
     plain = sass_summary(text.replace("MMA", "FMUL"))
     assert plain["tensor_core_ops"] == {}
-    assert (
-        plain["note"] == "no tensor-core instructions: the math runs on CUDA cores or is emulated"
+    assert plain["note"].startswith(
+        "no tensor-core instructions: the math runs on CUDA cores or is emulated"
     )
+    width_note = "access_width_bits is the bits one thread moves per instruction: it shows"
+    assert (width_note in plain["note"]) == bool(plain["access_width_bits"])
+
+
+@pytest.mark.parametrize(
+    ("fixture", "kernel", "field", "expected"),
+    [
+        (
+            "sass_sm89.txt",
+            "gemm_bf16_kernel",
+            "async_copies",
+            {"LDGSTS": 1, "LDGDEPBAR": 1, "DEPBAR": 1},
+        ),
+        ("sass_sm89.txt", "gemm_bf16_kernel", "shared_matrix", {"LDSM": 2}),
+        ("sass_sm89.txt", "gemm_bf16_kernel", "tma", {}),
+        # LTC128B is an L2 prefetch hint, not the width; @!PT LDS RZ never runs
+        (
+            "sass_sm89.txt",
+            "gemm_bf16_kernel",
+            "access_width_bits",
+            {"LDGSTS": {128: 1}, "STG": {128: 1}, "LDS": {32: 1, 128: 1}, "STS": {128: 1}},
+        ),
+        ("sass_sm89.txt", "gemm_bf16_kernel", "predicated", round(1 / 13, 3)),
+        (
+            "sass_sm89.txt",
+            "gemm_fp8_kernel",
+            "access_width_bits",
+            {
+                "LDGSTS": {64: 1, 128: 1},
+                "STG": {128: 1},
+                "LDS": {8: 1, 32: 1, 128: 1},
+                "STS": {128: 1},
+            },
+        ),
+        (
+            "sass_sm89.txt",
+            "rmsnorm_fwd_kernel",
+            "special_functions",
+            {"MUFU.RCP": 1, "MUFU.SQRT": 1},
+        ),
+        (
+            "sass_sm89.txt",
+            "rmsnorm_fwd_kernel",
+            "conversions",
+            {"I2FP.F32.S32": 1, "F2FP.BF16.F32.PACK_AB": 1},
+        ),
+        ("sass_sm89.txt", "rmsnorm_fwd_kernel", "sync", {"BAR": 1}),
+        ("sass_sm89.txt", "rmsnorm_fwd_kernel", "predicated", 0.3),
+        (
+            "sass_sm89.txt",
+            "dequant_int8_kernel",
+            "conversions",
+            {"I2F.S8": 1, "I2F.S16": 1, "F2FP.BF16.F32.PACK_AB": 1},
+        ),
+        (
+            "sass_sm89.txt",
+            "dequant_int8_kernel",
+            "access_width_bits",
+            {"LDG": {32: 1, 128: 1}, "STG": {128: 1}, "LDS": {128: 1}, "STS": {128: 1}},
+        ),
+        ("sass_sm89.txt", "local_hist", "local_memory_ops", {"STL": 2, "LDL": 3}),
+        (
+            "sass_sm89.txt",
+            "mufu_ops",
+            "special_functions",
+            {"MUFU.RSQ": 1, "MUFU.SIN": 1, "MUFU.EX2": 1, "MUFU.LG2": 1},
+        ),
+        (
+            "sass_sm90a.txt",
+            "gemm_tma_kernel",
+            "tma",
+            {"UTMACCTL": 1, "UTMACMDFLUSH": 1, "UTMALDG": 1, "UTMASTG": 1},
+        ),
+        ("sass_sm90a.txt", "gemm_tma_kernel", "sync", {"WARPSYNC": 1, "BAR": 1, "SYNCS": 4}),
+        ("sass_sm90a.txt", "gemm_tma_kernel", "shared_matrix", {"STSM": 1}),
+        ("sass_sm90a.txt", "gemm_tma_kernel", "async_copies", {"DEPBAR": 2}),
+        (
+            "sass_sm90a.txt",
+            "tma_bulk",
+            "tma",
+            {"UTMAPF": 1, "UBLKPF": 1, "UBLKCP": 2, "UTMALDG": 1, "UTMASTG": 1, "UTMACMDFLUSH": 1},
+        ),
+        ("sass_sm90a.txt", "reg_pressure", "local_memory_ops", {"STL": 1, "LDL": 2}),
+        ("sass_sm90a.txt", "cluster_sum", "sync", {"UCGABAR_ARV": 1, "UCGABAR_WAIT": 1}),
+        ("sass_sm100a.txt", "gemm_tma_kernel", "tensor_core_types", {"fp16/bf16/tf32": 1}),
+        ("sass_sm100a.txt", "gemm_tma_kernel", "predicated", 0.35),  # 7 of 20, @UP4 included
+        (
+            "sass_sm100a.txt",
+            "gemm_tma_kernel",
+            "access_width_bits",
+            {"LDS": {32: 1}, "STS": {8: 1, 32: 1, 64: 1, 128: 1}},
+        ),
+        ("sass_sm100a.txt", "gemm_spill_kernel", "local_memory_ops", {"STL": 2, "LDL": 2}),
+        ("sass_sm100a.txt", "softmax_kernel", "special_functions", {"MUFU.EX2": 1, "MUFU.RCP": 1}),
+        ("sass_sm120a.txt", "gemm_bf16_kernel", "shared_matrix", {"LDSM": 2, "STSM": 1}),
+        ("sass_sm120a.txt", "gemm_bf16_kernel", "predicated", 0.0),  # only @!PT
+        (
+            "sass_sm120a.txt",
+            "dequant_fp8_kernel",
+            "conversions",
+            {"F2FP.F16.E4M3.UNPACK_B": 1, "F2FP.BF16.F32.PACK_AB": 1},
+        ),
+        ("sass_sm120a.txt", "quant_half_int8", "conversions", {"F2I.NTZ": 1}),
+        (
+            "sass_sm120a.txt",
+            "quant_half_int8",
+            "access_width_bits",
+            {"LDG": {16: 1}, "STG": {8: 1}},
+        ),
+        ("sass_sm120a.txt", "block_sum", "sync", {"BAR": 1}),
+    ],
+)
+def test_sass_summary_reads_each_opcode_family_from_real_sass(
+    fixture: str, kernel: str, field: str, expected: object
+) -> None:
+    assert sass_summary(_kernels(fixture)[kernel])[field] == expected
+
+
+def test_sass_summary_facts_say_whether_tma_and_cp_async_run() -> None:
+    sm90 = _kernels("sass_sm90a.txt")
+    assert sass_summary(sm90["tma_bulk"])["facts"][:2] == [
+        "TMA used: yes (UBLKCP 2, UTMAPF 1, UBLKPF 1, UTMALDG 1, UTMASTG 1, UTMACMDFLUSH 1)",
+        "cp.async used: no",
+    ]
+    assert sass_summary(_kernels("sass_sm89.txt")["gemm_bf16_kernel"])["facts"][:2] == [
+        "TMA used: no",
+        "cp.async used: yes (LDGSTS 1)",
+    ]
+    assert sass_summary("")["predicated"] == 0.0
+
+
+def test_resources_read_cubin_and_fatbin_res_usage() -> None:
+    cubin = disasm_module._resources((_FIXTURES / "res_usage_sm89.txt").read_text())
+    assert len(cubin) == 8
+    assert cubin[2] == {
+        "kernel": "local_hist",
+        "REG": 40,
+        "STACK": 256,
+        "SHARED": 0,
+        "LOCAL": 0,
+        "CONSTANT[0]": 368,
+    }
+    (cutlass,) = disasm_module._resources((_FIXTURES / "res_usage_sm121a_so.txt").read_text())
+    assert cutlass["kernel"].startswith("_ZN7cutlass13device_kernel")
+    assert {k: v for k, v in cutlass.items() if k != "kernel"} == {
+        "arch": "sm_121a",
+        "REG": 168,
+        "STACK": 32,
+        "SHARED": 1024,
+        "LOCAL": 0,
+        "CONSTANT[2]": 12,
+        "CONSTANT[0]": 3072,
+    }
+
+
+def test_source_lines_count_inlined_code_at_the_kernel_line() -> None:
+    lines = disasm_module._source_lines((_FIXTURES / "nvdisasm_gi_sm89.txt").read_text())
+    # line 9's shuffles are inlined from sm_30_intrinsics.hpp; line 14 is a NOP, padding too
+    assert [(Path(where).name, n) for where, n in lines.items()] == [
+        ("kernels.cu:8", 18),
+        ("kernels.cu:9", 10),
+        ("kernels.cu:15", 10),
+        ("kernels.cu:13", 5),
+        ("kernels.cu:16", 5),
+        ("kernels.cu:10", 4),
+        ("kernels.cu:12", 2),
+        ("kernels.cu:18", 2),
+        ("kernels.cu:5", 1),
+        ("kernels.cu:11", 1),
+    ]
+
+
+def test_disasm_adds_resources_and_source_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = tmp_path / "tool"
+    fixtures = {
+        "-sass": "sass_sm89.txt",
+        "-res-usage": "res_usage_sm89.txt",
+        "-gi": "nvdisasm_gi_sm89.txt",
+    }
+    cases = "".join(f"  {flag}) cat {_FIXTURES / f} ;;\n" for flag, f in fixtures.items())
+    tool.write_text(f'#!/bin/sh\ncase "$1" in\n{cases}  *) exit 1 ;;\nesac\n')
+    tool.chmod(0o700)
+    monkeypatch.setattr(toolchain, "which_or_error", lambda _name: str(tool))
+    cubin = tmp_path / "k.cubin"
+    cubin.write_bytes(b"")
+    out = disasm(str(cubin))["sass_summary"]
+    assert out["facts"] == [
+        "TMA used: no",
+        "cp.async used: yes (LDGSTS 3)",
+        "local memory: 5 ops / stack 584 bytes",
+    ]
+    assert [r["kernel"] for r in out["resources"]][:3] == [
+        "ldsm_stsm",
+        "reg_pressure",
+        "local_hist",
+    ]
+    assert next(iter(out["source_lines"])).endswith("/kernels.cu:8")
+    tool.write_text(tool.read_text().replace("  -gi)", "  -no)"))  # nvdisasm fails on a .so
+    assert "source_lines" not in disasm(str(cubin))["sass_summary"]
 
 
 @pytest.mark.parametrize(
