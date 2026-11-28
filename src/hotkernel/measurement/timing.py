@@ -33,16 +33,17 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         return py
     cmd = [py, script, *(args or [])]
     runs = []
-    for i in range(warmup + n):
-        r = _run_target(cmd, cwd, timeout)
-        if "error" in r:
-            return {
-                "error": f"script failed on run {i}: {r['error']}",
-                "cmd": cmd,
-                "detail": {k: v for k, v in r.items() if k != "error"},
-            }
-        if i >= warmup:
-            runs.append(r)
+    with process.gpu_lock():
+        for i in range(warmup + n):
+            r = _run_target(cmd, cwd, timeout)
+            if "error" in r:
+                return {
+                    "error": f"script failed on run {i}: {r['error']}",
+                    "cmd": cmd,
+                    "detail": {k: v for k, v in r.items() if k != "error"},
+                }
+            if i >= warmup:
+                runs.append(r)
     raw = [r["json"] for r in runs]
     return {
         "cmd": cmd,
@@ -105,18 +106,20 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     c_cmd = [py, candidate, *(args or [])]
     t0 = time.perf_counter()
     runs: dict[str, list[dict[str, Any]]] = {"baseline": [], "candidate": []}
-    for i in range(warmup + n):
-        for label, cmd in (("baseline", b_cmd), ("candidate", c_cmd)):
-            r = _run_target(cmd, cwd, timeout)
-            if "error" in r:
-                return {
-                    "error": f"{label} failed on run {i}: {r['error']}",
-                    "cmd": cmd,
-                    "detail": {k: v for k, v in r.items() if k != "error"},
-                }
-            if i >= warmup:
-                runs[label].append(r)
-    b_json, c_json = runs["baseline"][0]["json"], runs["candidate"][0]["json"]
+    with process.gpu_lock():
+        for i in range(warmup + n):
+            for label, cmd in (("baseline", b_cmd), ("candidate", c_cmd)):
+                r = _run_target(cmd, cwd, timeout)
+                if "error" in r:
+                    return {
+                        "error": f"{label} failed on run {i}: {r['error']}",
+                        "cmd": cmd,
+                        "detail": {k: v for k, v in r.items() if k != "error"},
+                    }
+                if i >= warmup:
+                    runs[label].append(r)
+        b_json, c_json = runs["baseline"][0]["json"], runs["candidate"][0]["json"]
+        smi = info.nvidia_smi_state(b_json.get("gpu"), b_json.get("gpu_uuid"))
     # The candidate must measure the same thing the same way: same inputs, iteration count,
     # seed, correctness bar, and timing protocol (a candidate timed under an older protocol, or
     # checked with looser tolerances, is not comparable, whatever its number says).
@@ -187,7 +190,7 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
             "note": "speedup = this call's baseline mean / candidate mean and moves with the "
             "baseline's run-to-run noise (a few %); to rank hypotheses against each other "
             "compare candidate mean_ms, which is what record() uses for keep",
-            **info.nvidia_smi_state(b_json.get("gpu"), b_json.get("gpu_uuid")),
+            **smi,
             **{k: b_json[k] for k in ("sm", "gpu_uuid") if k in b_json},
         }
     )

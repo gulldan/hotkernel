@@ -11,10 +11,11 @@ from typing import Any
 
 import pytest
 
+from hotkernel.device import info
 from hotkernel.measurement.leaderboard import record
 from hotkernel.measurement.timing import bench, verify
 from hotkernel.measurement.verdict import decide
-from hotkernel.runtime import process
+from hotkernel.runtime import parsing, process
 
 B = [0.330, 0.325, 0.328, 0.331, 0.327, 0.329, 0.326]  # baseline-like samples, ms
 
@@ -123,6 +124,66 @@ def test_gpu_runs_wait_for_the_shared_lock(tmp_path: Path, monkeypatch: pytest.M
         assert not done
         assert process.run([sys.executable, "-c", "pass"])["returncode"] == 0  # not a GPU run
     waiting.join(60)
+    assert done[0]["all_ok"] is True
+
+
+def _lock_is_free(lock: Path) -> bool:
+    with lock.open("a") as probe:  # a second open file: its flock waits on any other holder
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+
+def test_verify_and_bench_hold_the_lock_between_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "gpu.lock"
+    monkeypatch.setenv("HOTKERNEL_LOCK", str(lock))
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    script = _contract_script(tmp_path / "t.py")
+    free_after_each_run: list[bool] = []
+    parse = parsing.last_json_line
+
+    def parse_and_probe(text: str) -> dict[str, Any] | None:
+        free_after_each_run.append(_lock_is_free(lock))
+        return parse(text)
+
+    monkeypatch.setattr(parsing, "last_json_line", parse_and_probe)
+    monkeypatch.setattr(info, "nvidia_smi_state", lambda *_: {"lock_free": _lock_is_free(lock)})
+    v = verify(script, script, n=2, warmup=1)
+    assert v["verdict"] == "inconclusive"
+    assert v["lock_free"] is False  # the card's clock and temperature are read under it too
+    bench(script, n=2, warmup=1)
+    assert free_after_each_run == [False] * 9
+    assert _lock_is_free(lock)
+
+
+def test_gpu_lock_nests_in_one_thread_and_excludes_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_LOCK", str(tmp_path / "gpu.lock"))
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    script = _contract_script(tmp_path / "t.py")
+    nested: list[dict[str, Any]] = []
+
+    def bench_inside_the_lock() -> None:
+        with process.gpu_lock():  # bench takes it again, and so does each of its runs
+            nested.append(bench(script, n=1, warmup=0))
+
+    first = threading.Thread(target=bench_inside_the_lock, daemon=True)
+    first.start()
+    first.join(60)
+    assert nested[0]["all_ok"] is True
+    done: list[dict[str, Any]] = []
+    with process.gpu_lock():
+        other = threading.Thread(target=lambda: done.append(bench(script, n=1)), daemon=True)
+        other.start()
+        other.join(1.0)
+        assert other.is_alive()  # another thread of the same server still waits its turn
+        assert not done
+    other.join(60)
     assert done[0]["all_ok"] is True
 
 

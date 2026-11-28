@@ -170,7 +170,7 @@ LLMs writing CUDA kernels have a credibility problem: the AI CUDA Engineer claim
 
 ## A shared or remote GPU
 
-- **One GPU, several people or agents:** set `HOTKERNEL_LOCK` to a lock file they all use. Every run that times or profiles the GPU (`bench`, `verify`, `profile`, `torch_trace`, `calibrate`, `analyze_model`, `compare_hub`, `profile_tensorrt`) then waits for an exclusive `flock` on that file, so nobody times their kernel while someone else's runs. `flock "$HOTKERNEL_LOCK" <command>` queues any other job on the same lock.
+- **One GPU, several people or agents:** set `HOTKERNEL_LOCK` to a lock file they all use. Every run that times or profiles the GPU (`bench`, `verify`, `profile`, `torch_trace`, `calibrate`, `analyze_model`, `compare_hub`, `profile_tensorrt`) then waits for an exclusive `flock` on that file, so nobody times their kernel while someone else's runs. `bench` and `verify` hold it from their first run to their last, so no other run lands between a baseline and its candidate. `flock "$HOTKERNEL_LOCK" <command>` queues any other job on the same lock.
 - **GPU on another machine:** the server talks MCP over stdio, so ssh carries it: `claude mcp add hotkernel -- ssh <gpu-host> env HOTKERNEL_PYTHON=<python with torch> <path>/hotkernel`. Every path in a tool call is then a path on that host, and the target files live there.
 
 ## Platforms
