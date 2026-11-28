@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
 import functools
 import glob
 import io
@@ -185,6 +186,22 @@ def _run(
         "stderr": p.stderr[-max_out:],
         "wall_s": round(time.perf_counter() - t0, 3),
     }
+
+
+def _run_gpu(
+    cmd: list[str], cwd: str | None = None, timeout: int = _DEFAULT_TIMEOUT, max_out: int = 20000
+) -> dict[str, Any]:
+    """Run a command that times or profiles the GPU, as _run does.
+
+    With HOTKERNEL_LOCK set it first takes an exclusive flock on that file, so everyone who
+    points it at the same file runs one at a time (`flock <file> <cmd>` takes the same lock).
+    """
+    lock = os.environ.get("HOTKERNEL_LOCK", "").strip()
+    if not lock:
+        return _run(cmd, cwd=cwd, timeout=timeout, max_out=max_out)
+    with Path(lock).expanduser().open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return _run(cmd, cwd=cwd, timeout=timeout, max_out=max_out)
 
 
 def _last_json_line(text: str) -> dict[str, Any] | None:
@@ -566,7 +583,7 @@ def _run_torch_worker(  # noqa: PLR0913 -- forwards the tool's arguments
         str(int(try_compile)),
         *(args or []),
     ]
-    run = _run(cmd, cwd=cwd, timeout=timeout, max_out=1_000_000)
+    run = _run_gpu(cmd, cwd=cwd, timeout=timeout, max_out=1_000_000)
     if "error" in run:
         return run
     if run["returncode"] != 0:
@@ -629,14 +646,20 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
     timeout: int = _DEFAULT_TIMEOUT,
     ncu_kernel_regex: str = "",
     ncu_launch_count: int = 20,
+    ncu_cache_control: str = "all",
 ) -> dict[str, Any]:
     """Run a command under Nsight Systems or Nsight Compute and summarize its kernels.
 
     tool='nsys' or tool='ncu'; returns the path of the report plus a parsed kernel summary.
     nsys gives the per-kernel time breakdown; ncu gives per-kernel metrics (achieved occupancy,
     DRAM throughput, SM throughput) and is much slower, so use ncu_kernel_regex to target one
-    kernel.
+    kernel. ncu_cache_control: 'all' (ncu's default) flushes the caches before every replay
+    pass, a cold-cache view; 'none' leaves them as the previous pass did, a warm-L2 view, as
+    when the kernel's input was written just before. Neither is a steady stream: time a
+    streaming kernel with verify().
     """
+    if ncu_cache_control not in ("all", "none"):
+        return {"error": f"ncu_cache_control must be 'all' or 'none', got {ncu_cache_control!r}"}
     # out_dir is relative to cwd (the directory the command runs in); report paths come back
     # absolute so the agent can pass them straight to top_kernels() or read them.
     if cmd and cmd[0] in ("python", "python3"):
@@ -654,7 +677,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
         if isinstance(exe, dict):
             return exe
         rep = str(out / f"nsys-{stamp}")
-        r = _run(
+        r = _run_gpu(
             [
                 exe,
                 "profile",
@@ -727,13 +750,15 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             "basic",
             "--launch-count",
             str(ncu_launch_count),
+            "--cache-control",
+            ncu_cache_control,
             "-o",
             rep,
             "--force-overwrite",
         ]
         if ncu_kernel_regex:
             ncu_cmd += ["--kernel-name", f"regex:{ncu_kernel_regex}"]
-        r = _run([*ncu_cmd, *cmd], cwd=cwd, timeout=timeout)
+        r = _run_gpu([*ncu_cmd, *cmd], cwd=cwd, timeout=timeout)
         if "error" in r:
             return r
         if "ERR_NVGPUCTRPERM" in (r["stdout"] + r["stderr"]):
@@ -1113,7 +1138,7 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
                 cmd.append(f"--shapes={shapes}")
             if load_inputs:
                 cmd.append(f"--loadInputs={load_inputs}")
-            run = _run(cmd, timeout=timeout)
+            run = _run_gpu(cmd, timeout=timeout)
             if run.get("returncode") != 0:
                 return {"error": "trtexec failed", "detail": run}
             capture = {"engine": str(plan), "cmd": cmd, "profile_wall_s": run["wall_s"]}
@@ -1239,7 +1264,7 @@ def _run_target(cmd: list[str], cwd: str | None, timeout: int) -> dict[str, Any]
     A JSON line with ok=false and a non-zero exit is a valid 'incorrect' result, not a crash;
     no JSON line at all is an error.
     """
-    r = _run(cmd, cwd=cwd, timeout=timeout)
+    r = _run_gpu(cmd, cwd=cwd, timeout=timeout)
     if "error" in r:
         return r
     j = _last_json_line(r["stdout"])

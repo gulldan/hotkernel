@@ -10,11 +10,13 @@ verify end to end) is checked by hand on a machine with a GPU.
 from __future__ import annotations
 
 import ast
+import fcntl
 import importlib.util
 import json
 import os
 import sqlite3
 import sys
+import threading
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -224,6 +226,36 @@ def test_ncu_profile_reads_compressed_reports(
     Path(rep + ".ncu-rep").write_bytes(b"")
     assert server._ncu_report(rep) == rep + ".ncu-rep"
     assert server._ncu_report(rep + "-missing") is None
+
+
+def test_ncu_cache_control_reaches_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = _fake_ncu(tmp_path, monkeypatch)
+    out_dir = str(tmp_path / "profiles")
+    bad = server.profile(["true"], tool="ncu", out_dir=out_dir, ncu_cache_control="some")
+    assert "'all' or 'none'" in bad["error"]
+    assert not log.exists()  # rejected before ncu runs
+    for mode in ("all", "none"):
+        server.profile(["true"], tool="ncu", out_dir=out_dir, ncu_cache_control=mode)
+        argv = json.loads(log.read_text().splitlines()[-2])  # the run, before its --import
+        assert argv[argv.index("--cache-control") + 1] == mode
+
+
+def test_gpu_runs_wait_for_the_shared_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = tmp_path / "gpu.lock"
+    monkeypatch.setenv("HOTKERNEL_LOCK", str(lock))
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    script = _contract_script(tmp_path / "t.py")
+    done: list[dict[str, Any]] = []
+    with lock.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)  # someone else is timing on this GPU
+        bench = threading.Thread(target=lambda: done.append(server.bench(script, n=1, warmup=0)))
+        bench.start()
+        bench.join(1.0)
+        assert bench.is_alive()
+        assert not done
+        assert server._run([sys.executable, "-c", "pass"])["returncode"] == 0  # not a GPU run
+    bench.join(60)
+    assert done[0]["all_ok"] is True
 
 
 def test_disasm_prefers_the_exact_kernel_and_lists_other_matches(

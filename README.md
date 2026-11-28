@@ -166,6 +166,10 @@ LLMs writing CUDA kernels have a credibility problem: the AI CUDA Engineer claim
 - **The timer was wrong twice and fixed in the open.** Version 1 reused one input, so the L2 kept part of it between calls and posed as DRAM. Version 2 flushed L2 by zeroing a buffer before every call, and the write-back of those dirty lines landed inside the next timed call. Version 3 rotates input and output buffers larger than twice the L2: each call reads a cold input and pays exactly its own DRAM traffic, the steady-state cost of a real pipeline. `verify` returns `invalid` when the baseline and the candidate report different protocols.
 - **Wrong is loud.** `verify` reports no speedup for a run whose `ok` is false, every row carries n and std, and the baseline is in the repo so anyone can rerun it.
 
+## A shared GPU
+
+- **One GPU, several people or agents:** set `HOTKERNEL_LOCK` to a lock file they all use. Every run that times or profiles the GPU (`bench`, `verify`, `profile`, `torch_trace`, `calibrate`, `analyze_model`, `compare_hub`, `profile_tensorrt`) then waits for an exclusive `flock` on that file, so nobody times their kernel while someone else's runs. `flock "$HOTKERNEL_LOCK" <command>` queues any other job on the same lock.
+
 ## Platforms
 
 - **CUDA architecture.** PyTorch and Triton target the active CUDA device. `gpu_info()` reports its compute capability as an SM target, such as `sm_89` or `sm_121`. Profiling and timing work with devices outside the roofline table when the installed workload libraries support their architecture.
