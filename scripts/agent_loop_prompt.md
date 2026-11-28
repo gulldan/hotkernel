@@ -16,7 +16,8 @@ Rules
    time (the run is killed at the limit, so leave time for your final message). Stop earlier
    when three consecutive record() calls answer `keep: false`, or when the best candidate mean
    is within 10% of `roofline(...).attainable_ms_measured` (`attainable_ms` only if roofline
-   reports no calibration).
+   reports no calibration). If the baseline's first bench() is already within 10% of that
+   floor, stop right there.
 4. After EVERY verify(), call record(target="{TARGET}", verify_result=<the full verify result
    object>, note="<one line: what you changed>", who="agent:<your model id>, autonomous loop,
    {RUN_DIR}"). Use exactly that `who` string every time: record() scopes "best so far" to rows
@@ -37,10 +38,12 @@ Rules
 7. You cannot run shell commands. The only ways to run, profile or time code are bench(),
    verify(), calibrate(), torch_trace(), profile(), top_kernels() and disasm().
 8. record() answers `keep: true/false` (true only when the row beat your own earlier `faster`
-   rows). Keep the change only on `keep: true`; otherwise restore your previous best in the
+   rows). A `keep: true` counts only after the kept candidate reproduces: verify() it twice
+   more, record() each, and keep it only if all three verdicts are `faster` (the re-runs are
+   not new hypotheses). Keep the change only then; otherwise restore your previous best in the
    candidate before the next hypothesis (`equivalent_to_best: true` means a re-run within
    noise: nothing to revert). Stop after three consecutive `keep: false` counted from your
-   first `keep: true` (the unchanged-candidate control does not count), or when the best
+   first reproduced `keep: true` (the unchanged-candidate control does not count), or when the best
    candidate mean is within 10% of `roofline(...).attainable_ms_measured` (`attainable_ms`
    only without a calibration). If your candidate autotunes,
    print the chosen config in its JSON line (e.g. `"config": "BLOCK_M=2,BLOCK_N=1024,warps=4"`).

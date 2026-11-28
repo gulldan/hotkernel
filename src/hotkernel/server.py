@@ -182,12 +182,15 @@ def _last_json_line(text: str) -> dict | None:
 
 @functools.lru_cache(maxsize=4)
 def _triton_bin_dir(py: str) -> Path | None:
-    """Triton wheels ship ptxas/cuobjdump/nvdisasm under site-packages/triton/backends/nvidia/bin,
-    so a machine with torch+Triton can read SASS without a CUDA toolkit."""
-    r = _run([py, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"], timeout=60)
-    if "error" in r or r["returncode"] != 0:
+    """Return the Triton wheel's bundled ptxas/cuobjdump/nvdisasm directory, or None.
+
+    With it a machine with torch+Triton can read SASS without a CUDA toolkit. The package is
+    located where that interpreter imports it from (venv, --user, dist-packages or .pth link).
+    """
+    r = _run([py, "-c", "import triton; print(triton.__file__)"], timeout=120)
+    if "error" in r or r["returncode"] != 0 or not r["stdout"].strip():
         return None
-    d = Path(r["stdout"].strip()) / "triton" / "backends" / "nvidia" / "bin"
+    d = Path(r["stdout"].strip().splitlines()[-1]).parent / "backends" / "nvidia" / "bin"
     return d if d.is_dir() else None
 
 
@@ -452,8 +455,7 @@ def _run_torch_worker(mode: str, script: str, top: int, args: list[str] | None, 
     if err:
         return err
     cmd = [py, str(_TORCH_RUNNER), mode, script, str(top), str(n), str(int(try_compile)), *(args or [])]
-    env = None if mode == "analyze" else {"HOTKERNEL_NO_FLUSH": "1"}
-    run = _run(cmd, cwd=cwd, timeout=timeout, env=env, max_out=1_000_000)
+    run = _run(cmd, cwd=cwd, timeout=timeout, max_out=1_000_000)
     if "error" in run:
         return run
     if run["returncode"] != 0:
@@ -523,8 +525,7 @@ def profile(cmd: list[str], tool: str = "nsys", out_dir: str = "results/profiles
             return exe
         rep = str(out / f"nsys-{stamp}")
         r = _run([exe, "profile", "--trace=cuda,nvtx", "--sample=none", "--cpuctxsw=none",
-                  "-o", rep, "--force-overwrite", "true", *cmd], cwd=cwd, timeout=timeout,
-                 env={"HOTKERNEL_NO_FLUSH": "1"})  # see torch_trace
+                  "-o", rep, "--force-overwrite", "true", *cmd], cwd=cwd, timeout=timeout)
         if "error" in r or r["returncode"] != 0:
             return {"error": "nsys profile failed", "detail": r}
         # --output <base> makes nsys write <base>_cuda_gpu_kern_sum.csv itself, so a long kernel
@@ -547,9 +548,10 @@ def profile(cmd: list[str], tool: str = "nsys", out_dir: str = "results/profiles
                 "total_gpu_time_ns": parsed.get("total_gpu_time_ns"),
                 "memory_transfers": memory_transfers(rep + ".sqlite"),
                 "note": "kernel times include the whole script (setup, reference, correctness "
-                        "check, warmup) and the target ran with HOTKERNEL_NO_FLUSH=1, so per-call "
-                        "durations are warm-L2 numbers, shorter than bench()/verify() which flush "
-                        "L2 before every call and are the numbers that count"}
+                        "check, warmup) as well as the timed calls. The target times itself "
+                        "under protocol 3 (rotated buffers, no L2 flush), so the timed kernel's "
+                        "per-call duration should match bench()/verify(), which are the numbers "
+                        "that count"}
     if tool == "ncu":
         exe = _which_or_error("ncu")
         if isinstance(exe, dict):
@@ -559,7 +561,7 @@ def profile(cmd: list[str], tool: str = "nsys", out_dir: str = "results/profiles
                    "-o", rep, "--force-overwrite"]
         if ncu_kernel_regex:
             ncu_cmd += ["--kernel-name", f"regex:{ncu_kernel_regex}"]
-        r = _run([*ncu_cmd, *cmd], cwd=cwd, timeout=timeout, env={"HOTKERNEL_NO_FLUSH": "1"})
+        r = _run([*ncu_cmd, *cmd], cwd=cwd, timeout=timeout)
         if "error" in r:
             return r
         if "ERR_NVGPUCTRPERM" in (r["stdout"] + r["stderr"]):
@@ -592,10 +594,10 @@ def profile(cmd: list[str], tool: str = "nsys", out_dir: str = "results/profiles
         parsed = top_kernels(csv_path, 10, tool="ncu")
         return {"tool": "ncu", "report": rep + ".ncu-rep", "details_csv": csv_path,
                 "top": parsed.get("kernels"), "parse_error": parsed.get("error"),
-                "note": "the target ran with HOTKERNEL_NO_FLUSH=1 and ncu replays each kernel "
-                        "with its own cache control, so duration_us here is not comparable with "
-                        "bench()/verify() (which flush L2 before every call); use ncu for "
-                        "throughput %, occupancy and registers, verify() for time"}
+                "note": "ncu replays each kernel and by default flushes the caches before "
+                        "every pass, so duration_us here is not comparable with bench()/verify() "
+                        "(protocol 3: rotated buffers, no flush); use ncu for throughput %, "
+                        "occupancy and registers, verify() for time"}
     return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}
 
 
@@ -1222,12 +1224,12 @@ Every row below is generated by the `record()` tool from the JSON logs in `resul
 each call rebuilds the whole table from those files, so it can always be reproduced from the
 raw data and nobody edits it by hand. Each log is one `verify()` result: baseline and candidate
 run interleaved on the stated card, n runs each after warmup, same shape, same dtype, same
-power limit, timed by the target's baseline (the current targets flush L2 before every timed
-call; the `timing` field in each log says so). The Speedup cell is filled only when the verdict
-was `faster` (the gap beat 2 * sqrt(std_b^2/n + std_c^2/n) and every candidate run passed the
-correctness check); otherwise it says `no gain`, `incorrect` or `invalid`. Speedup is relative
-to the baseline script in `examples/`, never to a vendor library. The log link holds every
-sample, the exact commands, driver, clock and temperature.
+power limit, timed by the target's baseline (protocol 3: inputs rotate over buffers larger than
+twice the L2, no flush; the `timing` field in each log says so). The Speedup cell is filled
+only when the verdict was `faster` (the gap beat 2 * sqrt(std_b^2/n + std_c^2/n) and every
+candidate run passed the correctness check); otherwise it says `no gain`, `incorrect` or
+`invalid`. Speedup is relative to the baseline script in `examples/`, never to a vendor
+library. The log link holds every sample, the exact commands, driver, clock and temperature.
 
 """
 _LEADERBOARD_COLUMNS = (
@@ -1368,16 +1370,22 @@ def record(target: str, verify_result: dict | str, note: str = "", who: str = ""
     log_path.write_text(json.dumps(payload, indent=1) + "\n")
     counts = _rebuild_leaderboard(base)
     noise = 2.0 * float(v["candidate"].get("std_ms") or 0.0)
-    equivalent = (not improved and v["verdict"] == "faster" and best_same_who is not None
+    timed = v["verdict"] in ("faster", "inconclusive", "slower")
+    equivalent = (not improved and timed and best_same_who is not None
                   and this_ms - best_same_who[0] <= noise)
     if improved:
         advice = ("keep this change: lowest candidate mean among your rows so far "
                   "(compare candidate mean_ms between hypotheses, not speedups; the speedup "
                   "moves with the baseline's noise)")
-    elif equivalent:
+    elif equivalent and v["verdict"] == "faster":
         advice = (f"same as your best within noise ({this_ms:.4f} vs {best_same_who[0]:.4f} ms, "
                   f"2*std {noise:.4f} ms): a re-run or an equivalent change; nothing to revert, "
                   "but it does not count as an improvement")
+    elif equivalent:
+        advice = (f"matches your best within noise ({this_ms:.4f} vs {best_same_who[0]:.4f} ms, "
+                  f"2*std {noise:.4f} ms) but the verdict against the baseline is "
+                  f"'{v['verdict']}'; nothing to revert. If this is a re-run of the kept code, "
+                  "the earlier win did not reproduce")
     elif v["verdict"] == "faster":
         advice = (f"revert to your own best ({best_same_who[0]:.4f} ms, {best_same_who[1]}); "
                   "this row is faster than the baseline but not better than that")

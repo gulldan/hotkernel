@@ -48,6 +48,9 @@ target, then rerun the full workload with the candidate in place.
    `calibrate()` once per device (cached per GPU, driver, torch and power limit). `roofline()`
    uses the active CUDA device; look for the ridge point when both peaks are known.
 2. `bench(baseline, n=5)` to see the number to beat and its noise. Write it in your notes.
+   Call `roofline(flops=..., bytes=...)` with the `roofline_inputs` bench returned: if the
+   baseline mean is already within 10% of the floor in step 8, stop here and say so in your
+   notes. Neither stop rule in step 8 fires when nothing is ever kept.
    When `compare_hub` is available for a `silu_and_mul` or `rmsnorm` target, call `compare_hub(baseline)` before
    writing a candidate. Use the paired timings to choose a ready implementation and the warm
    traces to pick a follow-up check. If the Hub call reports an unavailable kernel or package,
@@ -75,10 +78,13 @@ target, then rerun the full workload with the candidate in place.
    `faster` AND the candidate mean beat the same author's earlier `faster` rows for this target,
    GPU model and power limit
    (`improved_on_best`). The verdict alone is relative to the baseline, so a slower variant of
-   a good kernel is still `faster`; `keep` is the signal. Keep the change only on `keep: true`;
-   otherwise restore the previous best in the candidate file before the next hypothesis.
+   a good kernel is still `faster`; `keep` is the signal. A `keep: true` counts only after
+   it reproduces: run `verify()` on the kept candidate twice more (and `record()` each) and
+   keep the change only if all three verdicts are `faster`. These re-runs are not new
+   hypotheses. Otherwise restore the previous best in the candidate file before the next
+   hypothesis.
 8. Go back to 6. Stop when three consecutive hypotheses come back `keep: false` (rows before
-   your first `keep: true`, such as the unchanged-candidate control, do not count), when the
+   your first reproduced `keep: true`, such as the unchanged-candidate control, do not count), when the
    best candidate mean is within 10% of `roofline(...).attainable_ms_measured`
    (`attainable_ms` if there is no calibration), or when the time budget
    is up. If your candidate autotunes, print the chosen config in its JSON line (for example

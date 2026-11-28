@@ -369,6 +369,16 @@ def test_record_separates_models_with_the_same_architecture(tmp_path):
     assert not rerun["keep"] and rerun["previous_best_candidate_ms"] == first["candidate"]["mean_ms"]
 
 
+def test_record_rerun_of_best_that_does_not_reproduce(tmp_path: Path) -> None:
+    record("t", _fake_verify("faster", 2.99), who="runner", cwd=str(tmp_path))
+    rerun = record("t", _fake_verify("inconclusive"), who="runner", cwd=str(tmp_path))
+    assert (rerun["keep"], rerun["equivalent_to_best"]) == (False, True)
+    assert "did not reproduce" in rerun["advice"]
+    wrong = record("t", _fake_verify("incorrect"), who="runner", cwd=str(tmp_path))
+    assert (wrong["equivalent_to_best"], wrong["advice"]) == (
+        False, "revert or fix the candidate; this row is not a win")
+
+
 def test_record_rejects_garbage() -> None:
     assert "error" in record("x", "not json")
     assert "error" in record("x", {"verdict": "faster"})
