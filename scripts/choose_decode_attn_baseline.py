@@ -28,16 +28,15 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from hotkernel import server
+from hotkernel import gpus, server
 
 BACKENDS = ("flash", "cudnn", "efficient", "math")
 PATH_USED = {
     "flash": "enable_gqa=True",
     "cudnn": "enable_gqa=True",
-    "efficient": "repeat_interleave KV x4 (enable_gqa=True is rejected for this shape)",
+    "efficient": "repeat_interleave KV x4",
     "math": "enable_gqa=True",
 }
-MEASURED_MEM_GBS = 1501.0  # best streaming kernel measured on this card under protocol 3
 
 PROBE = r"""
 import json, sys, warnings
@@ -63,8 +62,8 @@ for name, be in names.items():
         except Exception as e:  # noqa: BLE001
             row[mode] = "error: " + (str(e).splitlines() or [""])[0][:160]
     out[name] = row
-out["_env"] = {"gpu": torch.cuda.get_device_name(0),
-               "capability": list(torch.cuda.get_device_capability(0)),
+out["_env"] = {"gpu": torch.cuda.get_device_name(),
+               "capability": list(torch.cuda.get_device_capability()),
                "torch": torch.__version__, "cudnn": torch.backends.cudnn.version()}
 print("PROBE " + json.dumps(out))
 """
@@ -82,6 +81,8 @@ def probe(python: str) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=5)
+    ap.add_argument("--measured-mem-gbs", type=gpus.positive_rate,
+                    help="Streaming copy bandwidth measured on the current device, in GB/s.")
     ap.add_argument("--out", default=str(ROOT / "results" / "decode_attn"))
     a = ap.parse_args(argv)
 
@@ -121,7 +122,7 @@ def main(argv=None) -> int:
         raise SystemExit("no backend both runs and passes the fp32 reference check")
     chosen = min(ok, key=lambda be: ok[be]["mean_ms"])
     min_bytes = next((v["min_bytes"] for v in ok.values() if v.get("min_bytes")), None)
-    floor_ms = (min_bytes / (MEASURED_MEM_GBS * 1e9) * 1e3) if min_bytes else None
+    floor_ms = min_bytes / (a.measured_mem_gbs * 1e6) if min_bytes and a.measured_mem_gbs else None
 
     out_dir = pathlib.Path(a.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -138,7 +139,7 @@ def main(argv=None) -> int:
         "reason": (f"fastest mean over bench n={a.n} among backends that run on this GPU and "
                    "pass the fp32 reference check (bf16 default tolerances)"),
         "min_bytes": min_bytes,
-        "measured_mem_gbs": MEASURED_MEM_GBS,
+        "measured_mem_gbs": a.measured_mem_gbs,
         "floor_ms_at_measured_bandwidth": floor_ms,
         "chosen_pct_of_measured_bandwidth": (
             round(100 * floor_ms / ok[chosen]["mean_ms"], 1) if floor_ms else None),
@@ -174,7 +175,7 @@ def main(argv=None) -> int:
         f"Chosen baseline: **{chosen}** ({ok[chosen]['mean_ms']:.4f} ms mean), {choice['reason']}.",
     ]
     if floor_ms:
-        lines.append(f"Floor at the measured {MEASURED_MEM_GBS:.0f} GB/s for {min_bytes} B: "
+        lines.append(f"Floor at the measured {a.measured_mem_gbs:.0f} GB/s for {min_bytes} B: "
                      f"{floor_ms:.4f} ms; the chosen baseline is at "
                      f"{choice['chosen_pct_of_measured_bandwidth']}% of it.")
     for be in BACKENDS:

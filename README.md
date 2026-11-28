@@ -188,10 +188,11 @@ LLMs writing CUDA kernels have a credibility problem: the AI CUDA Engineer claim
 
 ## Platforms
 
-- **NVIDIA GPU required.** Reference card: RTX 5090 (sm_120). The roofline table covers 5090, 4090, 3090 and H100, each with its source; add yours in `src/hotkernel/gpus.py`.
+- **CUDA architecture.** PyTorch and Triton target the active CUDA device. `gpu_info()` reports its compute capability as an SM target, such as `sm_89` or `sm_121`. Profiling and timing work with devices outside the roofline table when the installed workload libraries support their architecture.
+- **Roofline estimates.** `roofline()` detects the device. For an offline calculation, pass `arch="sm_121"` and optionally the device's `peak_tflops` for the chosen dtype and its `mem_gbs`. The same SM can have different peaks on different GPU models. A local `measured_mem_gbs` and the byte count are enough for `memory_floor_ms_measured`. The baseline selection scripts accept that rate as `--measured-mem-gbs`. The workload's `ROOFLINE` dictionary accepts the same rates.
 - **WSL2 is the reference platform.** All nine tools are verified on an RTX 5090 under WSL2 Ubuntu 24.04, driver 617.42: `nsys` 2026.1.3 and `ncu` 2026.2.1 extracted into user space from NVIDIA's apt repo (no sudo), `cuobjdump` and `nvdisasm` straight from the Triton wheel (no CUDA toolkit needed). `ncu` needs the GPU performance-counter permission once (NVIDIA Control Panel, Developer settings). Versions, commands and raw outputs: [`docs/platform-matrix.md`](./docs/platform-matrix.md).
 - **Native Windows:** the server runs (pure Python). If your torch lives in WSL2, start the server through `wsl.exe`; the platform matrix has the exact `claude mcp add` line.
-- **Triton on RTX 50 series:** FlashAttention 2/3/4 do not run on sm_120, which is exactly why hand-tuned Triton kernels matter on these cards.
+- **Kernel backends.** The decode attention and int4 GEMV baseline selection scripts probe and time the implementations available for the chosen device, input shape and installed libraries.
 
 ## License
 

@@ -18,6 +18,8 @@ Fields:
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import asdict, dataclass
 
 
@@ -111,49 +113,77 @@ def lookup(name_or_key: str) -> GpuSpec | None:
     return SPECS.get(key)
 
 
-def roofline(spec: GpuSpec, flops: float | None = None, bytes_: float | None = None,
-             dtype: str = "bf16", measured_mem_gbs: float | None = None) -> dict:
-    """Return the ridge point and, if flops/bytes are given, where a kernel sits.
+def cuda_arch(value: str) -> str | None:
+    """Canonical CUDA target from a driver compute capability or an explicit SM target."""
+    value = value.strip().lower()
+    if re.fullmatch(r"[1-9]\d*\.\d", value):
+        return "sm_" + value.replace(".", "")
+    if re.fullmatch(r"sm_[1-9]\d+[af]?", value):
+        return value
+    return None
 
-    arithmetic intensity (AI) = flops / bytes. Below the ridge the kernel is memory bound,
-    above it compute bound. attainable = min(peak_compute, AI * bandwidth).
-    measured_mem_gbs: the bandwidth a streaming copy actually reaches on this card under the
-    repo's timer (examples/copy_calibration.py); GDDR parts stream at 80-90% of the spec sheet,
-    so the *_measured floors are the ones a kernel can get within 10% of.
-    """
-    peak = {"bf16": spec.bf16_tflops, "fp16": spec.bf16_tflops,
-            "fp8": spec.fp8_tflops, "fp32": spec.fp32_tflops}.get(dtype)
-    if peak is None:
-        raise ValueError(f"{spec.name} has no {dtype} tensor-core peak in the table")
-    ridge_ai = (peak * 1e12) / (spec.mem_gbs * 1e9)
-    out = {
-        "gpu": spec.name, "dtype": dtype,
-        "peak_tflops": peak, "mem_gbs": spec.mem_gbs,
-        "ridge_arithmetic_intensity_flop_per_byte": round(ridge_ai, 2),
-        "source": spec.source,
-    }
-    if flops is not None and bytes_ is not None and bytes_ > 0:
+
+def positive_rate(value: float | str) -> float:
+    rate = float(value)
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError("expected a positive finite rate")
+    return rate
+
+
+def roofline(spec: GpuSpec | None, flops: float | None = None, bytes_: float | None = None,
+             dtype: str = "bf16", measured_mem_gbs: float | None = None, *,
+             gpu: str | None = None, sm: str | None = None, peak_tflops: float | None = None,
+             mem_gbs: float | None = None) -> dict:
+    """Calculate each floor supported by this device's supplied or documented rates."""
+    if dtype not in ("bf16", "fp16", "fp8", "fp32"):
+        raise ValueError(f"unknown roofline dtype: {dtype}")
+    if spec and sm and sm.rstrip("af") != spec.sm:
+        raise ValueError(f"{spec.name} uses {spec.sm}, incompatible with {sm}")
+    out = {"gpu": spec.name if spec else gpu, "sm": sm or (spec.sm if spec else None), "dtype": dtype}
+    supplied = {k: positive_rate(v) for k, v in (("peak_tflops", peak_tflops), ("mem_gbs", mem_gbs))
+                if v is not None}
+    peak_tflops = supplied.get("peak_tflops")
+    mem_gbs = supplied.get("mem_gbs")
+    if spec:
+        if peak_tflops is None:
+            peak_tflops = {"bf16": spec.bf16_tflops, "fp16": spec.bf16_tflops,
+                           "fp8": spec.fp8_tflops, "fp32": spec.fp32_tflops}[dtype]
+            if peak_tflops is None:
+                raise ValueError(f"{spec.name} has no {dtype} tensor-core peak in the table")
+        if mem_gbs is None:
+            mem_gbs = spec.mem_gbs
+        if len(supplied) < 2:
+            out["source"] = spec.source
+    if supplied:
+        out["supplied_peaks"] = supplied
+    out.update(peak_tflops=peak_tflops, mem_gbs=mem_gbs)
+    if peak_tflops is None or mem_gbs is None:
+        out["missing_peaks"] = [key for key in ("peak_tflops", "mem_gbs") if out[key] is None]
+    else:
+        ridge = peak_tflops * 1e3 / mem_gbs
+        out["ridge_arithmetic_intensity_flop_per_byte"] = round(ridge, 2)
+
+    if flops is not None and (not math.isfinite(flops) or flops < 0):
+        raise ValueError("flops must be finite and nonnegative")
+    if bytes_ is not None and (not math.isfinite(bytes_) or bytes_ <= 0):
+        raise ValueError("bytes must be finite and positive")
+    if flops is not None and peak_tflops is not None:
+        out["compute_floor_ms"] = round(flops / (peak_tflops * 1e9), 5)
+    if bytes_ is not None and mem_gbs is not None:
+        out["memory_floor_ms"] = round(bytes_ / (mem_gbs * 1e6), 5)
+    if flops is not None and bytes_ is not None:
         ai = flops / bytes_
-        attainable_tflops = min(peak, ai * spec.mem_gbs / 1e3)
-        memory_floor_ms = bytes_ / (spec.mem_gbs * 1e9) * 1e3
-        compute_floor_ms = flops / (peak * 1e12) * 1e3
-        out.update({
-            "kernel_arithmetic_intensity": round(ai, 3),
-            "bound": "memory" if ai < ridge_ai else "compute",
-            "attainable_tflops": round(attainable_tflops, 2),
-            # What the loop actually compares against: the best possible time for this
-            # traffic and work on this card. Within 10% of it is the stop condition.
-            "memory_floor_ms": round(memory_floor_ms, 5),
-            "compute_floor_ms": round(compute_floor_ms, 5),
-            "attainable_ms": round(max(memory_floor_ms, compute_floor_ms), 5),
-        })
-        if measured_mem_gbs:
-            floor_measured = bytes_ / (measured_mem_gbs * 1e9) * 1e3
-            out.update({
-                "measured_mem_gbs": measured_mem_gbs,
-                "memory_floor_ms_measured": round(floor_measured, 5),
-                "attainable_ms_measured": round(max(floor_measured, compute_floor_ms), 5),
-                "measured_note": "floor from the bandwidth a streaming copy reaches under the "
-                                 "repo's timer; this is the number to be within 10% of",
-            })
+        out["kernel_arithmetic_intensity"] = round(ai, 3)
+        if peak_tflops is not None and mem_gbs is not None:
+            out["bound"] = "memory" if ai < ridge else "compute"
+            out["attainable_tflops"] = round(min(peak_tflops, ai * mem_gbs / 1e3), 2)
+            out["attainable_ms"] = max(out["compute_floor_ms"], out["memory_floor_ms"])
+    if measured_mem_gbs is not None:
+        out["measured_mem_gbs"] = positive_rate(measured_mem_gbs)
+        if bytes_ is not None:
+            floor = round(bytes_ / (out["measured_mem_gbs"] * 1e6), 5)
+            out["memory_floor_ms_measured"] = floor
+            if "compute_floor_ms" in out:
+                out["attainable_ms_measured"] = max(floor, out["compute_floor_ms"])
+            out["measured_note"] = "Memory floor from the streaming bandwidth measured on this device."
     return out

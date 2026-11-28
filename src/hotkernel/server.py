@@ -264,8 +264,8 @@ def gpu_info() -> dict:
         spec = gpus.lookup(name)
         gpus_out.append({
             "name": name, "driver": row[1].strip(), "memory_mib": _num(row[2]),
-            "power_limit_w": _num(row[3]),
-            "compute_cap": row[4].strip(), "max_sm_clock_mhz": _num(row[5]),
+            "power_limit_w": _num(row[3]), "compute_cap": row[4].strip(),
+            "sm": gpus.cuda_arch(row[4]), "max_sm_clock_mhz": _num(row[5]),
             "roofline_entry": spec.as_dict() if spec else None,
         })
     return {"gpus": gpus_out, "platform": sys.platform,
@@ -273,25 +273,51 @@ def gpu_info() -> dict:
             if Path("/proc/version").exists() else False}
 
 
+def _workload_device() -> dict:
+    cards = gpu_info().get("gpus", [])
+    masked = "CUDA_VISIBLE_DEVICES" in os.environ
+    if len(cards) == 1 and cards[0].get("sm") and not masked:
+        return cards[0]
+    # CUDA ordinals can be reordered by the driver and by CUDA_VISIBLE_DEVICES.
+    py, err = _python_or_error()
+    if not err:
+        probe = ("import json, torch; p = torch.cuda.get_device_properties(torch.cuda.current_device()); "
+                 "print(json.dumps({'name': p.name, 'sm': f'sm_{p.major}{p.minor}'}))")
+        run = _run([py, "-c", probe], timeout=30)
+        if run.get("returncode") == 0:
+            device = _last_json_line(run["stdout"])
+            if device and device.get("name") and device.get("sm"):
+                return device
+    if len(cards) == 1 and not masked:
+        return cards[0]
+    return {"error": "Cannot identify the active CUDA device. Pass arch='sm_...' or a GPU name."}
+
+
 @_tool
 def roofline(gpu: str = "", flops: float | None = None, bytes: float | None = None,
-             dtype: str = "bf16", measured_mem_gbs: float | None = None) -> dict:
-    """Roofline for a GPU (default: the first GPU in this machine). Pass the kernel's flops and
-    bytes moved (bench()/verify() return them as roofline_inputs) to get the bound, the
-    attainable TFLOPS and attainable_ms from the spec sheet. Pass measured_mem_gbs (the
-    bandwidth a streaming copy reaches on this card under the repo's timer, see
-    docs/platform-matrix.md; 1501 on the reference RTX 5090) to also get attainable_ms_measured,
-    the floor a kernel can realistically get within 10% of. dtype: bf16 | fp16 | fp8 | fp32."""
-    if not gpu:
-        info = gpu_info()
-        if "error" in info or not info["gpus"]:
-            return {"error": "could not detect GPU; pass gpu='rtx5090' etc.", "detail": info}
-        gpu = info["gpus"][0]["name"]
+             dtype: str = "bf16", measured_mem_gbs: float | None = None, arch: str = "",
+             peak_tflops: float | None = None, mem_gbs: float | None = None) -> dict:
+    """Estimate time from work and traffic on the active CUDA device. For offline estimates,
+    pass a GPU name or arch such as 'sm_89' or '12.1'. An SM identifies an instruction set;
+    device-specific peak_tflops (for dtype) and mem_gbs may be supplied when known.
+    measured_mem_gbs is streaming copy bandwidth measured on the device being evaluated."""
+    gpu_arch = gpus.cuda_arch(gpu)
+    sm = gpus.cuda_arch(arch) if arch else gpu_arch
+    if arch and sm is None:
+        return {"error": f"Invalid CUDA architecture {arch!r}. Use 'sm_89' or '8.9'."}
+    if gpu_arch:
+        if sm != gpu_arch:
+            return {"error": f"Conflicting CUDA architectures: {sm} and {gpu_arch}"}
+        gpu = ""
+    if not gpu and not sm:
+        device = _workload_device()
+        if "error" in device:
+            return device
+        gpu, sm = device["name"], device.get("sm")
     spec = gpus.lookup(gpu)
-    if spec is None:
-        return {"error": f"no roofline entry for '{gpu}'", "known": sorted(gpus.SPECS)}
     try:
-        return gpus.roofline(spec, flops, bytes, dtype, measured_mem_gbs=measured_mem_gbs)
+        return gpus.roofline(spec, flops, bytes, dtype, measured_mem_gbs, gpu=gpu or None,
+                             sm=sm, peak_tflops=peak_tflops, mem_gbs=mem_gbs)
     except ValueError as e:
         return {"error": str(e)}
 
@@ -761,15 +787,24 @@ def disasm(target: str, level: str = "sass", kernel: str = "", max_lines: int = 
 
 # --------------------------------------------------------------------------- verify / record
 
-def _nvidia_smi_state() -> dict:
+def _nvidia_smi_state(gpu: str | None = None, gpu_uuid: str | None = None) -> dict:
     """What a LEADERBOARD row has to cite: card, driver, power limit, and the clock/temperature
     at the moment of the measurement."""
-    q = "name,driver_version,power.limit,clocks.sm,temperature.gpu"
+    q = "name,driver_version,power.limit,clocks.sm,temperature.gpu,uuid,compute_cap"
     r = _run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], timeout=30)
+    unknown = {"gpu": gpu, "driver": None, "power_limit_w": None}
     if "error" in r or r["returncode"] != 0:
-        return {"gpu": None, "driver": None, "power_limit_w": None}
-    row = [c.strip() for c in next(csv.reader(io.StringIO(r["stdout"].strip())), [])] + [""] * 5
-    return {"gpu": row[0] or None, "driver": row[1] or None, "power_limit_w": _num(row[2]),
+        return unknown
+    rows = [[c.strip() for c in row] for row in csv.reader(io.StringIO(r["stdout"])) if len(row) >= 7]
+    if gpu_uuid:
+        wanted = gpu_uuid.lower().removeprefix("gpu-")
+        rows = [row for row in rows if row[5].lower().removeprefix("gpu-") == wanted]
+    elif gpu:
+        rows = [row for row in rows if row[0] == gpu]
+    if len(rows) != 1:
+        return unknown
+    row = rows[0]
+    return {"gpu": row[0], "sm": gpus.cuda_arch(row[6]), "driver": row[1], "power_limit_w": _num(row[2]),
             "sm_clock_mhz": _num(row[3]), "temperature_c": _num(row[4])}
 
 
@@ -809,7 +844,7 @@ def _decide(b: list[float], c: list[float], b_ok: list[bool], c_ok: list[bool],
                    reason="baseline and candidate disagree on " + ", ".join(mismatch)
                           + "; a candidate must hand its function to the baseline's run() and keep "
                             "its target, shapes, rotation, derived inputs, dtype, iters, seed, "
-                            "tolerances, reference and timing")
+                            "tolerances, reference and timing, on the same GPU")
         return out
     if not all(b_ok):
         out.update(verdict="invalid", speedup=None,
@@ -846,7 +881,7 @@ def verify(candidate: str, baseline: str, n: int = 7, warmup: int = 2,
     'faster' or 'slower' when |mean_b - mean_c| > 2*sqrt(std_b^2/n + std_c^2/n),
     'inconclusive' otherwise, 'incorrect' if the candidate printed ok=false in any run (then no
     speedup is reported), 'invalid' if the two scripts disagree on target, shape(s), rotation,
-    derive/inputs, dtype, iters, seed, rtol/atol, reference or protocol/timing, or the
+    derive/inputs, dtype, iters, seed, rtol/atol, reference, protocol/timing or GPU, or the
     baseline fails its own check. Needs n >= 2. Also records gpu, driver, power limit, timestamp
     and the exact commands. Pass the result to record()."""
     if n < 2 or warmup < 0:
@@ -882,6 +917,8 @@ def verify(candidate: str, baseline: str, n: int = 7, warmup: int = 2,
     mismatch = [k for k in ("shape", "dtype", "iters", "seed", "protocol", "timing", "target",
                             "shapes", "rotate", "rtol", "atol", "reference", "derive", "inputs")
                 if k in b_json and b_json.get(k) != c_json.get(k)]
+    mismatch.extend(k for k in ("gpu", "sm", "gpu_uuid")
+                    if k in b_json and k in c_json and b_json[k] != c_json[k])
     out = _decide(b_ms, c_ms, b_ok, c_ok, mismatch)
     out.update({
         "n": n, "warmup": warmup, "order": "interleaved baseline/candidate",
@@ -899,7 +936,8 @@ def verify(candidate: str, baseline: str, n: int = 7, warmup: int = 2,
         "note": "speedup = this call's baseline mean / candidate mean and moves with the "
                 "baseline's run-to-run noise (a few %); to rank hypotheses against each other "
                 "compare candidate mean_ms, which is what record() uses for keep",
-        **_nvidia_smi_state(),
+        **_nvidia_smi_state(b_json.get("gpu"), b_json.get("gpu_uuid")),
+        **{k: b_json[k] for k in ("sm", "gpu_uuid") if k in b_json},
     })
     return out
 
@@ -976,27 +1014,33 @@ def compare_hub(baseline: str, operation: str | None = None, n: int = 5, warmup:
     }
 
 
-def _model_roofline(device: str, flops_per_call: int, assumptions: dict) -> dict:
+def _model_roofline(device: str, flops_per_call: int, assumptions: dict, sm: str | None = None) -> dict:
     spec = gpus.lookup(device)
-    if not spec:
-        return {"error": f"No roofline entry for {device}"}
-    result = {"device_peaks": spec.as_dict(), "estimated_flops_for_profiled_ops": flops_per_call}
+    result = {"device_peaks": spec.as_dict() if spec else None, "sm": sm or (spec.sm if spec else None),
+              "estimated_flops_for_profiled_ops": flops_per_call}
     if not isinstance(assumptions, dict):
         return {**result, "error": "ROOFLINE must be a dict"}
     dtype = assumptions.get("dtype")
     if not dtype:
         return result
     try:
-        peak = gpus.roofline(spec, dtype=dtype)["peak_tflops"]
-        if flops_per_call > 0:
-            result["compute_floor_for_profiled_ops_ms"] = round(flops_per_call / (peak * 1e9), 6)
-        result["dtype_assumed"] = dtype
+        flops, min_bytes = None, None
         if "flops" in assumptions or "bytes" in assumptions:
             flops = float(assumptions.get("flops", -1))
             min_bytes = float(assumptions.get("bytes", 0))
             if not (math.isfinite(flops) and flops >= 0 and math.isfinite(min_bytes) and min_bytes > 0):
                 raise ValueError("ROOFLINE requires both nonnegative flops and positive bytes")
-            result["declared_workload"] = gpus.roofline(spec, flops, min_bytes, dtype)
+        estimate = gpus.roofline(spec, flops, min_bytes, dtype, assumptions.get("measured_mem_gbs"),
+                                 gpu=device, sm=sm, peak_tflops=assumptions.get("peak_tflops"),
+                                 mem_gbs=assumptions.get("mem_gbs"))
+        result["dtype_assumed"] = dtype
+        if "missing_peaks" in estimate:
+            result["missing_peaks"] = estimate["missing_peaks"]
+        if estimate["peak_tflops"] is not None and flops_per_call > 0:
+            result["compute_floor_for_profiled_ops_ms"] = round(
+                flops_per_call / (estimate["peak_tflops"] * 1e9), 6)
+        if min_bytes is not None:
+            result["declared_workload"] = estimate
     except (ValueError, TypeError) as error:
         result["error"] = str(error)
     return result
@@ -1047,7 +1091,7 @@ def analyze_model(script: str, n: int = 20, top: int = 10, try_compile: bool = F
     }
     report["roofline"] = _model_roofline(
         report["device"]["name"], trace["estimated_flops_per_call"],
-        report.pop("roofline_assumptions"),
+        report.pop("roofline_assumptions"), report["device"].get("sm"),
     )
     report["hub_candidates"] = _model_hub_candidates(set(trace.pop("aten_ops")))
     checks = []
@@ -1195,7 +1239,8 @@ def record(target: str, verify_result: dict | str, note: str = "", who: str = ""
     # The verdict is relative to the baseline, so once a good candidate exists every later
     # variant is still 'faster'. `keep` therefore compares the candidate mean with the best
     # earlier 'faster' row that has the same `who` (the agent's own rows in this run; the
-    # prompt puts the run id in `who`). The all-time best for the target is reported too, but
+    # prompt puts the run id in `who`). All comparisons use the same card model and power limit.
+    # The all-time best for this target and device is reported too, but
     # its code may belong to another run, so it never drives the advice.
     best_same_who: tuple[float, str] | None = None
     best_all: tuple[float, str] | None = None
@@ -1203,7 +1248,12 @@ def record(target: str, verify_result: dict | str, note: str = "", who: str = ""
         d = _read_record(p)
         if not d or d["verify"].get("verdict") != "faster":
             continue
-        c_ms, rel = d["verify"]["candidate"]["mean_ms"], p.relative_to(base).as_posix()
+        previous = d["verify"]
+        if any(previous.get(key) != v.get(key) for key in ("gpu", "power_limit_w")):
+            continue
+        if previous.get("sm") and v.get("sm") and previous["sm"] != v["sm"]:
+            continue
+        c_ms, rel = previous["candidate"]["mean_ms"], p.relative_to(base).as_posix()
         if best_all is None or c_ms < best_all[0]:
             best_all = (c_ms, rel)
         if d.get("who") == who and (best_same_who is None or c_ms < best_same_who[0]):
@@ -1237,11 +1287,11 @@ def record(target: str, verify_result: dict | str, note: str = "", who: str = ""
             "equivalent_to_best": equivalent,
             "previous_best_candidate_ms": best_same_who[0] if best_same_who else None,
             "previous_best_log": best_same_who[1] if best_same_who else None,
-            "previous_best_scope": "rows with the same `who` (your own earlier rows)",
+            "previous_best_scope": "rows with the same author, GPU model and power limit",
             "all_time_best_candidate_ms": best_all[0] if best_all else None,
             "all_time_best_log": best_all[1] if best_all else None,
-            "all_time_best_note": "may come from another run or author; its code is in that "
-                                  "log's candidate command, not necessarily in your file",
+            "all_time_best_note": "For this GPU model and power limit. The log identifies the candidate "
+                                  "command and may belong to another run.",
             "advice": advice, **counts}
 
 
