@@ -128,8 +128,8 @@ def _python_or_error() -> tuple[str | None, dict | None]:
 
 
 def _python() -> str:
-    """Best guess for places that only need an interpreter path (Triton's bundled cuobjdump,
-    profile commands); tools that run a target use _python_or_error() and fail loudly."""
+    """Best guess for places that only need an interpreter path (Triton's bundled cuobjdump);
+    tools that run a target use _python_or_error() and fail loudly."""
     py, _ = _python_or_error()
     return py or sys.executable
 
@@ -301,36 +301,27 @@ def bench(script: str, n: int = 5, args: list[str] | None = None, cwd: str | Non
           timeout: int = _DEFAULT_TIMEOUT, warmup: int = 1) -> dict:
     """Run a Python script n times in the user's interpreter and aggregate its timing.
     Contract: the script prints one JSON line to stdout containing at least {"ms": <float>}
-    and optionally {"ok": <bool>} for a correctness check. Returns mean/std/min over the n
-    timed runs plus every raw sample, so a LEADERBOARD row can cite n and seed."""
+    and optionally {"ok": <bool>} for a correctness check. A run that prints ok=false counts as
+    a sample (all_ok is then false); a run without the JSON line is an error. Returns mean/sample
+    std/min over the n timed runs plus every raw sample, so a LEADERBOARD row can cite n and seed."""
+    if n < 1 or warmup < 0:
+        return {"error": "Use n >= 1 and warmup >= 0"}
     py, err = _python_or_error()
     if err:
         return err
     cmd = [py, script, *(args or [])]
-    samples: list[float] = []
-    oks: list[bool] = []
-    raw: list[dict] = []
+    runs = []
     for i in range(warmup + n):
-        r = _run(cmd, cwd=cwd, timeout=timeout)
+        r = _run_target(cmd, cwd, timeout)
         if "error" in r:
-            return r
-        if r["returncode"] != 0:
-            return {"error": f"script failed on run {i}", "detail": r}
-        j = _last_json_line(r["stdout"])
-        if not j or "ms" not in j:
-            return {"error": "script did not print a JSON line with an 'ms' field",
-                    "stdout_tail": r["stdout"][-2000:]}
-        if i < warmup:
-            continue
-        samples.append(float(j["ms"]))
-        oks.append(bool(j.get("ok", True)))
-        raw.append(j)
+            return {"error": f"script failed on run {i}: {r['error']}", "cmd": cmd,
+                    "detail": {k: v for k, v in r.items() if k != "error"}}
+        if i >= warmup:
+            runs.append(r)
+    raw = [r["json"] for r in runs]
     return {
-        "cmd": cmd, "n": n, "warmup": warmup,
-        "mean_ms": round(statistics.fmean(samples), 4),
-        "std_ms": round(statistics.pstdev(samples), 4) if n > 1 else 0.0,
-        "min_ms": round(min(samples), 4), "max_ms": round(max(samples), 4),
-        "all_ok": all(oks), "samples": raw,
+        "cmd": cmd, "warmup": warmup, **_stats([r["ms"] for r in runs]),
+        "all_ok": all(r["ok"] for r in runs), "samples": raw,
         "roofline_inputs": {k: raw[0].get(k) for k in ("min_bytes", "flops") if k in raw[0]},
     }
 
@@ -399,7 +390,10 @@ def profile(cmd: list[str], tool: str = "nsys", out_dir: str = "results/profiles
     # absolute so the agent can pass them straight to top_kernels() or read them.
     cwd, out_dir = _local_path(cwd), _local_path(out_dir) or out_dir
     if cmd and cmd[0] in ("python", "python3", "py"):
-        cmd = [_python(), *cmd[1:]]  # the interpreter that has the user's torch, not PATH's
+        py, err = _python_or_error()  # the interpreter that has the user's torch, not PATH's
+        if err:
+            return err
+        cmd = [py, *cmd[1:]]
     base = Path(cwd) if cwd else Path.cwd()
     out = Path(out_dir) if Path(out_dir).is_absolute() else base / out_dir
     out = out.resolve()
@@ -813,7 +807,9 @@ def _decide(b: list[float], c: list[float], b_ok: list[bool], c_ok: list[bool],
     if mismatch:
         out.update(verdict="invalid", speedup=None,
                    reason="baseline and candidate disagree on " + ", ".join(mismatch)
-                          + "; a candidate must keep the baseline's shape, dtype, iters and seed")
+                          + "; a candidate must hand its function to the baseline's run() and keep "
+                            "its target, shapes, rotation, derived inputs, dtype, iters, seed, "
+                            "tolerances, reference and timing")
         return out
     if not all(b_ok):
         out.update(verdict="invalid", speedup=None,
@@ -849,9 +845,12 @@ def verify(candidate: str, baseline: str, n: int = 7, warmup: int = 2,
     discards the warmup pairs, and returns mean/std/min for both plus a verdict:
     'faster' or 'slower' when |mean_b - mean_c| > 2*sqrt(std_b^2/n + std_c^2/n),
     'inconclusive' otherwise, 'incorrect' if the candidate printed ok=false in any run (then no
-    speedup is reported), 'invalid' if the two scripts disagree on shape/dtype/iters/seed or the
-    baseline fails its own check. Also records gpu, driver, power limit, timestamp and the exact
-    commands. Pass the result to record()."""
+    speedup is reported), 'invalid' if the two scripts disagree on target, shape(s), rotation,
+    derive/inputs, dtype, iters, seed, rtol/atol, reference or protocol/timing, or the
+    baseline fails its own check. Needs n >= 2. Also records gpu, driver, power limit, timestamp
+    and the exact commands. Pass the result to record()."""
+    if n < 2 or warmup < 0:
+        return {"error": "Use n >= 2 and warmup >= 0"}
     py, err = _python_or_error()
     if err:
         return err
@@ -877,10 +876,11 @@ def verify(candidate: str, baseline: str, n: int = 7, warmup: int = 2,
             else:
                 c_ms.append(r["ms"]); c_ok.append(r["ok"]); c_json = c_json or r["json"]
     assert b_json is not None and c_json is not None
-    # The candidate must measure the same thing the same way: shape, dtype, iteration count,
-    # seed, and the timing protocol (a candidate timed under an older protocol is not
-    # comparable, whatever its number says).
-    mismatch = [k for k in ("shape", "dtype", "iters", "seed", "protocol", "timing")
+    # The candidate must measure the same thing the same way: same inputs, iteration count,
+    # seed, correctness bar, and timing protocol (a candidate timed under an older protocol, or
+    # checked with looser tolerances, is not comparable, whatever its number says).
+    mismatch = [k for k in ("shape", "dtype", "iters", "seed", "protocol", "timing", "target",
+                            "shapes", "rotate", "rtol", "atol", "reference", "derive", "inputs")
                 if k in b_json and b_json.get(k) != c_json.get(k)]
     out = _decide(b_ms, c_ms, b_ok, c_ok, mismatch)
     out.update({

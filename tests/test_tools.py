@@ -10,11 +10,12 @@ from __future__ import annotations
 import ast
 import glob
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
-from hotkernel import gpus
+from hotkernel import gpus, server
 from hotkernel.server import _decide, _last_json_line, _short_kernel_name, record, top_kernels
 
 REPO = Path(__file__).resolve().parents[1]
@@ -195,6 +196,27 @@ def test_decide_invalid_on_contract_mismatch_or_bad_baseline() -> None:
     c = [0.01] * 7
     assert _decide(B, c, [True] * 7, [True] * 7, ["shape"])["verdict"] == "invalid"
     assert _decide(B, c, [False] + [True] * 6, [True] * 7, [])["verdict"] == "invalid"
+
+
+def _contract_script(path: Path, ok: bool = True, **line) -> str:
+    line = {"ms": 1.0, "ok": ok, "shape": [4], "dtype": "bf16", "iters": 5, "seed": 0,
+            "rtol": 0.02, "atol": 0.02, **line}
+    path.write_text(f"import json, sys\nprint(json.dumps({line!r}))\nsys.exit({int(not ok)})\n")
+    return str(path)
+
+
+def test_verify_and_bench_on_stub_scripts(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    base = _contract_script(tmp_path / "base.py")
+    loose = _contract_script(tmp_path / "loose.py", rtol=0.5)
+    v = server.verify(loose, base, n=2, warmup=0)
+    assert v["verdict"] == "invalid" and v["contract_mismatch"] == ["rtol"]
+    one = server.verify(base, base, n=1)
+    assert "error" in one and "verdict" not in one
+    b = server.bench(_contract_script(tmp_path / "wrong.py", ok=False), n=2, warmup=0)
+    assert "error" not in b, b
+    assert b["all_ok"] is False and b["mean_ms"] == 1.0 and len(b["samples"]) == 2
+    assert "error" in server.bench(base, n=0)
 
 
 def _fake_verify(verdict: str, speedup: float | None = None) -> dict:
@@ -399,7 +421,7 @@ def test_new_target_tool_passes_derive_through(tmp_path: Path) -> None:
     assert "def q_candidate(x, codes):" in Path(r["files"]["candidate"]).read_text(encoding="utf-8")
 
 
-def test_python_or_error_treats_placeholder_as_unset(monkeypatch) -> None:
+def test_python_or_error_treats_placeholder_as_unset(monkeypatch, tmp_path: Path) -> None:
     import hotkernel.server as srv
     monkeypatch.setenv("HOTKERNEL_PYTHON", "/some/venv/bin/python")
     assert srv._python_or_error() == ("/some/venv/bin/python", None)
@@ -409,6 +431,8 @@ def test_python_or_error_treats_placeholder_as_unset(monkeypatch) -> None:
         py, err = srv._python_or_error()
         assert py is None and "HOTKERNEL_PYTHON is not set" in err["error"]
         assert "claude plugin configure" in err["error"]
+    monkeypatch.delenv("HOTKERNEL_PYTHON")
+    assert srv.profile(["python", "x.py"], cwd=str(tmp_path)) == err
 
 
 def test_nsys_memory_transfers(tmp_path):
