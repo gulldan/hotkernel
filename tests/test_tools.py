@@ -307,10 +307,84 @@ def test_lookup_aliases_and_unknown() -> None:
     assert h100 is not None
     assert h100.sm == "sm_90"
     assert rtx3090 is not None
-    assert rtx3090.fp8_tflops is None
+    assert rtx3090.peak("fp8") is None
     assert gpus.lookup("some other card") is None
     with pytest.raises(ValueError, match="fp8"):
         gpus.roofline(gpus.lookup("3090"), dtype="fp8")
+    with pytest.raises(ValueError, match="sm_90 has no int4"):
+        gpus.roofline(h100, dtype="int4")
+    with pytest.raises(ValueError, match="unknown roofline dtype"):
+        gpus.roofline(rtx4090, dtype="fp12")
+
+
+def test_tensor_types_follow_the_ptx_isa() -> None:
+    ada, hopper, b300, gb10 = (
+        gpus.tensor_types(s) for s in ("sm_89", "sm_90a", "sm_103a", "sm_121")
+    )
+    assert ada is not None
+    assert hopper is not None
+    assert b300 is not None
+    assert gb10 is not None
+    assert list(ada) == ["tf32", "fp16", "bf16", "fp8", "int8", "int4"]
+    assert ada["fp8"] == ("fp16", "fp32")
+    assert hopper["fp64"] == ("fp64",)
+    assert "int4" not in hopper
+    assert {"int8", "fp64"}.isdisjoint(b300)
+    assert b300["nvfp4"] == ("fp32",)
+    assert {"mxfp8", "fp6", "nvfp4", "mxfp4", "int8"} <= set(gb10)
+    assert gpus.tensor_types("sm_70") is None
+    assert gpus.tensor_types(None) is None
+    for spec in gpus.SPECS.values():
+        assert set(spec.tensor_tflops) <= set(gpus.tensor_types(spec.sm) or ())
+
+
+@pytest.mark.parametrize("dtype", sorted(gpus.BITS))
+def test_roofline_takes_every_type(dtype: str) -> None:
+    r = gpus.roofline(None, 1e9, 1e6, dtype, peak_tflops=10, mem_gbs=100)
+    assert (r["dtype"], r["attainable_ms"]) == (dtype, 0.1)
+    assert "precisions" not in r
+
+
+def test_precisions_scale_traffic_by_bits_and_block_scales() -> None:
+    flops, traffic = 2 * 8192**3, 3 * 8192 * 8192 * 2
+    r = gpus.roofline(gpus.lookup("rtx5090"), flops, traffic, "bf16")
+    rows = r["precisions"]["types"]
+    assert list(rows) == [
+        *("fp32", "tf32", "fp16", "bf16", "fp8", "mxfp8", "fp6", "mxfp6", "nvfp4", "mxfp4"),
+        "int8",
+    ]
+    bf16 = rows["bf16"]
+    assert (bf16["memory_floor_ms"], bf16["attainable_ms"]) == (
+        r["memory_floor_ms"],
+        r["attainable_ms"],
+    )
+    for name, bits in (("nvfp4", 4.5), ("mxfp4", 4.25), ("mxfp8", 8.25), ("fp6", 6), ("fp32", 32)):
+        assert rows[name]["bits"] == bits
+        assert rows[name]["memory_floor_ms"] == pytest.approx(
+            traffic * bits / 16 / 1792e6, abs=1e-5
+        )
+    assert rows["nvfp4"]["compute_floor_ms"] == pytest.approx(flops / 1676e9, abs=1e-5)
+    assert rows["nvfp4"]["attainable_ms"] < rows["fp8"]["attainable_ms"] < bf16["attainable_ms"]
+    assert (rows["fp6"]["peak_tflops"], rows["fp6"]["source"]) == (None, None)
+    assert "attainable_ms" not in rows["fp6"]
+    assert rows["fp16"]["spec_by_accumulate"] == {"fp32": 209.5, "fp16": 419.0}
+    assert "spec_by_accumulate" not in rows["fp32"]
+    assert "relative to bf16 (16)" in r["precisions"]["assumption"]
+
+
+def test_precisions_take_manual_then_measured_then_spec() -> None:
+    measured = {"mem_gbs": 900.0, "bf16_tflops": 160.0, "fp8_tflops": 320.0}
+    r = gpus.roofline(gpus.lookup("rtx4090"), 1e12, 1e8, "fp8", peak_tflops=300, measured=measured)
+    precisions = r["precisions"]
+    rows = precisions["types"]
+    assert (r["peak_tflops"], r["peak_tflops_measured"]) == (300, 320.0)
+    assert (rows["fp8"]["peak_tflops"], rows["fp8"]["source"]) == (300, "manual")
+    assert (rows["bf16"]["peak_tflops"], rows["bf16"]["source"]) == (160.0, "measured")
+    assert rows["fp8"]["spec_by_accumulate"] == {"fp32": 330.3, "fp16": 660.6}
+    assert (rows["int4"]["peak_tflops"], rows["int4"]["source"]) == (1321.2, "spec")
+    assert (precisions["mem_gbs"], precisions["mem_source"]) == (900.0, "measured")
+    assert rows["bf16"]["memory_floor_ms"] == pytest.approx(2e8 / 900e6, abs=1e-5)
+    assert rows["int4"]["memory_floor_ms"] == pytest.approx(0.5e8 / 900e6, abs=1e-5)
 
 
 def test_unlisted_device_uses_driver_architecture(monkeypatch: pytest.MonkeyPatch) -> None:

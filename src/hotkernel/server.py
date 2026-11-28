@@ -324,7 +324,8 @@ def gpu_info() -> dict[str, Any]:
 
     nvidia-smi gives name, driver, memory, power limit, compute capability (as an SM target)
     and max SM clock. The driver adds the SM count, clocks, bus width and L2, and the bandwidth
-    and FP32 peaks that follow from them. Known cards also get their roofline table entry.
+    and FP32 peaks that follow from them. tensor_types lists the types the SM's tensor cores
+    take, each with its accumulate types. Known cards also get their roofline table entry.
     """
     q = "name,driver_version,memory.total,power.limit,compute_cap,clocks.max.sm,uuid"
     r = _run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"])
@@ -351,6 +352,7 @@ def gpu_info() -> dict[str, Any]:
                 "uuid": uuid,
                 **{k: v for k, v in fact.items() if k != "uuid"},
                 "derived_peaks": gpus.derived_peaks({**fact, "sm": sm}) if fact else None,
+                "tensor_types": gpus.tensor_types(sm),
                 "roofline_entry": spec.as_dict() if spec else None,
             }
         )
@@ -394,6 +396,10 @@ _TORCH_VERSION = (
     "text = (pathlib.Path(spec.origin).parent / 'version.py').read_text(); "
     "print(re.search(r\"__version__ = '([^']+)'\", text)[1])"
 )
+
+
+# Raised whenever calibrate() measures something an older cache lacks, so it measures again.
+_CALIBRATION_FORMAT = 2
 
 
 def _calibration_file(row: dict[str, Any], py: str) -> Path | None:
@@ -442,8 +448,11 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     bandwidth and GEMM TFLOPS give attainable_ms_measured, the floor a kernel can realistically
     get within 10% of; measured_mem_gbs overrides the measured bandwidth. `sources` says where
     each number came from. For offline estimates pass a GPU name or arch such as 'sm_89' or
-    '12.1'; an SM identifies an instruction set, not a model's peaks. dtype: bf16 | fp16 | fp8
-    | fp32.
+    '12.1'; an SM identifies an instruction set, not a model's peaks. dtype: fp64 | fp32 | tf32
+    | fp16 | bf16 | fp8 | mxfp8 | fp6 | mxfp6 | nvfp4 | mxfp4 | int8 | int4. `precisions` gives
+    every type the device runs, with its peak, its source and, for the given flops and bytes,
+    the floors and attainable_ms the same work would have in it (traffic scaled by element
+    width, block scales included): what lowering the precision could win.
     """
     gpu_arch = gpus.cuda_arch(gpu)
     sm = gpus.cuda_arch(arch) if arch else gpu_arch
@@ -485,9 +494,12 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
 def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- each early return is an error
     """Measure what this card reaches under the repo's timer and cache it for roofline().
 
-    Times a streaming device copy and a large GEMM in bf16, fp16, fp32 (TF32 off) and fp8
-    (sm_89 and newer) on the active CUDA device in HOTKERNEL_PYTHON. A cached result for the
-    same GPU, driver, torch version and power limit is returned unless force=True.
+    Times a streaming device copy and a large GEMM in every type torch runs on the active CUDA
+    device in HOTKERNEL_PYTHON: fp64, fp32 (TF32 off), tf32, fp16, bf16, int8, fp8, and the
+    block-scaled mxfp8, nvfp4 and mxfp4. Each low-precision result is checked against the fp32
+    product of its exact inputs before its rate counts; a type this torch or GPU cannot run is
+    reported as unsupported with the reason. A cached result for the same GPU, driver, torch
+    version and power limit is returned unless force=True or it predates these types.
     """
     py = _python_or_error()
     if isinstance(py, dict):
@@ -500,14 +512,16 @@ def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- eac
     path = _calibration_file(row, py)
     if path is None:
         return {"error": f"{py} cannot report its torch version. " + _PYTHON_HELP}
-    if path.is_file() and not force:
-        return {**json.loads(path.read_text()), "cached": True, "calibration_file": str(path)}
+    cached = json.loads(path.read_text()) if path.is_file() and not force else {}
+    if cached.get("format") == _CALIBRATION_FORMAT:
+        return {**cached, "cached": True, "calibration_file": str(path)}
     result = _run_torch_worker(
         "calibrate", str(_CONTRACT), 0, args=None, cwd=None, timeout=_DEFAULT_TIMEOUT
     )
     if "error" in result:
         return result
     result.update(
+        format=_CALIBRATION_FORMAT,
         driver=row["driver"],
         power_limit_w=row["power_limit_w"],
         measured_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
