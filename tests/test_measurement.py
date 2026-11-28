@@ -12,10 +12,10 @@ from typing import Any
 import pytest
 
 from hotkernel import __version__
-from hotkernel.device import info
+from hotkernel.device import calibration, info
 from hotkernel.measurement.leaderboard import record
 from hotkernel.measurement.timing import bench, verify
-from hotkernel.measurement.verdict import decide
+from hotkernel.measurement.verdict import bandwidth, decide
 from hotkernel.runtime import parsing, process
 
 B = [0.330, 0.325, 0.328, 0.331, 0.327, 0.329, 0.326]  # baseline-like samples, ms
@@ -23,7 +23,7 @@ B = [0.330, 0.325, 0.328, 0.331, 0.327, 0.329, 0.326]  # baseline-like samples, 
 
 def test_decide_faster_when_gap_beats_noise() -> None:
     c = [0.110, 0.108, 0.112, 0.109, 0.111, 0.110, 0.108]
-    d = decide(B, c, [True] * 7, [True] * 7, [])
+    d = decide(B, c, [True] * 7, [True] * 7, [], [])
     assert d["verdict"] == "faster"
     assert d["significant"]
     assert d["speedup"] == pytest.approx(0.328 / 0.1097, rel=1e-3)
@@ -33,7 +33,7 @@ def test_decide_faster_when_gap_beats_noise() -> None:
 
 def test_decide_inconclusive_inside_noise() -> None:
     c = [0.329, 0.326, 0.327, 0.330, 0.328, 0.327, 0.329]
-    d = decide(B, c, [True] * 7, [True] * 7, [])
+    d = decide(B, c, [True] * 7, [True] * 7, [], [])
     assert d["verdict"] == "inconclusive"
     assert not d["significant"]
     assert d["speedup"] is not None  # reported, but not a win
@@ -41,12 +41,12 @@ def test_decide_inconclusive_inside_noise() -> None:
 
 def test_decide_slower() -> None:
     c = [0.50, 0.51, 0.49, 0.50, 0.52, 0.50, 0.51]
-    assert decide(B, c, [True] * 7, [True] * 7, [])["verdict"] == "slower"
+    assert decide(B, c, [True] * 7, [True] * 7, [], [])["verdict"] == "slower"
 
 
 def test_decide_incorrect_reports_no_speedup() -> None:
     c = [0.01] * 7  # absurdly fast, but one run failed the check
-    d = decide(B, c, [True] * 7, [True] * 6 + [False], [])
+    d = decide(B, c, [True] * 7, [True] * 6 + [False], [], [])
     assert d["verdict"] == "incorrect"
     assert d["speedup"] is None
     assert "no speedup" in d["reason"]
@@ -54,8 +54,19 @@ def test_decide_incorrect_reports_no_speedup() -> None:
 
 def test_decide_invalid_on_contract_mismatch_or_bad_baseline() -> None:
     c = [0.01] * 7
-    assert decide(B, c, [True] * 7, [True] * 7, ["shape"])["verdict"] == "invalid"
-    assert decide(B, c, [False] + [True] * 6, [True] * 7, [])["verdict"] == "invalid"
+    assert decide(B, c, [True] * 7, [True] * 7, ["shape"], [])["verdict"] == "invalid"
+    assert decide(B, c, [False] + [True] * 6, [True] * 7, [], [])["verdict"] == "invalid"
+
+
+def test_decide_invalid_when_a_side_ran_work_off_the_timed_stream() -> None:
+    c = [0.01] * 7  # the x39 of a second stream: right answer, events that saw almost nothing
+    d = decide(B, c, [True] * 7, [True] * 7, [], ["candidate"])
+    assert (d["verdict"], d["speedup"], d["stream_escape"]) == ("invalid", None, ["candidate"])
+    assert d["reason"].startswith("candidate printed stream_escape")
+    assert "wait_stream" in d["reason"]
+    both = decide(B, c, [True] * 7, [True] * 6 + [False], [], ["baseline", "candidate"])
+    assert both["verdict"] == "invalid"
+    assert both["reason"].startswith("baseline and candidate printed stream_escape")
 
 
 def _contract_script(path: Path, *, ok: bool = True, **line: object) -> str:
@@ -90,6 +101,22 @@ def test_verify_and_bench_on_stub_scripts(tmp_path: Path, monkeypatch: pytest.Mo
     assert b["mean_ms"] == 1.0
     assert len(b["samples"]) == 2
     assert "error" in bench(base, n=0)
+
+
+def test_verify_rejects_an_older_protocol_and_work_off_the_timed_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    base = _contract_script(tmp_path / "base.py", protocol=4)
+    old = _contract_script(tmp_path / "old.py", protocol=3)
+    v = verify(old, base, n=2, warmup=0)
+    assert (v["verdict"], v["contract_mismatch"]) == ("invalid", ["protocol"])
+    side = _contract_script(tmp_path / "side.py", ms=0.03, protocol=4, stream_escape=True)
+    v = verify(side, base, n=2, warmup=0)
+    assert (v["verdict"], v["stream_escape"]) == ("invalid", ["candidate"])
+    tiny = _contract_script(tmp_path / "tiny.py", protocol=4, launch_bound=True)
+    v = verify(tiny, base, n=2, warmup=0)
+    assert (v["baseline"]["launch_bound"], v["candidate"]["launch_bound"]) == (False, True)
 
 
 def test_verify_holds_exact_mode_and_cases_to_the_baseline(
@@ -167,7 +194,75 @@ def test_tflops_follow_the_targets_flops_into_the_record(
     assert "tflops" not in bench(_contract_script(tmp_path / "plain.py"), n=2, warmup=0)
     r = record("nvfp4_gemm", v, who="tester", cwd=str(tmp_path))
     assert json.loads(Path(r["log"]).read_text())["verify"]["candidate"]["tflops"] == 367.73
-    assert " | 3.1000 (2) | 2.9900 (2) | 354.7 / 367.7 | 1.04x | " in r["row"]
+    assert " | 3.1000 (2) | 2.9900 (2) | 354.7 / 367.7 |  | 1.04x | " in r["row"]
+
+
+def test_effective_bandwidth_and_its_share_of_the_measured_rate() -> None:
+    assert bandwidth(3e6, 0.005, 750.0) == {"effective_gbs": 600.0, "share_of_measured_gbs": 0.8}
+    assert bandwidth(3e6, 0.005, None) == {"effective_gbs": 600.0}
+    assert bandwidth(None, 0.005, 750.0) == {}
+
+
+def _reading(sw_power_cap: float) -> dict[str, Any]:
+    return {
+        "uuid": "GPU-1",
+        "gpu": "GPU",
+        "driver": "1",
+        "power_limit_w": 100.0,
+        "sm_clock_mhz": 2000.0,
+        "power_w": 100.0,
+        "temperature_c": 50.0,
+        "persistence_mode": "Enabled",
+        "reasons": [],
+        "counters_us": dict.fromkeys(info._COUNTERS, 0.0) | {"sw_power_cap": sw_power_cap},
+        "processes": [],
+    }
+
+
+def test_bench_and_verify_report_bandwidth_and_gpu_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    calls: list[int] = []
+
+    def readings() -> list[dict[str, Any]]:
+        calls.append(1)
+        return [_reading(0.0 if len(calls) % 2 else 5e5)]  # before, then after, each tool call
+
+    rates = {"read_gbs": 1000.0, "write_gbs": 500.0, "copy_gbs": 700.0}
+    monkeypatch.setattr(info, "gpu_readings", readings)
+    monkeypatch.setattr(
+        calibration, "cached_calibration", lambda row: (rates, tmp_path) if row else (None, None)
+    )
+    split = {"min_bytes": 3_000_000, "read_bytes": 2_000_000, "write_bytes": 1_000_000}
+    base, cand = (
+        _contract_script(
+            tmp_path / f"{name}.py",
+            ms=ms,
+            gpu_uuid="1",
+            min_bytes=3_000_000,
+            read_bytes=2_000_000,
+            write_bytes=1_000_000,
+        )
+        for name, ms in (("base", 0.01), ("cand", 0.005))
+    )
+    b = bench(base, n=2, warmup=0)
+    assert (b["effective_gbs"], b["measured_gbs"], b["share_of_measured_gbs"]) == (
+        300.0,
+        750.0,
+        0.4,
+    )
+    assert b["roofline_inputs"] == split
+    assert b["gpu_state"]["counter_growth_us"] == {"sw_power_cap": 500000}
+    v = verify(cand, base, n=2, warmup=0)
+    assert v["candidate"]["effective_gbs"] == 600.0
+    assert v["candidate"]["share_of_measured_gbs"] == 0.8
+    assert v["gpu_state"]["throttled"] is False
+    r = record("copy", v, who="tester", cwd=str(tmp_path))
+    assert " | 0.0100 (2) | 0.0050 (2) |  | 300 / 600 (80%) | 2.00x | " in r["row"]
+    assert json.loads(Path(r["log"]).read_text())["verify"]["gpu_state"] == v["gpu_state"]
+    copy_only = _contract_script(tmp_path / "copy.py", ms=0.01, gpu_uuid="1", min_bytes=3_000_000)
+    assert bench(copy_only, n=2, warmup=0)["measured_gbs"] == 700.0
 
 
 def _lock_is_free(lock: Path) -> bool:
@@ -258,7 +353,7 @@ def test_record_writes_log_and_regenerates_board(  # noqa: PLR0915 -- one scenar
     board = (tmp_path / "LEADERBOARD.md").read_text()
     assert board.startswith("# Leaderboard")
     assert (
-        "| rmsnorm | NVIDIA GeForce RTX 5090 | 575 W | 0.3281 (7) | 0.1097 (7) |  | 2.99x | "
+        "| rmsnorm | NVIDIA GeForce RTX 5090 | 575 W | 0.3281 (7) | 0.1097 (7) |  |  | 2.99x | "
         "fused / one pass ([log](results/rmsnorm/" in board
     )
     assert out["rows"] == 1

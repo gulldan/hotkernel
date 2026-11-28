@@ -4,7 +4,7 @@ Used by the `hotkernel new` command and the `new_target` MCP tool. It writes thr
 the output directory, none of which import hotkernel, so they run in whatever interpreter has
 the user's PyTorch:
 
-  _hotkernel_contract.py   the vendored contract (protocol 3 timer, Target, tolerances)
+  _hotkernel_contract.py   the vendored contract (protocol 4 timer, Target, tolerances)
   <target>_baseline.py     the user's function as the baseline, plus the Target definition
   <target>_candidate.py    the file the loop edits; starts as the baseline
 
@@ -122,7 +122,7 @@ from _hotkernel_contract import PROTOCOL, Target  # noqa: E402
 
 DTYPE = {dtype!r}
 SHAPES = {shapes}  # {shapes_note}
-ROTATE = {rotate}  # streamed inputs that get K distinct copies (> 2x L2 in total)
+ROTATE = {rotate}  # streamed inputs that get K distinct copies (> max(2x L2, 512 MiB) in total)
 {derive_consts}ITERS = {iters}
 SEED = {seed}
 RTOL, ATOL = {rtol}, {atol}  # None = default for DTYPE (see DEFAULT_TOLERANCES in the contract)
@@ -160,14 +160,17 @@ tensors in SHAPES to the dict of inputs named in INPUTS, in call order, once per
 and outside the timed region (a quantizer, a packed layout). The reference is `reference_fn`
 ({refspec}) on those inputs exactly as derived, cast back to DTYPE: nothing is cast to fp32
 for it, since a derived input may be integer codes, so the reference function must do its own
-fp32 math. MIN_BYTES is what one call must read (one weight layout, not every layout derive
-returns) and sizes the rotation K; None sizes it from the rotated derived inputs and the
-output. To change any of this, regenerate before the first verify(), not after."""
+fp32 math. MIN_BYTES is what one call must move, its reads plus its output (one weight
+layout, not every layout derive returns), and sizes the rotation K; None sizes it from the
+rotated derived inputs and the output. To change any of this, regenerate before the first
+verify(), not after."""
 
 _INPUTS_LINE = "INPUTS = {inputs!r}  # what derive() returns, in call order\n"
-_MIN_BYTES_LINE = "MIN_BYTES = {min_bytes}  # bytes one call must read; sizes the rotation K\n"
+_MIN_BYTES_LINE = (
+    "MIN_BYTES = {min_bytes}  # bytes one call must move (reads + output); sizes the rotation K\n"
+)
 _MIN_BYTES_DERIVED_LINE = (
-    "MIN_BYTES = {min_bytes}  # bytes one call must read (one weight layout; "
+    "MIN_BYTES = {min_bytes}  # bytes one call must move (one weight layout + output; "
     "None = rotated derived inputs + output)\n"
 )
 
@@ -256,7 +259,7 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
     Writes <out_dir>/<target>_baseline.py (the function as the baseline plus the Target
     definition: inputs, seed, fp32 reference, dtype-default tolerances, rotation, timer),
     <out_dir>/<target>_candidate.py (the file to edit; starts as the baseline) and the vendored
-    _hotkernel_contract.py (protocol 3) they import, so they run in HOTKERNEL_PYTHON without
+    _hotkernel_contract.py (protocol 4) they import, so they run in HOTKERNEL_PYTHON without
     hotkernel installed there. from_: 'torch.nn.functional:gelu' or './mykernels.py:fused';
     shape: the primary input x, e.g. '4096x8192'; extra: more inputs in call order like
     ['w:8192', 'b:8192'] (random tensors of the same dtype); rotate: inputs that stream through
@@ -267,7 +270,8 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
     dict of tensors the call takes, in call order; inputs: the names it returns, e.g.
     ['x', 'w_q', 'scales'] or 'x,w_q,scales', which become the candidate's signature; reference
     is then required and gets the derived inputs as they are (it must do its own fp32 math);
-    min_bytes: the bytes one call must read (one weight layout), which sizes the rotation K.
+    min_bytes: the bytes one call must move, its reads plus its output (one weight layout),
+    which sizes the rotation K and splits into read_bytes and write_bytes.
     exact: require bit-for-bit equality with the reference instead of tolerances.
     Same as the CLI `hotkernel new`. Then bench() the baseline and verify() the blank candidate
     (expect 'inconclusive') before changing anything.

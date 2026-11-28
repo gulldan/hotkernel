@@ -23,9 +23,32 @@ if TYPE_CHECKING:
 
 _TRITON_META = ("num_warps", "num_stages", "num_ctas", "maxnreg", "shared")
 _MAX_OTHERS = 20
+_TOP_LINES = 10
 _SHT_SYMTAB, _SHT_DYNSYM, _STT_FUNC = 2, 11, 2
-# The opcode of a SASS line: /*0a30*/ [@!P0] HMMA.16816.F32.BF16 R24, ...
-_OPCODE = re.compile(r"^\s*/\*[0-9a-f]+\*/\s+(?:@!?U?P\w*\s+)?([A-Z]\w*(?:\.\w+)*)")
+# The guard predicate and opcode of a SASS line: /*0a30*/ [@!P0] HMMA.16816.F32.BF16 R24, ...
+_OPCODE = re.compile(r"^\s*/\*[0-9a-f]+\*/\s+(?:@!?(U?P\w*)\s+)?([A-Z]\w*(?:\.\w+)*)")
+# PT is always true: @PT runs always and @!PT never, so neither is a runtime condition.
+_CONSTANT_PREDICATES = (None, "PT", "UPT")
+# Opcode families of the per-architecture instruction tables (CUDA Binary Utilities 13.5,
+# section 4), matched on the opcode's root, the part before the first dot. The first four are
+# counted by root, the last two by the whole opcode, whose suffix names the function or types.
+_ROOT_FAMILIES: dict[str, Callable[[str], bool]] = {
+    "tma": lambda root: root.startswith(("UTMA", "UBLK")),
+    "async_copies": lambda root: root in {"LDGSTS", "LDGDEPBAR", "DEPBAR"},
+    "shared_matrix": lambda root: root in {"LDSM", "STSM"},
+    "sync": lambda root: root in {"BAR", "WARPSYNC"} or "SYNCS" in root or "CGABAR" in root,
+}
+_OPCODE_FAMILIES: dict[str, Callable[[str], bool]] = {
+    "special_functions": lambda root: root == "MUFU",
+    "conversions": lambda root: re.fullmatch(r"[FI]2[FI]P?|FRND", root) is not None,
+}
+_WIDTH_CLASSES = ("LDG", "STG", "LDS", "STS", "LDGSTS")
+# An access-width token of a load or store suffix: LDG.E.128, LDS.U8, STG.E.S16; none means 32.
+_WIDTH = re.compile(r"[US]?(8|16|32|64|128|256)")
+_RESOURCES = ("REG", "STACK", "SHARED", "LOCAL")
+# nvdisasm -gi puts the innermost location first and the kernel's own line, which is not
+# "inlined at" anything, last: //## File "/path/k.py", line 49
+_LINE = re.compile(r'//## File "([^"]+)", line (\d+)')
 # Element-type tokens of an MMA opcode suffix, named as hotkernel names types; a block-scale
 # token prefixes the name (E2M1 with UE4M3 scales is nvfp4, with UE8M0 or E8 scales mxfp4).
 _ELEMENT_TOKENS = {
@@ -55,6 +78,10 @@ _UNKNOWN_NOTE = (
     "unknown: an MMA opcode whose type this summary cannot read; it still runs on the tensor "
     "cores, so it is not emulation"
 )
+_WIDTH_NOTE = (
+    "access_width_bits is the bits one thread moves per instruction: it shows vectorization, "
+    "not coalescing, which depends on the warp's addresses at run time (ncu sectors per request)"
+)
 
 
 def disasm(
@@ -74,11 +101,25 @@ def disasm(
     and the time it was written, plus for Triton num_warps, num_stages, shared bytes and the
     tensor-descriptor block sizes; `other_matches` lists the next newest the same way (every
     config of one Triton kernel shares its name). Pass one's path as target to read it.
-    For SASS, `sass_summary` counts every tensor-core (MMA-family) instruction by opcode and by
-    the input type its suffix names, and the local-memory loads and stores (spills); with no
-    tensor-core instruction it says the math runs on CUDA cores or is emulated. On sm_100/103/110
+    For SASS, `sass_summary` counts the instructions in the binary (static: a loop body counts
+    once). `facts` says first whether TMA and cp.async are used and how much local memory.
+    `tensor_core_ops` and `tensor_core_types` count the MMA-family opcodes and the input type
+    their suffix names; with none, the math runs on CUDA cores or is emulated. On sm_100/103/110
     the UTC*MMA opcodes keep their types in the instruction descriptor, so the type is the
-    family's kind (fp16/bf16/tf32, fp8/fp6/fp4, int8, nvfp4 or mxfp4).
+    family's kind (fp16/bf16/tf32, fp8/fp6/fp4, int8, nvfp4 or mxfp4). Then, by opcode root:
+    `tma` (UTMA*/UBLK*: TMA loads, stores, bulk copies, prefetches), `async_copies` (LDGSTS is
+    cp.async; LDGDEPBAR and DEPBAR are dependency barriers), `shared_matrix` (LDSM/STSM), `sync`
+    (BAR, UCGABAR* cluster barriers, SYNCS* mbarriers, WARPSYNC); by whole opcode:
+    `special_functions` (MUFU.EX2, .RSQ, ...) and `conversions` (F2F, F2I, I2F, I2I and the
+    packed F2FP/I2FP forms, often the dequantization cost). `access_width_bits` counts
+    LDG/STG/LDS/STS/LDGSTS by bits per thread: it shows vectorization, not coalescing, which ncu
+    measures as sectors per request. `predicated` is the fraction of instructions under a
+    predicate (@P0, @!UP1; not the constant @!PT). `local_memory_ops` counts STL/LDL: register
+    spills or stack arrays (ptxas -v tells which). `resources` is cuobjdump -res-usage per
+    kernel: REG registers per thread, STACK and LOCAL bytes per thread, static SHARED bytes per
+    block (not dynamic shared memory, which Triton's match lists as `shared`), CONSTANT[bank]
+    bytes. When the cubin has line info (Triton always; nvcc with -lineinfo), `source_lines`
+    lists the 10 source lines with the most instructions, inlined code at the kernel's line.
     """
     match: dict[str, Any] = {}
     found: list[dict[str, Any]] = []
@@ -92,6 +133,7 @@ def disasm(
             }
         match = found[0]
         target = str(match["path"])
+    summary: dict[str, Any] = {}
     with _readable(target) as path:
         if path is None:
             return {"error": f"no such file: {target}"}
@@ -107,6 +149,15 @@ def disasm(
             if "error" in r or r["returncode"] != 0:
                 return {"error": "cuobjdump failed", "detail": r}
             text = r["stdout"]
+            if level == "sass":
+                nvdisasm = toolchain.which_or_error("nvdisasm")
+                summary["sass_summary"] = sass_summary(
+                    text,
+                    _stdout([exe, "-res-usage", str(path)]),
+                    _stdout([nvdisasm, "-gi", "-c", str(path)])
+                    if isinstance(nvdisasm, str)
+                    else "",
+                )
     lines = text.splitlines()
     keep = len(lines) if max_lines <= 0 else max_lines
     return {
@@ -114,7 +165,7 @@ def disasm(
         "level": level,
         **({"match": match} if match else {}),
         "n_lines": len(lines),
-        **({"sass_summary": sass_summary(text)} if level == "sass" else {}),
+        **summary,
         "text": "\n".join(lines[:keep]),
         "truncated": len(lines) > keep,
         **(
@@ -135,31 +186,114 @@ def disasm(
     }
 
 
-def sass_summary(text: str) -> dict[str, Any]:
-    """Count tensor-core instructions by opcode and input type, and local-memory spills."""
-    opcodes = collections.Counter(m[1] for line in text.splitlines() if (m := _OPCODE.match(line)))
+def sass_summary(sass: str, res_usage: str = "", line_info: str = "") -> dict[str, Any]:
+    """Count SASS instructions by family; add `cuobjdump -res-usage` and `nvdisasm -gi` facts."""
+    guarded = [
+        (m[1] not in _CONSTANT_PREDICATES, m[2])
+        for line in sass.splitlines()
+        if (m := _OPCODE.match(line))
+    ]
+    opcodes = collections.Counter(op for _, op in guarded)
+    roots: collections.Counter[str] = collections.Counter()
+    widths: dict[str, collections.Counter[int]] = {}
+    for op, n in opcodes.items():
+        root, *tokens = op.split(".")
+        roots[root] += n
+        if root in _WIDTH_CLASSES:
+            bits = next((int(w[1]) for t in tokens if (w := _WIDTH.fullmatch(t))), 32)
+            widths.setdefault(root, collections.Counter())[bits] += n
     mma = {op: n for op, n in opcodes.most_common() if op.split(".")[0].endswith("MMA")}
     types: collections.Counter[str] = collections.Counter()
     for op, n in mma.items():
         types[_mma_type(op)] += n
-    spills = {
-        k: sum(n for op, n in opcodes.items() if op.split(".")[0] == k) for k in ("STL", "LDL")
+    families = {
+        name: {r: n for r, n in roots.most_common() if keep(r)}
+        for name, keep in _ROOT_FAMILIES.items()
+    } | {
+        name: {op: n for op, n in opcodes.most_common() if keep(op.split(".")[0])}
+        for name, keep in _OPCODE_FAMILIES.items()
     }
+    local = {k: roots[k] for k in ("STL", "LDL")}
+    resources = _resources(res_usage)
+    stack = max((r.get("STACK", 0) for r in resources), default=None)
+    lines = _source_lines(line_info)
     notes = [
         note
         for note, applies in (
             (_NO_TENSOR_CORE, not mma),
             (_TCGEN05_NOTE, any(op.startswith("UTC") for op in mma)),
             (_UNKNOWN_NOTE, "unknown" in types),
+            (_WIDTH_NOTE, bool(widths)),
         )
         if applies
     ]
     return {
+        "facts": [
+            _used("TMA", families["tma"]),
+            _used("cp.async", {k: n for k, n in families["async_copies"].items() if k == "LDGSTS"}),
+            f"local memory: {sum(local.values())} ops"
+            + ("" if stack is None else f" / stack {stack} bytes"),
+        ],
         "tensor_core_ops": mma,
         "tensor_core_types": dict(types),
-        "spills": spills,
+        "instructions": len(guarded),
+        "predicated": round(sum(g for g, _ in guarded) / len(guarded), 3) if guarded else 0.0,
+        **families,
+        "access_width_bits": {
+            k: dict(sorted(widths[k].items())) for k in _WIDTH_CLASSES if k in widths
+        },
+        "local_memory_ops": local,
+        **({"resources": resources[:_TOP_LINES]} if resources else {}),
+        **({"resources_total": len(resources)} if len(resources) > _TOP_LINES else {}),
+        **({"source_lines": lines} if lines else {}),
         **({"note": "; ".join(notes)} if notes else {}),
     }
+
+
+def _used(name: str, counts: dict[str, int]) -> str:
+    """Say whether a family's instructions appear, and how many of each."""
+    listed = ", ".join(f"{op} {n}" for op, n in counts.items())
+    return f"{name} used: " + (f"yes ({listed})" if counts else "no")
+
+
+def _resources(text: str) -> list[dict[str, Any]]:
+    """Read each kernel's registers and memory from `cuobjdump -res-usage` output."""
+    out: list[dict[str, Any]] = []
+    arch, name = "", ""
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("arch = "):
+            arch = s.removeprefix("arch = ")
+        elif s.startswith("Function ") and s.endswith(":"):
+            name = s.removeprefix("Function ").removesuffix(":")
+        elif name and s.startswith("REG:"):
+            counts = {
+                k: int(v)
+                for k, v in re.findall(r"([A-Z]+(?:\[\d+\])?):(\d+)", s)
+                if k in _RESOURCES or k.startswith("CONSTANT")
+            }
+            out.append({"kernel": name[:160], **({"arch": arch} if arch else {}), **counts})
+            name = ""
+    return out
+
+
+def _source_lines(text: str) -> dict[str, int]:
+    """Count instructions per source line of `nvdisasm -gi`, inlined code at the kernel's line."""
+    counts: collections.Counter[str] = collections.Counter()
+    where = ""
+    for line in text.splitlines():
+        if m := _LINE.search(line):
+            if "inlined at" not in line:
+                where = f"{m[1]}:{m[2]}"
+        elif where and (op := _OPCODE.match(line)) and op[2] != "NOP":
+            counts[where] += 1
+    return dict(counts.most_common(_TOP_LINES))
+
+
+def _stdout(cmd: list[str]) -> str:
+    """Return a tool's stdout, or '' when it fails (nvdisasm reads a cubin but not a .so)."""
+    r = process.run(cmd, max_out=50_000_000)
+    return str(r["stdout"]) if r.get("returncode") == 0 else ""
 
 
 def _mma_type(opcode: str) -> str:

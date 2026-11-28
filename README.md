@@ -12,8 +12,8 @@ hotkernel is an MCP server and one skill, `kernel-speedrun`, for coding agents s
 
 1. **Analyze the model.** `analyze_model` runs your script and reports latency p50/p95, peak memory, CPU and GPU hotspots, the top kernels and ops, a compute floor for the profiled ops, and Hugging Face kernels that could replace an op. `--try-compile` adds a `torch.compile` comparison. For a TensorRT engine, `profile_tensorrt` does the same job.
 2. **Isolate a hot op.** `new_target` turns any PyTorch function into a target: a fixed baseline, a candidate to edit, and the contract both import. For `silu_and_mul` and `rmsnorm`, `compare_hub` first tries ready-made Hub kernels.
-3. **Learn this GPU.** `gpu_info` gives the architecture, tensor-core types and the limits a tile must fit. `calibrate` measures copy bandwidth and library GEMM peaks per type, which `roofline` uses as a realistic reference next to the spec sheet. It is a reference, not a hard floor: a read-heavy or well-tuned kernel can beat it.
-4. **Look.** `torch_trace` or `profile` (nsys, ncu) finds the dominant kernel. `roofline` says if it is memory- or compute-bound, and its `precisions` show what fp8, int8 or nvfp4 could win. `disasm` reads the SASS: which tensor-core instructions run and whether registers spill.
+3. **Learn this GPU.** `gpu_info` gives the architecture, tensor-core types and the limits a tile must fit. `calibrate` measures read, write and copy bandwidth with kernels on the SMs and library GEMM peaks per type, which `roofline` uses as a realistic reference next to the spec sheet: a call's read and write bytes each count at their own measured rate. It is a reference, not a hard floor: a well-tuned kernel can beat it.
+4. **Look, in NVIDIA's order.** `torch_trace` or `profile` (nsys) finds the dominant kernel. First check the numbers can be trusted (`gpu_state`, `launch_bound`) and the grid fills the GPU (`waves_per_sm`). Then `roofline` and ncu's triage in `profile` (`triage.decision`, the top warp stalls) name the one limiter. A memory-heavy kernel goes coalescing, bytes in flight, L2 reuse and tile order, then fusion; a compute-heavy one goes busiest pipe, tile size and stages, then persistent or stream-K, and lower precision (`precisions`) within the baseline's tolerances. Occupancy only when warps starve for issue. `disasm` reads the SASS: tensor-core types, copies, local memory. After every kept change, look again: the limiter moves.
 5. **Change one thing** in the candidate.
 6. **Verify** it. `verify` runs baseline and candidate interleaved and returns `faster`, `slower`, `inconclusive`, `incorrect` or `invalid`.
 7. **Keep or revert.** `record` logs every result and says if it beats the best so far; a kept change must reproduce twice more. The loop stops after three changes in a row that do not beat the best, or when the best is within 10% of the measured reference. Then put the winner into the model and analyze it again.
@@ -63,15 +63,15 @@ Your own model and kernels:
 | `compare_hub` | `hotkernel hub` | Check and time pinned Hugging Face kernels for `silu_and_mul` and `rmsnorm` against your baseline |
 | `new_target` | `hotkernel new` | Make a baseline, a candidate and the contract from any PyTorch function |
 | `gpu_info` | | Architecture, tensor-core types, shared-memory, register and thread limits, L2 |
-| `calibrate` | `hotkernel calibrate` | Measure copy bandwidth and GEMM peaks for every type torch runs on this GPU, and cache them |
+| `calibrate` | `hotkernel calibrate` | Measure read, write and copy bandwidth and GEMM peaks for every type torch runs on this GPU, with the GPU state over the run, and cache them |
 | `roofline` | | Bound and attainable time for given flops and bytes; `precisions` repeats it for every tensor-core type |
-| `bench` | | Run a target n times: mean, std, min, achieved TFLOPS |
+| `bench` | | Run a target n times: mean, std, min, achieved TFLOPS, effective GB/s and its share of the measured bandwidth, and the GPU state (throttling, other processes) |
 | `torch_trace` | | Top CUDA kernels and ops by device time, via `torch.profiler` |
-| `profile` | | Run a command under Nsight Systems or Nsight Compute and parse the result |
+| `profile` | | Run a command under Nsight Systems or Nsight Compute and parse the result. nsys: kernels inside CUDA Graphs too, and the timed loop alone (`timed`). ncu: `ncu_triage` gives warp stalls, memory checks and NVIDIA's triage decision per kernel, `ncu_source` the hottest SASS instructions |
 | `top_kernels` | | Re-read a saved nsys or ncu CSV |
 | `memory_transfers` | `hotkernel transfers` | CUDA copy volume and time by GPU and direction, from an nsys SQLite export |
-| `disasm` | | PTX or SASS of a binary or of a kernel from the Triton, CuTe DSL, TileLang, cuTile or torch-extension cache; `sass_summary` counts tensor-core instructions and spills |
-| `verify` | | Baseline against candidate, interleaved: speedup and verdict |
+| `disasm` | | PTX or SASS of a binary or of a kernel from the Triton, CuTe DSL, TileLang, cuTile or torch-extension cache; `sass_summary` lists tensor-core types, TMA and cp.async use, access widths, local memory, per-kernel resources and the source lines with the most instructions |
+| `verify` | | Baseline against candidate, interleaved: speedup and verdict, each side's `launch_bound` and effective GB/s, and the GPU state; `invalid` on `stream_escape` |
 | `record` | | Write the result to `results/<target>/`, rebuild `LEADERBOARD.md`, and say whether to keep the change |
 
 ## Why the numbers can be trusted
@@ -80,7 +80,8 @@ Your own model and kernels:
 - **Tolerances are locked.** `verify` returns `invalid` if the candidate differs from the baseline in shape, dtype, iterations, seed, rtol/atol, exact mode, reference, timing protocol or GPU. To try lower precision, set the tolerances you accept when you create the target (`--rtol`, `--atol`), or start from quantized inputs (`--derive`, `--reference`).
 - **Timed outputs are checked.** The first call, every extra test case, and every timed output still in memory at the end are compared with the reference. One failure makes the verdict `incorrect`, and no speedup is reported.
 - **Faster means beyond the noise.** Baseline and candidate run interleaved on the same GPU, n times each. `faster` needs the gap to exceed `2 * sqrt(std_b²/n + std_c²/n)`; a smaller gap is `inconclusive`.
-- **No warm cache.** The timer cycles through input and output buffers larger than twice the L2, so every call reads cold data and pays for its own memory traffic.
+- **No warm cache.** The timer cycles through input and output buffers larger than twice the L2 and at least 512 MiB, so every call reads cold data and pays for its own memory traffic.
+- **No hidden work.** The timed loops are also timed on the host clock. Work on a stream the timer does not see makes the host wait longer than the CUDA events measured; the target then prints `stream_escape` and `verify` returns `invalid`.
 
 ## Requirements
 

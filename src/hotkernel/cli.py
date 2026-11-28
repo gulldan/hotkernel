@@ -88,8 +88,8 @@ def new_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="bytes one call must read (with --derive: one weight layout, not every "
-        "layout derive returns); the rotation K is sized from it",
+        help="bytes one call must move, reads plus output (with --derive: one weight layout, "
+        "not every layout derive returns); the rotation K is sized from it",
     )
     p.add_argument("--force", action="store_true", help="overwrite existing files")
     return p
@@ -167,7 +167,7 @@ def main() -> None:
     cal = command(
         "calibrate",
         calibrate,
-        "Measure copy bandwidth and GEMM TFLOPS on this GPU and cache them for roofline.",
+        "Measure read, write and copy bandwidth and GEMM TFLOPS on this GPU and cache them.",
     )
     cal.add_argument("--force", action="store_true", help="Measure again despite a cached result.")
     options = vars(parser.parse_args(argv))

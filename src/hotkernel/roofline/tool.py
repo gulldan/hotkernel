@@ -19,17 +19,22 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     arch: str = "",
     peak_tflops: float | None = None,
     mem_gbs: float | None = None,
+    read_bytes: float | None = None,
+    write_bytes: float | None = None,
 ) -> dict[str, Any]:
     """Estimate time from work and traffic on the active CUDA device.
 
-    Pass the kernel's flops and bytes moved (bench()/verify() return them as roofline_inputs)
-    to get the bound, the attainable TFLOPS and attainable_ms. Rates come from peak_tflops (for
+    Pass the kernel's flops and bytes moved (bench()/verify() return them as roofline_inputs:
+    min_bytes is bytes, and read_bytes + write_bytes split it when the target states them) to
+    get the bound, the attainable TFLOPS and attainable_ms. Rates come from peak_tflops (for
     dtype) and mem_gbs when passed, else the spec sheet for known cards, else the device
-    attributes (bandwidth and FP32). After calibrate() has run on the active device, its copy
-    bandwidth and library GEMM TFLOPS give attainable_ms_measured, the measured reference a
-    kernel can realistically get within 10% of (not a hard floor: a read-heavy kernel can
-    stream faster than a copy, a tuned one can beat the library); measured_mem_gbs overrides
-    the measured bandwidth. `sources` says where
+    attributes (bandwidth and FP32). After calibrate() has run on the active device, its
+    bandwidths and library GEMM TFLOPS give attainable_ms_measured, the measured reference a
+    kernel can realistically get within 10% of: traffic takes the shorter of read_bytes /
+    read_gbs + write_bytes / write_gbs and bytes / copy_gbs (a pure read or write its own rate;
+    sources names the rate used), or bytes / copy_gbs without the split. It is not a hard floor (a
+    tuned kernel can beat the library GEMM, and without the split a read-heavy kernel can stream
+    faster than a copy); measured_mem_gbs overrides the measured bandwidth. `sources` says where
     each number came from. For offline estimates pass a GPU name or arch such as 'sm_89' or
     '12.1'; an SM identifies an instruction set, not a model's peaks. dtype: fp64 | fp32 | tf32
     | fp16 | bf16 | fp8 | mxfp8 | fp6 | mxfp6 | nvfp4 | mxfp4 | int8 | int4. `precisions` gives
@@ -65,6 +70,8 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
             mem_gbs=mem_gbs,
             derived=device and device.get("derived_peaks"),
             measured=measured,
+            read_bytes=read_bytes,
+            write_bytes=write_bytes,
         )
     except ValueError as e:
         return {"error": str(e)}

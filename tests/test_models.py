@@ -88,7 +88,7 @@ def test_unlisted_model_device_accepts_its_own_rates() -> None:
 def test_analyze_model_resolves_gb10_peaks(monkeypatch: pytest.MonkeyPatch, gb10: str) -> None:
     def worker(mode: str, *_: object, **__: object) -> dict[str, Any]:
         if mode == "calibrate":
-            return {"uuid": gb10, "mem_gbs": 220.0, "bf16_tflops": 100.0}
+            return {"uuid": gb10, "copy_gbs": 220.0, "bf16_tflops": 100.0}
         trace = {
             "kernels": [],
             "tensor_copy_calls": 0,

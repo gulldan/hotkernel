@@ -10,7 +10,7 @@ int4_gemv_paths:derive --inputs x,w_q,scales,zeros,w_packed,scales_and_zeros --m
 generates an equivalent target. The call's inputs are derived from random tensors by
 a quantizer (int4_gemv_paths.quantize); the contract's Target takes `derive=` for that: the raw
 inputs are x (8192,) and w (8192, 8192) bf16, w rotates (K distinct weights, K sized from
-min_bytes so every implementation streams more than 2x L2 per cycle), and derive() scales w to
+min_bytes so every call streams more than max(2x L2, 512 MiB) per cycle), and derive() scales w to
 N(0, 0.02^2), a trained LLM's weight magnitude, and quantizes each set into (x, w_q, scales,
 zeros, w_packed, scales_and_zeros). min_bytes counts one weight layout: x + 32 MiB of codes +
 scales + zeros + y.
@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _hotkernel_contract import PROTOCOL, Target
 from int4_gemv_paths import GROUP, PATHS, K, N, make_derive, reference_fp32
 
-assert PROTOCOL == 3  # noqa: S101, PLR2004 -- the same check `hotkernel new` writes
+assert PROTOCOL == 4  # noqa: S101, PLR2004 -- the same check `hotkernel new` writes
 
 DTYPE = "bf16"
 SHAPES = {"x": (K,), "w": (N, K)}  # raw inputs, before derive()
@@ -81,7 +81,7 @@ TARGET = make_target(INNER_K_TILES)
 
 
 def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None) -> None:
-    """Check fn against the reference, time it under protocol 3, print the JSON line, exit."""
+    """Check fn against the reference, time it under protocol 4, print the JSON line, exit."""
     TARGET.run(fn, impl=impl, extra=extra)
 
 

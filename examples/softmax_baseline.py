@@ -7,7 +7,7 @@ an honest outcome for this target.
 
 Contract (see skills/kernel-speedrun/SKILL.md): a target prints ONE JSON line
 {"ms": ..., "ok": ...}. Inputs, seed, reference, tolerances, rotation and timer live in TARGET
-and in _hotkernel_contract.py (protocol 3); a candidate defines a function with the same
+and in _hotkernel_contract.py (protocol 4); a candidate defines a function with the same
 signature and calls run(candidate, impl="..."). This file is never edited.
 """
 
@@ -50,7 +50,7 @@ TARGET = Target(
 
 
 def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None) -> None:
-    """Check fn against the reference, time it under protocol 3, print the JSON line, exit."""
+    """Check fn against the reference, time it under protocol 4, print the JSON line, exit."""
     TARGET.run(fn, impl, extra)
 
 
