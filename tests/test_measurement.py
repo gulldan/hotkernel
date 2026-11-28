@@ -202,7 +202,7 @@ def test_bench_and_verify_report_bandwidth_and_gpu_state(
         calls.append(1)
         return [_reading(0.0 if len(calls) % 2 else 5e5)]  # before, then after, each tool call
 
-    rates = {"read_gbs": 1000.0, "write_gbs": 500.0, "copy_gbs": 800.0}
+    rates = {"read_gbs": 1000.0, "write_gbs": 500.0, "copy_gbs": 700.0}
     monkeypatch.setattr(info, "gpu_readings", readings)
     monkeypatch.setattr(
         calibration, "cached_calibration", lambda row: (rates, tmp_path) if row else (None, None)
@@ -235,7 +235,7 @@ def test_bench_and_verify_report_bandwidth_and_gpu_state(
     assert " | 0.0100 (2) | 0.0050 (2) |  | 300 / 600 (80%) | 2.00x | " in r["row"]
     assert json.loads(Path(r["log"]).read_text())["verify"]["gpu_state"] == v["gpu_state"]
     copy_only = _contract_script(tmp_path / "copy.py", ms=0.01, gpu_uuid="1", min_bytes=3_000_000)
-    assert bench(copy_only, n=2, warmup=0)["measured_gbs"] == 800.0
+    assert bench(copy_only, n=2, warmup=0)["measured_gbs"] == 700.0
 
 
 def _lock_is_free(lock: Path) -> bool:

@@ -142,8 +142,10 @@ def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name ea
     (derived: bandwidth and FP32 only). measured is a calibrate() result, what read-only,
     write-only and copy kernels on the SMs and a large library (cuBLAS) GEMM reach on this
     device under the repo's timer. With read_bytes and write_bytes (they sum to bytes, which
-    may then be left out) the measured traffic time is read_bytes / read_gbs + write_bytes /
-    write_gbs, else bytes / copy_gbs; measured_mem_gbs (manual) overrides both. GDDR parts
+    may then be left out) the measured traffic time is the shorter of read_bytes / read_gbs +
+    write_bytes / write_gbs and bytes / copy_gbs (a pure read or write takes its own rate),
+    else bytes / copy_gbs; sources["mem_gbs_measured"] names the rate used, and
+    measured_mem_gbs (manual) overrides it. GDDR parts
     stream at 80-90% of the spec sheet, so the *_measured times are the realistic reference to
     get within 10% of. They are measured references, not hard floors: a tuned kernel can beat
     the library GEMM, and with bytes alone a read-heavy kernel can stream faster than a copy.
@@ -156,6 +158,9 @@ def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name ea
     if bytes_ is None and read_bytes is not None and write_bytes is not None:
         bytes_ = read_bytes + write_bytes
     derived, measured = derived or {}, measured or {}
+    reference_rate, reference_kind = calibration.reference_gbs(
+        measured, read_bytes, write_bytes
+    ) or (None, "")
     options = {
         "peak_tflops": (
             ("manual", peak_tflops),
@@ -170,7 +175,7 @@ def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name ea
         "peak_tflops_measured": (("measured", measured.get(f"{dtype}_tflops")),),
         "mem_gbs_measured": (
             ("manual", measured_mem_gbs),
-            ("measured", calibration.reference_gbs(measured, read_bytes, write_bytes)),
+            (f"measured {reference_kind}", reference_rate),
         ),
     }
     rates: dict[str, float | None] = {}
@@ -219,11 +224,12 @@ def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name ea
         )
         out["measured_note"] = (
             "*_measured: the time at the rates calibrate() measured under the repo's timer: "
-            "read_bytes at the read rate plus write_bytes at the write rate when both are "
-            "given, else all bytes at the copy rate (or measured_mem_gbs), and a large library "
-            "GEMM. A measured reference to get within 10% of, not a hard floor: a tuned kernel "
-            "can beat the library GEMM, and with bytes alone a read-heavy kernel can stream "
-            "faster than a copy"
+            "with read_bytes and write_bytes, the shorter of read_bytes at the read rate plus "
+            "write_bytes at the write rate and all bytes at the copy rate (a pure read or write "
+            "at its own rate), else all bytes at the copy rate; sources names the one used. "
+            "Compute at a large library GEMM. A measured reference to get within 10% of, not a "
+            "hard floor: a tuned kernel can beat the library GEMM, and with bytes alone a "
+            "read-heavy kernel can stream faster than a copy"
         )
     else:
         del sources["peak_tflops_measured"], sources["mem_gbs_measured"]

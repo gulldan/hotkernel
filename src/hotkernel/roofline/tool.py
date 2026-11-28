@@ -30,8 +30,9 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     dtype) and mem_gbs when passed, else the spec sheet for known cards, else the device
     attributes (bandwidth and FP32). After calibrate() has run on the active device, its
     bandwidths and library GEMM TFLOPS give attainable_ms_measured, the measured reference a
-    kernel can realistically get within 10% of: traffic takes read_bytes / read_gbs +
-    write_bytes / write_gbs, or bytes / copy_gbs without the split. It is not a hard floor (a
+    kernel can realistically get within 10% of: traffic takes the shorter of read_bytes /
+    read_gbs + write_bytes / write_gbs and bytes / copy_gbs (a pure read or write its own rate;
+    sources names the rate used), or bytes / copy_gbs without the split. It is not a hard floor (a
     tuned kernel can beat the library GEMM, and without the split a read-heavy kernel can stream
     faster than a copy); measured_mem_gbs overrides the measured bandwidth. `sources` says where
     each number came from. For offline estimates pass a GPU name or arch such as 'sm_89' or

@@ -56,19 +56,24 @@ def cached_calibration(row: dict[str, Any] | None) -> tuple[dict[str, Any] | Non
 
 def reference_gbs(
     measured: dict[str, Any], read_bytes: float | None = None, write_bytes: float | None = None
-) -> float | None:
-    """Return the bandwidth calibrate() measured for this traffic, or None.
+) -> tuple[float, str] | None:
+    """Return the bandwidth calibrate() measured for this traffic and which rate it is, or None.
 
-    Given the bytes a call reads and writes, the rate that moves them in the measured reference
-    time read_bytes / read_gbs + write_bytes / write_gbs; otherwise the copy rate.
+    A pure read or write takes its own rate. Mixed traffic takes the shorter of the measured
+    reference times read_bytes / read_gbs + write_bytes / write_gbs ("read/write") and
+    (read_bytes + write_bytes) / copy_gbs ("copy"): a card that streams reads and writes
+    together faster than apart must not get the looser reference. Without the split: copy.
     """
-    read, write = measured.get("read_gbs"), measured.get("write_gbs")
+    read, write, copy = (measured.get(f"{k}_gbs") for k in ("read", "write", "copy"))
     if read and write and read_bytes is not None and write_bytes is not None:
-        total = read_bytes + write_bytes
-        if total > 0:
-            return total / (read_bytes / read + write_bytes / write)
-    copy = measured.get("copy_gbs")
-    return None if copy is None else float(copy)
+        if write_bytes == 0 and read_bytes > 0:
+            return float(read), "read"
+        if read_bytes == 0 and write_bytes > 0:
+            return float(write), "write"
+        if read_bytes > 0 and write_bytes > 0:
+            mixed = (read_bytes + write_bytes) / (read_bytes / read + write_bytes / write)
+            return (mixed, "read/write") if not copy or mixed >= copy else (float(copy), "copy")
+    return None if copy is None else (float(copy), "copy")
 
 
 def measured_gbs(row: dict[str, Any] | None, line: dict[str, Any]) -> float | None:
@@ -76,8 +81,8 @@ def measured_gbs(row: dict[str, Any] | None, line: dict[str, Any]) -> float | No
     measured, _ = cached_calibration(row)
     if measured is None:
         return None
-    gbs = reference_gbs(measured, line.get("read_bytes"), line.get("write_bytes"))
-    return None if gbs is None else round(gbs, 1)
+    reference = reference_gbs(measured, line.get("read_bytes"), line.get("write_bytes"))
+    return None if reference is None else round(reference[0], 1)
 
 
 def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- each early return is an error

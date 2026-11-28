@@ -106,7 +106,7 @@ def test_precisions_take_manual_then_measured_then_spec() -> None:
     assert (rows["bf16"]["peak_tflops"], rows["bf16"]["source"]) == (160.0, "measured")
     assert rows["fp8"]["spec_by_accumulate"] == {"fp32": 330.3, "fp16": 660.6}
     assert (rows["int4"]["peak_tflops"], rows["int4"]["source"]) == (1321.2, "spec")
-    assert (precisions["mem_gbs"], precisions["mem_source"]) == (900.0, "measured")
+    assert (precisions["mem_gbs"], precisions["mem_source"]) == (900.0, "measured copy")
     assert rows["bf16"]["memory_floor_ms"] == pytest.approx(2e8 / 900e6, abs=1e-5)
     assert rows["int4"]["memory_floor_ms"] == pytest.approx(0.5e8 / 900e6, abs=1e-5)
 
@@ -170,7 +170,7 @@ def test_calibrate_caches_and_feeds_roofline(monkeypatch: pytest.MonkeyPatch, gb
         "peak_tflops": None,
         "mem_gbs": None,
         "peak_tflops_measured": "measured",
-        "mem_gbs_measured": "measured",
+        "mem_gbs_measured": "measured copy",
     }
     manual = roofline(**RMSNORM, measured_mem_gbs=200)
     assert (manual["mem_gbs_measured"], manual["sources"]["mem_gbs_measured"]) == (200, "manual")
@@ -188,7 +188,7 @@ def test_calibrated_types_feed_roofline_precisions(
     monkeypatch.setattr(interpreter, "run_torch_worker", worker)
     path = Path(calibration.calibrate()["calibration_file"])
     precisions = roofline(**RMSNORM)["precisions"]
-    assert (precisions["mem_gbs"], precisions["mem_source"]) == (222.8, "measured")
+    assert (precisions["mem_gbs"], precisions["mem_source"]) == (222.8, "measured copy")
     rows = precisions["types"]
     assert "fp64" not in rows
     assert (rows["nvfp4"]["peak_tflops"], rows["nvfp4"]["source"]) == (352.6, "measured")
@@ -218,30 +218,44 @@ def test_measured_reference_takes_reads_and_writes_at_their_own_rates(
         interpreter, "run_torch_worker", lambda *_, **__: {**GB10_CALIBRATION, "uuid": gb10}
     )
     calibration.calibrate()
-    reads, writes = 100_663_296, 33_554_432  # a call that reads three times what it writes
-    reference_ms = (reads / 235.9 + writes / 198.1) / 1e6
+    reads, writes = 100_663_296, 33_554_432  # three times as much read as written
+    reference_ms = (reads / 235.9 + writes / 198.1) / 1e6  # shorter than at the copy's 222.8
     split = roofline(flops=RMSNORM["flops"], read_bytes=reads, write_bytes=writes)
     assert split["memory_floor_ms_measured"] == pytest.approx(reference_ms, abs=1e-5)
     assert split["mem_gbs_measured"] == round((reads + writes) / reference_ms / 1e6, 1)
+    assert split["sources"]["mem_gbs_measured"] == "measured read/write"
     both = roofline(**RMSNORM, read_bytes=reads, write_bytes=writes)
     assert both["attainable_ms_measured"] == split["attainable_ms_measured"]
+    half = roofline(**RMSNORM, read_bytes=RMSNORM["bytes"] // 2, write_bytes=RMSNORM["bytes"] // 2)
+    assert (half["mem_gbs_measured"], half["sources"]["mem_gbs_measured"]) == (
+        222.8,
+        "measured copy",
+    )  # a GB10 copies faster than its separate read and write rates allow
+    for kind, (r, w) in {"read": (RMSNORM["bytes"], 0), "write": (0, RMSNORM["bytes"])}.items():
+        alone = roofline(**RMSNORM, read_bytes=r, write_bytes=w)
+        assert alone["sources"]["mem_gbs_measured"] == f"measured {kind}"
     copy = roofline(**RMSNORM)
     assert copy["memory_floor_ms_measured"] == pytest.approx(RMSNORM["bytes"] / 222.8e6, abs=1e-5)
     for wrong in ({"read_bytes": reads}, {"read_bytes": reads, "write_bytes": -1}):
         assert "error" in roofline(**RMSNORM, **wrong)
     assert "error" in roofline(**RMSNORM, read_bytes=reads, write_bytes=0)  # sums to 3/4 of bytes
-    assert (
-        roofline(**RMSNORM, measured_mem_gbs=200, read_bytes=reads, write_bytes=writes)[
-            "mem_gbs_measured"
-        ]
-        == 200
+    manual = roofline(**RMSNORM, measured_mem_gbs=200, read_bytes=reads, write_bytes=writes)
+    assert (manual["mem_gbs_measured"], manual["sources"]["mem_gbs_measured"]) == (200, "manual")
+
+
+def test_mixed_traffic_takes_the_stricter_of_split_and_copy() -> None:
+    gb10 = {"read_gbs": 235.9, "write_gbs": 198.1, "copy_gbs": 222.8}  # live, 2026-11-29
+    rtx4090 = {"read_gbs": 953.6, "write_gbs": 913.4, "copy_gbs": 922.3}
+    half = (67_108_864, 67_108_864)
+    assert calibration.reference_gbs(gb10, *half) == (222.8, "copy")
+    rate, kind = calibration.reference_gbs(rtx4090, *half) or (0.0, "")
+    assert (round(rate, 1), kind) == (933.1, "read/write")
+    assert calibration.reference_gbs(gb10, 2e6, 0) == (235.9, "read")
+    assert calibration.reference_gbs(gb10, 0, 2e6) == (198.1, "write")  # below copy, its own rate
+    assert calibration.reference_gbs(gb10) == (222.8, "copy")
+    assert calibration.reference_gbs({"copy_gbs": 800.0}, 2e6, 1e6) == (800.0, "copy")
+    assert calibration.reference_gbs({"read_gbs": 1000.0, "write_gbs": 500.0}, 2e6, 1e6) == (
+        750.0,
+        "read/write",
     )
-
-
-def test_reference_rate_falls_back_to_the_copy() -> None:
-    rates = {"read_gbs": 1000.0, "write_gbs": 500.0, "copy_gbs": 800.0}
-    assert calibration.reference_gbs(rates, 2e6, 1e6) == 750.0
-    assert calibration.reference_gbs(rates, 2e6, 0) == 1000.0
-    assert calibration.reference_gbs(rates) == 800.0
-    assert calibration.reference_gbs({"copy_gbs": 800.0}, 2e6, 1e6) == 800.0
     assert calibration.reference_gbs({}, 2e6, 1e6) is None

@@ -37,8 +37,9 @@ target, then rerun the full workload with the candidate in place.
   and `min_bytes` is the traffic one call must read.
 - The reference to aim for is `roofline(...).attainable_ms_measured`: the time at the read,
   write and copy bandwidths and library (cuBLAS) GEMM peaks `calibrate()` measured on this
-  device under the same timer; with `read_bytes` and `write_bytes` the traffic takes
-  `read_bytes / read_gbs + write_bytes / write_gbs`, without them `bytes / copy_gbs`. It is a
+  device under the same timer; with `read_bytes` and `write_bytes` the traffic takes the
+  shorter of `read_bytes / read_gbs + write_bytes / write_gbs` and `bytes / copy_gbs` (a pure
+  read or write at its own rate), without them `bytes / copy_gbs`. It is a
   measured reference, not a hard floor: a tuned kernel can beat the library, and without the
   split a read-heavy kernel can stream faster than a copy. The spec-sheet
   `attainable_ms` is the hard bound, and no streaming kernel reaches it on GDDR cards. For a
