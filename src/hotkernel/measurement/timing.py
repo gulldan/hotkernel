@@ -102,7 +102,9 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     'inconclusive' otherwise, 'incorrect' if the candidate printed ok=false in any run (then no
     speedup is reported), 'invalid' if the two scripts disagree on target, shape(s), rotation,
     derive/inputs, dtype, iters, seed, rtol/atol, exact, cases, reference, protocol/timing or
-    GPU, or the baseline fails its own check. Needs n >= 2. Both run with the baseline's
+    GPU, if either printed stream_escape (work off the timed stream), or the baseline fails its
+    own check. Each side's launch_bound says whether any of its runs had per-call times more
+    than 10% above its back-to-back batch time. Needs n >= 2. Both run with the baseline's
     directory first on PYTHONPATH, so a candidate anywhere can import the baseline's module.
     Also records gpu, driver, power limit, timestamp and the exact commands, and each side's
     achieved TFLOPS at its mean when the baseline states its "flops". Pass the result to
@@ -170,7 +172,10 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         [r["ok"] for r in runs["baseline"]],
         [r["ok"] for r in runs["candidate"]],
         mismatch,
+        [side for side, rs in runs.items() if any(r["json"].get("stream_escape") for r in rs)],
     )
+    for side, rs in runs.items():
+        out[side]["launch_bound"] = any(r["json"].get("launch_bound") for r in rs)
     if b_json.get("flops"):  # the target's flops per call, the same for both scripts
         for side in ("baseline", "candidate"):
             out[side]["tflops"] = verdict.tflops(b_json["flops"], out[side]["mean_ms"])

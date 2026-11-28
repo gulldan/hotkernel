@@ -4,7 +4,7 @@ Contract (see skills/kernel-speedrun/SKILL.md): a target prints ONE JSON line
 {"ms": <mean kernel ms per call>, "ok": <correctness vs fp32 reference>, ...}.
 
 Everything that makes the number honest lives in TARGET below and in _hotkernel_contract.py
-(the vendored contract, protocol 3): the inputs (shapes, dtype, seed), the fp32 reference and
+(the vendored contract, protocol 4): the inputs (shapes, dtype, seed), the fp32 reference and
 its tolerances, the input rotation and the timer. A candidate only defines a function with the
 same signature and calls run(candidate, impl="..."); it cannot change any of this without
 changing the contract fields that verify() checks. This file is never edited.
@@ -52,7 +52,7 @@ TARGET = Target(
 
 
 def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None) -> None:
-    """Check fn against the reference, time it under protocol 3, print the JSON line, exit."""
+    """Check fn against the reference, time it under protocol 4, print the JSON line, exit."""
     TARGET.run(fn, impl, extra)
 
 

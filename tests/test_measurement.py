@@ -23,7 +23,7 @@ B = [0.330, 0.325, 0.328, 0.331, 0.327, 0.329, 0.326]  # baseline-like samples, 
 
 def test_decide_faster_when_gap_beats_noise() -> None:
     c = [0.110, 0.108, 0.112, 0.109, 0.111, 0.110, 0.108]
-    d = decide(B, c, [True] * 7, [True] * 7, [])
+    d = decide(B, c, [True] * 7, [True] * 7, [], [])
     assert d["verdict"] == "faster"
     assert d["significant"]
     assert d["speedup"] == pytest.approx(0.328 / 0.1097, rel=1e-3)
@@ -33,7 +33,7 @@ def test_decide_faster_when_gap_beats_noise() -> None:
 
 def test_decide_inconclusive_inside_noise() -> None:
     c = [0.329, 0.326, 0.327, 0.330, 0.328, 0.327, 0.329]
-    d = decide(B, c, [True] * 7, [True] * 7, [])
+    d = decide(B, c, [True] * 7, [True] * 7, [], [])
     assert d["verdict"] == "inconclusive"
     assert not d["significant"]
     assert d["speedup"] is not None  # reported, but not a win
@@ -41,12 +41,12 @@ def test_decide_inconclusive_inside_noise() -> None:
 
 def test_decide_slower() -> None:
     c = [0.50, 0.51, 0.49, 0.50, 0.52, 0.50, 0.51]
-    assert decide(B, c, [True] * 7, [True] * 7, [])["verdict"] == "slower"
+    assert decide(B, c, [True] * 7, [True] * 7, [], [])["verdict"] == "slower"
 
 
 def test_decide_incorrect_reports_no_speedup() -> None:
     c = [0.01] * 7  # absurdly fast, but one run failed the check
-    d = decide(B, c, [True] * 7, [True] * 6 + [False], [])
+    d = decide(B, c, [True] * 7, [True] * 6 + [False], [], [])
     assert d["verdict"] == "incorrect"
     assert d["speedup"] is None
     assert "no speedup" in d["reason"]
@@ -54,8 +54,19 @@ def test_decide_incorrect_reports_no_speedup() -> None:
 
 def test_decide_invalid_on_contract_mismatch_or_bad_baseline() -> None:
     c = [0.01] * 7
-    assert decide(B, c, [True] * 7, [True] * 7, ["shape"])["verdict"] == "invalid"
-    assert decide(B, c, [False] + [True] * 6, [True] * 7, [])["verdict"] == "invalid"
+    assert decide(B, c, [True] * 7, [True] * 7, ["shape"], [])["verdict"] == "invalid"
+    assert decide(B, c, [False] + [True] * 6, [True] * 7, [], [])["verdict"] == "invalid"
+
+
+def test_decide_invalid_when_a_side_ran_work_off_the_timed_stream() -> None:
+    c = [0.01] * 7  # the x39 of a second stream: right answer, events that saw almost nothing
+    d = decide(B, c, [True] * 7, [True] * 7, [], ["candidate"])
+    assert (d["verdict"], d["speedup"], d["stream_escape"]) == ("invalid", None, ["candidate"])
+    assert d["reason"].startswith("candidate printed stream_escape")
+    assert "wait_stream" in d["reason"]
+    both = decide(B, c, [True] * 7, [True] * 6 + [False], [], ["baseline", "candidate"])
+    assert both["verdict"] == "invalid"
+    assert both["reason"].startswith("baseline and candidate printed stream_escape")
 
 
 def _contract_script(path: Path, *, ok: bool = True, **line: object) -> str:
@@ -90,6 +101,22 @@ def test_verify_and_bench_on_stub_scripts(tmp_path: Path, monkeypatch: pytest.Mo
     assert b["mean_ms"] == 1.0
     assert len(b["samples"]) == 2
     assert "error" in bench(base, n=0)
+
+
+def test_verify_rejects_an_older_protocol_and_work_off_the_timed_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    base = _contract_script(tmp_path / "base.py", protocol=4)
+    old = _contract_script(tmp_path / "old.py", protocol=3)
+    v = verify(old, base, n=2, warmup=0)
+    assert (v["verdict"], v["contract_mismatch"]) == ("invalid", ["protocol"])
+    side = _contract_script(tmp_path / "side.py", ms=0.03, protocol=4, stream_escape=True)
+    v = verify(side, base, n=2, warmup=0)
+    assert (v["verdict"], v["stream_escape"]) == ("invalid", ["candidate"])
+    tiny = _contract_script(tmp_path / "tiny.py", protocol=4, launch_bound=True)
+    v = verify(tiny, base, n=2, warmup=0)
+    assert (v["baseline"]["launch_bound"], v["candidate"]["launch_bound"]) == (False, True)
 
 
 def test_verify_holds_exact_mode_and_cases_to_the_baseline(

@@ -26,15 +26,22 @@ target, then rerun the full workload with the candidate in place.
   edge-case inputs before timing, and `cases_failed_at` names the first one it got wrong.
 - The baseline owns everything that makes the number honest in its `run(fn, impl, extra)`:
   shape, dtype, seed, reference, tolerances, input rotation and the timer
-  (`examples/_hotkernel_contract.py`, protocol 3: K input buffers cycled so every call reads a cold input
-  and pays the previous call's output write-back, no cache flush). A candidate defines one
+  (`examples/_hotkernel_contract.py`, protocol 4: K input buffers, together more than twice the
+  L2 and at least 512 MiB, cycled so every call reads a cold input and pays the previous call's
+  output write-back, no cache flush). A candidate defines one
   function with the baseline's signature and calls `run(candidate, impl="...")`; it never owns
   a timing loop. It can live in any folder: `verify()` puts the baseline's folder first on
   `PYTHONPATH`, so `from <target>_baseline import run` needs no `sys.path` insert. `verify()` returns `invalid` if the two JSON lines disagree on shape, dtype,
   iters, seed, protocol or timing, so changing them is not a shortcut. Some targets derive
   the call's inputs from the random tensors (a quantized weight, for instance): the JSON
   line then lists them under `inputs`, the baseline's docstring says what each one holds,
-  and `min_bytes` is the traffic one call must read.
+  and `min_bytes` is the traffic one call must move, split into `read_bytes` and `write_bytes`.
+- The line also carries `batch_ms`, the same calls timed back to back with one event pair.
+  `launch_bound: true` means `ms` is more than 10% above it: the per-call number is mostly
+  launch and event overhead, so fewer launches move it and a faster kernel body may not.
+  Run every kernel on `torch.cuda.current_stream()`: work on another stream that the current
+  stream does not wait for is invisible to the timer, the line says `stream_escape: true`, and
+  `verify()` returns `invalid`.
 - The reference to aim for is `roofline(...).attainable_ms_measured`: the time at the copy
   bandwidth and library (cuBLAS) GEMM peaks `calibrate()` measured on this device under the
   same timer. It is a measured reference ceiling, not a hard floor: a read-heavy kernel can

@@ -158,6 +158,7 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
             [True] * n,
             [True] * n,
             [],
+            [],
         )
     report["time_to_report_s"] = round(time.perf_counter() - start, 3)
     return report
