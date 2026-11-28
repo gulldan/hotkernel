@@ -1,5 +1,7 @@
-"""Candidate for the rmsnorm target: a fused single-pass Triton kernel (hand-written during
-tool bring-up, 2026-10-14; the autonomous loop later converged on the same design).
+"""Candidate for the rmsnorm target: a fused single-pass Triton kernel.
+
+It was hand-written during tool bring-up, 2026-10-14; the autonomous loop later converged on
+the same design.
 
 This is the kind of file the agent edits: it defines one function with the baseline's
 signature and hands it to the baseline's run(), which owns the shape, dtype, reference,
@@ -16,8 +18,9 @@ from rmsnorm_baseline import EPS, run
 NUM_WARPS = 8
 
 
-@triton.jit
-def rmsnorm_fwd_kernel(x_ptr, w_ptr, y_ptr, n_cols, row_stride, eps, BLOCK: tl.constexpr):
+# A Triton kernel takes its pointers and sizes positionally and its body keeps no docstring.
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- triton is untyped in the dev env
+def rmsnorm_fwd_kernel(x_ptr, w_ptr, y_ptr, n_cols, row_stride, eps, BLOCK: tl.constexpr):  # noqa: D103, PLR0913, PLR0917
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK)
     mask = offs < n_cols
@@ -29,13 +32,28 @@ def rmsnorm_fwd_kernel(x_ptr, w_ptr, y_ptr, n_cols, row_stride, eps, BLOCK: tl.c
 
 
 def rmsnorm_candidate(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Run the fused kernel, one program per row."""
     y = torch.empty_like(x)
-    rmsnorm_fwd_kernel[(x.shape[0],)](x, w, y, x.shape[1], x.stride(0), EPS,
-                                       BLOCK=triton.next_power_of_2(x.shape[1]),
-                                       num_warps=NUM_WARPS)
+    rmsnorm_fwd_kernel[(x.shape[0],)](
+        x,
+        w,
+        y,
+        x.shape[1],
+        x.stride(0),
+        EPS,
+        BLOCK=triton.next_power_of_2(x.shape[1]),
+        num_warps=NUM_WARPS,
+    )
     return y
 
 
 if __name__ == "__main__":
-    run(rmsnorm_candidate, impl="triton fused one-row rmsnorm (hand-written)",
-        extra={"triton": triton.__version__, "kernel": "rmsnorm_fwd_kernel", "num_warps": NUM_WARPS})
+    run(
+        rmsnorm_candidate,
+        impl="triton fused one-row rmsnorm (hand-written)",
+        extra={
+            "triton": triton.__version__,
+            "kernel": "rmsnorm_fwd_kernel",
+            "num_warps": NUM_WARPS,
+        },
+    )

@@ -11,6 +11,9 @@ and in _hotkernel_contract.py (protocol 3); a candidate defines a function with 
 signature and calls run(candidate, impl="..."). This file is never edited.
 """
 
+from collections.abc import Callable
+from typing import Any
+
 import torch
 from _hotkernel_contract import Target
 
@@ -22,19 +25,31 @@ RTOL, ATOL = 2e-2, 1e-6  # bf16 output of values in (0, 1); zeros allowed
 
 
 def softmax_reference(x: torch.Tensor) -> torch.Tensor:
+    """Compute softmax in fp32 and cast back to the input dtype."""
     return torch.softmax(x.float(), dim=-1).to(x.dtype)
 
 
 def softmax_baseline(x: torch.Tensor) -> torch.Tensor:
+    """Compute softmax with torch.softmax."""
     return torch.softmax(x, dim=-1)
 
 
-TARGET = Target(name="softmax", dtype=DTYPE, shapes={"x": (ROWS, COLS)}, rotate=("x",),
-                reference=softmax_reference, rtol=RTOL, atol=ATOL, iters=ITERS, seed=SEED,
-                flops=5 * ROWS * COLS, reference_name="torch.softmax in fp32")
+TARGET = Target(
+    name="softmax",
+    dtype=DTYPE,
+    shapes={"x": (ROWS, COLS)},
+    rotate=("x",),
+    reference=softmax_reference,
+    rtol=RTOL,
+    atol=ATOL,
+    iters=ITERS,
+    seed=SEED,
+    flops=5 * ROWS * COLS,
+    reference_name="torch.softmax in fp32",
+)
 
 
-def run(fn, impl: str, extra: dict | None = None) -> None:
+def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None) -> None:
     """Check fn against the reference, time it under protocol 3, print the JSON line, exit."""
     TARGET.run(fn, impl, extra)
 

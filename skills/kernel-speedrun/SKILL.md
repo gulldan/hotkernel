@@ -5,7 +5,7 @@ description: Overnight loop that makes one GPU kernel faster on the GPU in this 
 
 # kernel-speedrun
 
-You have the `hotkernel` MCP tools: `gpu_info`, `roofline`, `bench`, `torch_trace`, `profile`,
+You have the `hotkernel` MCP tools: `gpu_info`, `roofline`, `calibrate`, `bench`, `torch_trace`, `profile`,
 `top_kernels`, `disasm`, `verify`, `compare_hub`, `record`, and `new_target` (scaffold a target from the
 user's own function). This skill is the loop that turns them into a speedup that someone else
 can reproduce. If the user's kernel has no target yet, start with
@@ -32,9 +32,11 @@ target, then rerun the full workload with the candidate in place.
   the call's inputs from the random tensors (a quantized weight, for instance): the JSON
   line then lists them under `inputs`, the baseline's docstring says what each one holds,
   and `min_bytes` is the traffic one call must read.
-- Use `measured_mem_gbs` from a streaming copy calibration on the device being tested.
-  `roofline` reports `attainable_ms_measured` when the compute peak is known. For a known
-  memory-bound kernel use `memory_floor_ms_measured` if only bandwidth is available.
+- The roofline floor to aim for is `roofline(...).attainable_ms_measured`, from the copy
+  bandwidth and GEMM peaks `calibrate()` measured on this device under the same timer; the
+  spec-sheet `attainable_ms` is a bound no streaming kernel reaches on GDDR cards. For a known
+  memory-bound kernel with only a measured bandwidth, use `memory_floor_ms_measured`. Use
+  `attainable_ms` only when roofline returns no `*_measured` fields (no calibration).
 - `verify()` decides, you do not. `record()` writes the row, you do not. Never edit
   `LEADERBOARD.md`, the baseline, the reference or the timing code by hand.
 - Speedup is only ever relative to the baseline in this repo, never to cuBLAS, FlashAttention
@@ -43,8 +45,12 @@ target, then rerun the full workload with the candidate in place.
 ## The loop
 
 1. `gpu_info()` once. Note the CUDA architecture (`sm`), device, driver and available power limit.
-   `roofline()` uses the active CUDA device. Look for the ridge point when both peaks are known.
+   `calibrate()` once per device (cached per GPU, driver, torch and power limit). `roofline()`
+   uses the active CUDA device; look for the ridge point when both peaks are known.
 2. `bench(baseline, n=5)` to see the number to beat and its noise. Write it in your notes.
+   Call `roofline(flops=..., bytes=...)` with the `roofline_inputs` bench returned: if the
+   baseline mean is already within 10% of the floor in step 8, stop here and say so in your
+   notes. Neither stop rule in step 8 fires when nothing is ever kept.
    When `compare_hub` is available for a `silu_and_mul` or `rmsnorm` target, call `compare_hub(baseline)` before
    writing a candidate. Use the paired timings to choose a ready implementation and the warm
    traces to pick a follow-up check. If the Hub call reports an unavailable kernel or package,
@@ -72,12 +78,16 @@ target, then rerun the full workload with the candidate in place.
    `faster` AND the candidate mean beat the same author's earlier `faster` rows for this target,
    GPU model and power limit
    (`improved_on_best`). The verdict alone is relative to the baseline, so a slower variant of
-   a good kernel is still `faster`; `keep` is the signal. Keep the change only on `keep: true`;
-   otherwise restore the previous best in the candidate file before the next hypothesis.
+   a good kernel is still `faster`; `keep` is the signal. A `keep: true` counts only after
+   it reproduces: run `verify()` on the kept candidate twice more (and `record()` each) and
+   keep the change only if all three verdicts are `faster`. These re-runs are not new
+   hypotheses. Otherwise restore the previous best in the candidate file before the next
+   hypothesis.
 8. Go back to 6. Stop when three consecutive hypotheses come back `keep: false` (rows before
-   your first `keep: true`, such as the unchanged-candidate control, do not count), when the
-   best candidate mean is within 10% of an available measured floor for this device, or when the
-   time budget is up. If your candidate autotunes, print the chosen config in its JSON line (for example
+   your first reproduced `keep: true`, such as the unchanged-candidate control, do not count), when the
+   best candidate mean is within 10% of `roofline(...).attainable_ms_measured`
+   (`attainable_ms` if there is no calibration), or when the time budget
+   is up. If your candidate autotunes, print the chosen config in its JSON line (for example
    `"config": "BLOCK_M=2,BLOCK_N=1024,warps=4"`): the tools cannot see it otherwise, and a
    row whose config is unknown cannot be reproduced. Leave a short `results/<target>/log.md` (or the notes file you were given) with what
    you tried and why; if you cannot write files, your final message is that log.

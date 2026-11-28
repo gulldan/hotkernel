@@ -12,6 +12,7 @@ from softmax_baseline import run
 
 
 def softmax_candidate(x: torch.Tensor) -> torch.Tensor:
+    """Softmax over the last dimension; starts as the baseline's torch.softmax."""
     # Starting point: identical to the baseline. Replace with something faster.
     return torch.softmax(x, dim=-1)
 

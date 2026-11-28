@@ -107,7 +107,7 @@ Install `kernels` in the interpreter that runs your PyTorch targets.
 
 ```bash
 export HOTKERNEL_PYTHON=/path/to/torch/bin/python
-uv pip install --python "$HOTKERNEL_PYTHON" 'kernels>=0.18.3'
+uv pip install --python "$HOTKERNEL_PYTHON" 'kernels>=0.19.1'
 uv run hotkernel hub examples/silu_and_mul_baseline.py -n 7
 ```
 
@@ -149,6 +149,7 @@ Every row on [LEADERBOARD.md](./LEADERBOARD.md) was written by `record()`, inclu
 |---|---|---|
 | `gpu_info` | card, driver, memory, power limit, compute capability | `nvidia-smi` |
 | `roofline` | ridge point for this card; memory- or compute-bound verdict and attainable time for a kernel given flops and bytes, against the spec sheet or the measured bandwidth | nothing |
+| `calibrate` | measure this card's streaming copy bandwidth and GEMM TFLOPS (bf16, fp16, fp32, fp8) under the repo's timer and cache them for `roofline` | your torch |
 | `torch_trace` | top CUDA kernels of a script by device time, via `torch.profiler` | your torch |
 | `profile` | run a command under Nsight Systems or Nsight Compute, parsed | `nsys` / `ncu` |
 | `memory_transfers` | read CUDA copy volumes and durations from an Nsight Systems SQLite export | nothing |
@@ -168,13 +169,14 @@ Every row on [LEADERBOARD.md](./LEADERBOARD.md) was written by `record()`, inclu
 
 The skill in [`skills/kernel-speedrun/SKILL.md`](./skills/kernel-speedrun/SKILL.md) is the whole method:
 
-1. `bench` the baseline. That is the number to beat.
-2. `torch_trace` or `profile` to find the kernel that actually dominates.
-3. `roofline` with the kernel's flops and bytes: memory-bound kernels want fusion, compute-bound kernels want tensor cores and bigger tiles.
-4. `disasm` the Triton kernel after its first compile: register spills, uncoalesced loads, long dependency chains are all visible in SASS.
-5. One hypothesis, one change, then `verify(candidate, baseline, n=7)`. It returns `faster` only when the gap beats `2 * sqrt(std_b²/n + std_c²/n)` and every candidate run passed the correctness check.
-6. `record()` the result, win or lose. It writes the log and the leaderboard; the agent never edits the board. Keep the change only if `record()` says it beats the run's best so far, otherwise revert.
-7. Stop after three changes in a row that do not beat the best, or when the kernel is within 10% of the measured bandwidth floor.
+1. `calibrate` once per device: streaming bandwidth and GEMM peaks under the same timer, cached per GPU, driver, torch and power limit.
+2. `bench` the baseline. That is the number to beat. If `roofline` already puts it within 10% of the measured floor, stop: there is nothing to win.
+3. `torch_trace` or `profile` to find the kernel that actually dominates.
+4. `roofline` with the kernel's flops and bytes: memory-bound kernels want fusion, compute-bound kernels want tensor cores and bigger tiles.
+5. `disasm` the Triton kernel after its first compile: register spills, uncoalesced loads, long dependency chains are all visible in SASS.
+6. One hypothesis, one change, then `verify(candidate, baseline, n=7)`. It returns `faster` only when the gap beats `2 * sqrt(std_b²/n + std_c²/n)` and every candidate run passed the correctness check.
+7. `record()` the result, win or lose. It writes the log and the leaderboard; the agent never edits the board. Keep the change only if `record()` says it beats the run's best so far and two more `verify()` runs of it also come back `faster`; otherwise revert.
+8. Stop after three changes in a row that do not beat the best, or when the kernel is within 10% of the measured floor (`attainable_ms_measured`).
 
 It is [autoresearch](https://github.com/karpathy/autoresearch) with kernel wall-clock as the metric instead of training loss.
 
@@ -189,7 +191,7 @@ LLMs writing CUDA kernels have a credibility problem: the AI CUDA Engineer claim
 ## Platforms
 
 - **CUDA architecture.** PyTorch and Triton target the active CUDA device. `gpu_info()` reports its compute capability as an SM target, such as `sm_89` or `sm_121`. Profiling and timing work with devices outside the roofline table when the installed workload libraries support their architecture.
-- **Roofline estimates.** `roofline()` detects the device. For an offline calculation, pass `arch="sm_121"` and optionally the device's `peak_tflops` for the chosen dtype and its `mem_gbs`. The same SM can have different peaks on different GPU models. A local `measured_mem_gbs` and the byte count are enough for `memory_floor_ms_measured`. The baseline selection scripts accept that rate as `--measured-mem-gbs`. The workload's `ROOFLINE` dictionary accepts the same rates.
+- **Roofline estimates.** `roofline()` detects the device. Known cards (5090, 4090, 3090, H100) use their spec sheets; any other card gets bandwidth and FP32 from the CUDA driver's attributes. Run `calibrate` (or `hotkernel calibrate`) once per device: it measures the copy bandwidth and GEMM peaks that `roofline` and `analyze_model` report as `*_measured`, and `sources` says where each number came from. For an offline calculation, pass `arch="sm_121"` and optionally the device's `peak_tflops` for the chosen dtype and its `mem_gbs`; the same SM can have different peaks on different GPU models. The baseline selection scripts accept a measured rate as `--measured-mem-gbs`, and the workload's `ROOFLINE` dictionary accepts the same rates.
 - **WSL2 is the reference platform.** All nine tools are verified on an RTX 5090 under WSL2 Ubuntu 24.04, driver 617.42: `nsys` 2026.1.3 and `ncu` 2026.2.1 extracted into user space from NVIDIA's apt repo (no sudo), `cuobjdump` and `nvdisasm` straight from the Triton wheel (no CUDA toolkit needed). `ncu` needs the GPU performance-counter permission once (NVIDIA Control Panel, Developer settings). Versions, commands and raw outputs: [`docs/platform-matrix.md`](./docs/platform-matrix.md).
 - **Native Windows:** the server runs (pure Python). If your torch lives in WSL2, start the server through `wsl.exe`; the platform matrix has the exact `claude mcp add` line.
 - **Kernel backends.** The decode attention and int4 GEMV baseline selection scripts probe and time the implementations available for the chosen device, input shape and installed libraries.

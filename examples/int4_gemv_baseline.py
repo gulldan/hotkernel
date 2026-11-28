@@ -1,6 +1,8 @@
-"""int4_gemv target: 4-bit weight-only matvec y = W x, W 8192x8192 quantized to 4 bits in
-groups of 128 (per-group bf16 scale and zero), x and y bf16 (8192,). One decode-step
-projection of a 7B/8B-class model at batch 1, the shape a local-LLM user runs most.
+"""int4_gemv target: 4-bit weight-only matvec y = W x.
+
+W is 8192x8192 quantized to 4 bits in groups of 128 (per-group bf16 scale and zero), x and y
+are bf16 (8192,). One decode-step projection of a 7B/8B-class model at batch 1, the shape a
+local-LLM user runs most.
 
 Hand-written rather than scaffolded so that BASELINE_PATH selects the kernel and the matching
 derive() together; for the fixed inner_k_tiles=4 layout, `hotkernel new --derive
@@ -19,14 +21,18 @@ in results/int4_gemv/baseline_choice.json. Reference: fp32 dequantize + fp32 mat
 default tolerances. A candidate gets the same six inputs and may read either layout.
 """
 
-import os
 import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _hotkernel_contract import PROTOCOL, Target
 from int4_gemv_paths import GROUP, PATHS, K, N, make_derive, reference_fp32
 
-assert PROTOCOL == 3
+assert PROTOCOL == 3  # noqa: S101, PLR2004 -- the same check `hotkernel new` writes
 
 DTYPE = "bf16"
 SHAPES = {"x": (K,), "w": (N, K)}  # raw inputs, before derive()
@@ -34,27 +40,49 @@ ROTATE = ("w",)
 BASELINE_PATH = "int4pack_k4"  # the fastest correct path in results/int4_gemv/baseline_choice.json
 ITERS, SEED = 50, 0
 FLOPS = 2 * N * K
-MIN_BYTES = K * 2 + N * K // 2 + 2 * (N * (K // GROUP)) * 2 + N * 2  # x + codes + scales + zeros + y
+MIN_BYTES = (
+    K * 2 + N * K // 2 + 2 * (N * (K // GROUP)) * 2 + N * 2
+)  # x + codes + scales + zeros + y
 RTOL = ATOL = None  # bf16 defaults
 
 
-def reference(x, w_q, scales, zeros, w_packed, scales_and_zeros):
+def reference(  # noqa: PLR0913, PLR0917 -- the target's six inputs, in call order
+    x: torch.Tensor,
+    w_q: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    w_packed: torch.Tensor,
+    scales_and_zeros: torch.Tensor,
+) -> torch.Tensor:
+    """Run the fp32 reference and cast it back to x's dtype."""
     return reference_fp32(x, w_q, scales, zeros, w_packed, scales_and_zeros).to(x.dtype)
 
 
 def make_target(inner_k_tiles: int) -> Target:
-    """The target with w_packed laid out for a given inner_k_tiles; everything else fixed."""
-    return Target(name="int4_gemv", dtype=DTYPE, shapes=SHAPES, rotate=ROTATE, reference=reference,
-                  rtol=RTOL, atol=ATOL, iters=ITERS, seed=SEED, flops=FLOPS, min_bytes=MIN_BYTES,
-                  reference_name="int4_gemv_paths:reference_fp32 (fp32 dequantize + fp32 matvec)",
-                  derive=make_derive(inner_k_tiles))
+    """Build the target with w_packed laid out for inner_k_tiles; everything else is fixed."""
+    return Target(
+        name="int4_gemv",
+        dtype=DTYPE,
+        shapes=SHAPES,
+        rotate=ROTATE,
+        reference=reference,
+        rtol=RTOL,
+        atol=ATOL,
+        iters=ITERS,
+        seed=SEED,
+        flops=FLOPS,
+        min_bytes=MIN_BYTES,
+        reference_name="int4_gemv_paths:reference_fp32 (fp32 dequantize + fp32 matvec)",
+        derive=make_derive(inner_k_tiles),
+    )
 
 
 baseline_fn, INNER_K_TILES = PATHS[BASELINE_PATH]
 TARGET = make_target(INNER_K_TILES)
 
 
-def run(fn, impl: str, extra: dict | None = None) -> None:
+def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None) -> None:
+    """Check fn against the reference, time it under protocol 3, print the JSON line, exit."""
     TARGET.run(fn, impl=impl, extra=extra)
 
 

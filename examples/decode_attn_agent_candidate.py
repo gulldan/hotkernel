@@ -6,10 +6,12 @@ run() call alone: inputs, seed, reference, tolerances, rotation and timer are th
 and verify() reports `invalid` if the contract changes. Triton and torch.compile are fair game.
 """
 
+import torch
 from decode_attn_baseline import baseline_fn, run
 
 
-def decode_attn_candidate(x, k, v):
+def decode_attn_candidate(x: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Attend one decode query to the KV cache; starts as the baseline."""
     # Starting point: the baseline. Replace with something faster; keep the signature.
     return baseline_fn(x, k, v)
 

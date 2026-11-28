@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -13,15 +14,23 @@ from hotkernel import server
         (("error", "error"), None, ["silu_and_mul_baseline"]),
     ],
 )
-def test_compare_hub_candidates(tmp_path: Path, monkeypatch, verdicts, recommended, traced):
+def test_compare_hub_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    verdicts: tuple[str, str],
+    recommended: str | None,
+    traced: list[str],
+) -> None:
     baseline = tmp_path / "silu_and_mul_baseline.py"
     baseline.touch()
     checked = []
     profiles = []
-    monkeypatch.setattr(server, "_python_or_error", lambda: ("python", None))
-    monkeypatch.setattr(server, "_run", lambda *args, **kwargs: {"returncode": 0})
+    monkeypatch.setattr(server, "_python_or_error", lambda: "python")
+    monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 0})
 
-    def verify(candidate, reference, *, n, warmup, **kwargs):
+    def verify(
+        candidate: str, reference: str, *, n: int, warmup: int, **_kwargs: object
+    ) -> dict[str, Any]:
         script = Path(candidate)
         checked.append(script)
         assert Path(reference) == baseline.resolve()
@@ -32,7 +41,7 @@ def test_compare_hub_candidates(tmp_path: Path, monkeypatch, verdicts, recommend
             return {"error": "no compatible build"}
         return {"verdict": result, "candidate": {"mean_ms": 0.1 if result == "faster" else 0.01}}
 
-    def trace(script, *, warm, **kwargs):
+    def trace(script: str, *, warm: bool, **_kwargs: object) -> dict[str, Any]:
         assert warm
         name = Path(script).stem
         profiles.append(name)
@@ -57,15 +66,17 @@ def test_compare_hub_candidates(tmp_path: Path, monkeypatch, verdicts, recommend
         assert "input strides" in result["candidates"][1]["diagnosis"]["next_check"]
 
 
-def test_compare_hub_unknown_operation_reports_catalog():
+def test_compare_hub_unknown_operation_reports_catalog() -> None:
     result = server.compare_hub("not_in_catalog_baseline.py")
     assert "error" in result
     assert result["supported_operations"] == ["rmsnorm", "silu_and_mul"]
 
 
-def test_compare_hub_missing_optional_dependency(tmp_path: Path, monkeypatch):
+def test_compare_hub_missing_optional_dependency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     baseline = tmp_path / "rmsnorm_baseline.py"
     baseline.touch()
-    monkeypatch.setattr(server, "_python_or_error", lambda: ("python", None))
-    monkeypatch.setattr(server, "_run", lambda *args, **kwargs: {"returncode": 1})
+    monkeypatch.setattr(server, "_python_or_error", lambda: "python")
+    monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 1})
     assert "HOTKERNEL_PYTHON" in server.compare_hub(str(baseline))["error"]
