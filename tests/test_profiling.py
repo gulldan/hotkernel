@@ -13,8 +13,9 @@ from pathlib import Path
 
 import pytest
 
+from hotkernel.profiling import disasm as disasm_module
 from hotkernel.profiling import nsight
-from hotkernel.profiling.disasm import disasm
+from hotkernel.profiling.disasm import disasm, sass_summary
 from hotkernel.profiling.reports import short_kernel_name, top_kernels
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.runtime import interpreter, process, toolchain
@@ -382,7 +383,11 @@ def test_disasm_searches_every_kernel_cache(  # noqa: PLR0915 -- one cache of ea
     tilelang = tmp_path / "tilelang" / "0.1.16" / "cuda-binaries" / "abc"
     write(tilelang / "kernel.cubin", _elf("tl_gemm_kernel"), 400)
     (tilelang / "metadata.json").write_text('{"format": "tilelang.cuda-binary-cache.v1"}')
-    ext = write(tmp_path / "ext" / "py312_cu132" / "myext" / "myext.so", _elf("_Z8ext_gemmPf"), 500)
+    ext = write(
+        tmp_path / "ext" / "py312_cu132" / "myext" / "myext.so",
+        _elf("_Z28__device_stub__Z8ext_gemmPfPf", "_Z8ext_gemmPf"),
+        500,
+    )
     (tmp_path / "cutile").mkdir()
     blob = _elf("tile_gemm_I128")
     with closing(sqlite3.connect(tmp_path / "cutile" / "cache.db")) as db, db:
@@ -417,6 +422,7 @@ def test_disasm_searches_every_kernel_cache(  # noqa: PLR0915 -- one cache of ea
         ("triton", "gemm_kernel"),
     ]
     assert out["text"] == f"-sass kernel.cubin {len(blob)}"  # the BLOB, copied out of SQLite
+    assert out["sass_summary"]["note"].startswith("no tensor-core instructions")
     assert out["match"]["path"] == f"{tmp_path / 'cutile' / 'cache.db'}#k1"
     assert not list(Path(tempfile.gettempdir()).glob("hotkernel-cutile-*/kernel.cubin"))
     newest, older = out["other_matches"][-2:]
@@ -442,6 +448,67 @@ def test_disasm_searches_every_kernel_cache(  # noqa: PLR0915 -- one cache of ea
         f"-ptx myext.so {ext.stat().st_size}",
     )
     assert "other_matches" not in ptx
+    assert "sass_summary" not in ptx
     missing = disasm("cache", kernel="no_such_kernel")
     assert "no cached sass" in missing["error"]
     assert missing["searched"]["cutile"] == str(tmp_path / "cutile")
+
+
+# Lines of cuobjdump -sass cut from real kernels. sm_121a (CUDA 13.0): a CUTLASS Function line
+# that names MMA_Atom, a Triton nvfp4 GEMM, a TIRx bf16 GEMM, a cuTile kernel that spills.
+# sm_89 (Triton 3.9's cuobjdump): Triton bf16 and fp8 GEMMs.
+_FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.mark.parametrize(
+    ("sass", "ops", "types", "spills"),
+    [
+        (
+            "sass_sm121a.txt",
+            {"OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X": 2, "HMMA.16816.F32.BF16": 2},
+            {"nvfp4": 2, "bf16": 2},
+            {"STL": 2, "LDL": 2},
+        ),
+        (
+            "sass_sm89.txt",
+            {"HMMA.16816.F32.BF16": 2, "QMMA.16832.F32.E4M3.E4M3": 2},
+            {"bf16": 2, "fp8": 2},
+            {"STL": 0, "LDL": 0},
+        ),
+    ],
+)
+def test_sass_summary_counts_tensor_core_ops_types_and_spills(
+    sass: str, ops: dict[str, int], types: dict[str, int], spills: dict[str, int]
+) -> None:
+    text = (_FIXTURES / sass).read_text()
+    assert sass_summary(text) == {
+        "tensor_core_ops": ops,
+        "tensor_core_types": types,
+        "spills": spills,
+    }
+    plain = sass_summary(text.replace("MMA", "FMUL"))
+    assert plain["tensor_core_ops"] == {}
+    assert (
+        plain["note"] == "no tensor-core instructions: the math runs on CUDA cores or is emulated"
+    )
+
+
+@pytest.mark.parametrize(
+    ("opcode", "dtype"),
+    [
+        ("OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X", "nvfp4"),
+        ("OMMA.SF.16864.F32.E2M1.E2M1.UE8M0.2X", "mxfp4"),
+        ("QMMA.SF.16832.F32.E4M3.E4M3.UE8M0", "mxfp8"),
+        ("QMMA.16832.F32.E4M3.E5M2", "fp8"),
+        ("HMMA.16816.F32.BF16", "bf16"),
+        ("HMMA.1688.F32.TF32", "tf32"),
+        ("HMMA.16816.F32", "fp16"),  # HMMA names only the accumulator for fp16 inputs
+        ("HGMMA.64x128x16.F32.BF16", "bf16"),
+        ("IMMA.16832.S8.S8", "int8"),
+        ("IMMA.16864.S4.S4", "int4"),
+        ("DMMA.884", "fp64"),
+        ("UTCQMMA", "unknown"),  # the types live in the instruction descriptor
+    ],
+)
+def test_mma_opcode_suffix_names_the_input_type(opcode: str, dtype: str) -> None:
+    assert disasm_module._mma_type(opcode) == dtype

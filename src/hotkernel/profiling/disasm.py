@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import json
 import os
+import re
 import sqlite3
 import struct
 import tempfile
@@ -22,6 +24,25 @@ if TYPE_CHECKING:
 _TRITON_META = ("num_warps", "num_stages", "num_ctas", "maxnreg", "shared")
 _MAX_OTHERS = 20
 _SHT_SYMTAB, _SHT_DYNSYM, _STT_FUNC = 2, 11, 2
+# The opcode of a SASS line: /*0a30*/ [@!P0] HMMA.16816.F32.BF16 R24, ...
+_OPCODE = re.compile(r"^\s*/\*[0-9a-f]+\*/\s+(?:@!?U?P\w*\s+)?([A-Z]\w*(?:\.\w+)*)")
+# Element-type tokens of an MMA opcode suffix, named as hotkernel names types; a block-scale
+# token prefixes the name (E2M1 with UE4M3 scales is nvfp4, with UE8M0 scales mxfp4).
+_ELEMENT_TOKENS = {
+    "E2M1": "fp4",
+    "E2M3": "fp6",
+    "E3M2": "fp6",
+    "E4M3": "fp8",
+    "E5M2": "fp8",
+    "BF16": "bf16",
+    "TF32": "tf32",
+    "S8": "int8",
+    "U8": "int8",
+    "S4": "int4",
+    "U4": "int4",
+}
+_SCALE_TOKENS = {"UE4M3": "nv", "UE8M0": "mx"}
+_NO_TENSOR_CORE = "no tensor-core instructions: the math runs on CUDA cores or is emulated"
 
 
 def disasm(
@@ -41,6 +62,9 @@ def disasm(
     and the time it was written, plus for Triton num_warps, num_stages, shared bytes and the
     tensor-descriptor block sizes; `other_matches` lists the next newest the same way (every
     config of one Triton kernel shares its name). Pass one's path as target to read it.
+    For SASS, `sass_summary` counts every tensor-core (MMA-family) instruction by opcode and by
+    the input type its suffix names, and the local-memory loads and stores (spills); with no
+    tensor-core instruction it says the math runs on CUDA cores or is emulated.
     """
     match: dict[str, Any] = {}
     found: list[dict[str, Any]] = []
@@ -76,6 +100,7 @@ def disasm(
         "level": level,
         **({"match": match} if match else {}),
         "n_lines": len(lines),
+        **({"sass_summary": sass_summary(text)} if level == "sass" else {}),
         "text": "\n".join(lines[:keep]),
         "truncated": len(lines) > keep,
         **(
@@ -96,6 +121,35 @@ def disasm(
     }
 
 
+def sass_summary(text: str) -> dict[str, Any]:
+    """Count tensor-core instructions by opcode and input type, and local-memory spills."""
+    opcodes = collections.Counter(m[1] for line in text.splitlines() if (m := _OPCODE.match(line)))
+    mma = {op: n for op, n in opcodes.most_common() if op.split(".")[0].endswith("MMA")}
+    types: collections.Counter[str] = collections.Counter()
+    for op, n in mma.items():
+        types[_mma_type(op)] += n
+    spills = {
+        k: sum(n for op, n in opcodes.items() if op.split(".")[0] == k) for k in ("STL", "LDL")
+    }
+    return {
+        "tensor_core_ops": mma,
+        "tensor_core_types": dict(types),
+        "spills": spills,
+        **({} if mma else {"note": _NO_TENSOR_CORE}),
+    }
+
+
+def _mma_type(opcode: str) -> str:
+    """Name the input type an MMA opcode's suffix states (HMMA leaves fp16 unsaid, DMMA fp64)."""
+    family, *tokens = opcode.split(".")
+    elements = "/".join(dict.fromkeys(_ELEMENT_TOKENS[t] for t in tokens if t in _ELEMENT_TOKENS))
+    if elements:
+        return next((_SCALE_TOKENS[t] for t in tokens if t in _SCALE_TOKENS), "") + elements
+    if "F64" in tokens or family.startswith("D"):
+        return "fp64"
+    return "fp16" if family.startswith("H") else "unknown"
+
+
 def _find(
     kernel: str, level: str
 ) -> tuple[list[dict[str, Any]], dict[str, str | None], dict[str, str]]:
@@ -110,7 +164,7 @@ def _find(
             for path, names, mtime in _SCANS[cache](root, level):
                 hits = [n for n in names if kernel in n]
                 if hits:
-                    name = kernel if kernel in hits else hits[0]
+                    name = kernel if kernel in hits else min(hits, key=len)
                     found.append({"kernel": name, "cache": cache, "path": path, "mtime": mtime})
         except (OSError, sqlite3.Error, ValueError) as e:
             errors[cache] = str(e)
