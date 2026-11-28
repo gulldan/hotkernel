@@ -1,0 +1,262 @@
+"""Targets: the vendored contract and the scaffold new_target writes."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hotkernel import cli
+from hotkernel.targets import scaffold
+from hotkernel.targets.scaffold import contract_protocol, contract_source, new_target
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def test_examples_vendor_the_same_contract() -> None:
+    """One source for the contract: the template in the package and the copy in examples/."""
+    assert (REPO / "examples" / "_hotkernel_contract.py").read_text(
+        encoding="utf-8"
+    ) == contract_source()
+    assert contract_protocol() == 3
+    assert "import hotkernel" not in contract_source()  # runs where hotkernel is not installed
+
+
+def _contract_target(**kw: object) -> Any:  # noqa: ANN401 -- the contract's Target, torch-typed
+    """Build a Target from the shipped contract; checking an output needs torch, not a GPU."""
+    pytest.importorskip("torch")
+    spec = importlib.util.spec_from_file_location("_hk_contract", scaffold.CONTRACT_TEMPLATE)
+    assert spec is not None
+    assert spec.loader is not None
+    contract = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(contract)
+    return contract.Target(
+        name="t", dtype="fp32", shapes={"x": (4,)}, rotate=("x",), reference=lambda x: x, **kw
+    )
+
+
+def test_contract_exact_mode_compares_bits() -> None:
+    torch = pytest.importorskip("torch")
+    loose, exact = _contract_target(), _contract_target(exact=True)
+    b = torch.tensor([1.0, 2.0, 3.0])
+    nudged = b.clone()
+    nudged[2] = torch.nextafter(nudged[2], torch.tensor(4.0))
+    assert loose._matches(nudged, (b,))
+    assert not exact._matches(nudged, (b,))  # one ulp
+    a = torch.tensor([1.0, -0.0, float("nan"), 3.0])
+    assert not loose._matches(a.clone(), (a,))  # allclose: NaN is not close to NaN
+    assert exact._matches(a.clone(), (a,))  # same NaN payload, same signed zero
+    zero = a.clone()
+    zero[1] = 0.0
+    assert not exact._matches(zero, (a,))  # -0.0 is not 0.0 bit for bit
+    assert not exact._matches(a.double(), (a,))  # nor is the same value in another dtype
+    assert not exact._matches(a[:2], (a,))  # nor a different shape
+    u8 = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
+    assert exact._matches(u8.t().contiguous().t(), (u8,))  # layout does not matter, values do
+
+
+def test_contract_cases_name_the_first_failure() -> None:
+    torch = pytest.importorskip("torch")
+
+    def edge_cases() -> list[tuple[Any, ...]]:
+        return [(torch.ones(3),), (torch.arange(5.0)[::2],), (-torch.zeros(7),)]
+
+    t = _contract_target(exact=True, cases=edge_cases)
+    assert t.first_failing_case(lambda x: x.clone()) is None
+    assert t.first_failing_case(lambda x: x.contiguous() + 0.0) == 2  # -0.0 + 0.0 is +0.0
+    assert t.first_failing_case(lambda x: x.as_strided(x.shape, (1,)) * 1) == 1  # stride ignored
+    assert _contract_target().first_failing_case(lambda _x: None) is None  # no cases given
+
+
+def test_new_target_exact_flag(tmp_path: Path) -> None:
+    r = new_target("cvt", "torch:relu", "16", dtype="fp32", out_dir=str(tmp_path), exact=True)
+    assert "error" not in r, r
+    baseline = Path(r["files"]["baseline"]).read_text(encoding="utf-8")
+    ast.parse(baseline)
+    assert "EXACT = True" in baseline
+    assert "exact=EXACT" in baseline
+    plain = new_target("cvt2", "torch:relu", "16", out_dir=str(tmp_path))
+    assert "EXACT = False" in Path(plain["files"]["baseline"]).read_text(encoding="utf-8")
+    args = cli.new_parser().parse_args(["cvt", "--from", "torch:relu", "--shape", "16", "--exact"])
+    assert args.exact is True
+    tool = new_target("cvt3", "torch:relu", "16", out_dir=str(tmp_path), exact=True)
+    assert "EXACT = True" in Path(tool["files"]["baseline"]).read_text(encoding="utf-8")
+
+
+def test_new_target_scaffolds_three_files(  # noqa: PLR0915 -- one scenario, end to end
+    tmp_path: Path,
+) -> None:
+    r = new_target(
+        "gelu", "torch.nn.functional:gelu", "4096x8192", dtype="bf16", out_dir=str(tmp_path)
+    )
+    assert "error" not in r, r
+    files = {k: Path(v) for k, v in r["files"].items()}
+    assert files["contract"].name == "_hotkernel_contract.py"
+    assert files["contract"].exists()
+    baseline = files["baseline"].read_text(encoding="utf-8")
+    candidate = files["candidate"].read_text(encoding="utf-8")
+    assert "getattr(importlib.import_module('torch.nn.functional'), 'gelu')" in baseline
+    assert "SHAPES = {'x': (4096, 8192)}" in baseline
+    assert "ROTATE = ('x',)" in baseline
+    assert "assert PROTOCOL == 3" in baseline
+    assert "def reference(x):" in baseline
+    assert "from gelu_baseline import baseline_fn, run" in candidate
+    assert "def gelu_candidate(x):" in candidate
+    assert "import hotkernel" not in baseline + candidate
+    # Refuses to clobber, unless forced.
+    again = new_target("gelu", "torch.nn.functional:gelu", "4096x8192", out_dir=str(tmp_path))
+    assert "error" in again
+    assert "already exists" in again["error"]
+    forced = new_target(
+        "gelu", "torch.nn.functional:gelu", "4096x8192", out_dir=str(tmp_path), force=True
+    )
+    assert "error" not in forced
+    # Extra inputs, a file-based function and a stale contract.
+    user = tmp_path / "mykernels.py"
+    user.write_text("def fused(x, w):\n    return x * w\n")
+    r2 = new_target("scaled", f"{user}:fused", "1024x1024", extra=["w:1024"], out_dir=str(tmp_path))
+    assert "error" not in r2, r2
+    b2 = Path(r2["files"]["baseline"]).read_text(encoding="utf-8")
+    assert "spec_from_file_location" in b2
+    assert "def reference(x, w):" in b2
+    assert "SHAPES = {'x': (1024, 1024), 'w': (1024,)}" in b2
+    # A separate reference function (module or file form) for baselines that cannot run in fp32.
+    r3 = new_target(
+        "attn",
+        "mymod:attn_cudnn",
+        "1x32x1x128",
+        extra=["k:1x8x32768x128", "v:1x8x32768x128"],
+        rotate=["k", "v"],
+        out_dir=str(tmp_path),
+        reference="mymod:attn_reference_fp32",
+    )
+    assert "error" not in r3, r3
+    b3 = Path(r3["files"]["baseline"]).read_text(encoding="utf-8")
+    assert "reference_fn = getattr(importlib.import_module('mymod'), 'attn_reference_fp32')" in b3
+    assert "baseline_fn = getattr(importlib.import_module('mymod'), 'attn_cudnn')" in b3
+    assert "ROTATE = ('k', 'v')" in b3
+    assert "def reference(x, k, v):" in b3
+    assert "return reference_fn(x.float(), k.float(), v.float()).to(k.dtype)" in b3
+    assert "reference_name='mymod:attn_reference_fp32 in fp32'" in b3
+    assert "reference_fn = baseline_fn" in baseline  # the default when --reference is absent
+    # Derived inputs: derive() turns the raw random tensors into what the call takes (a quantizer),
+    # the reference gets them as they are, and min_bytes sizes the rotation.
+    r4 = new_target(
+        "int4",
+        "paths:int4pack_mm",
+        "8192",
+        extra=["w:8192x8192"],
+        rotate=["w"],
+        out_dir=str(tmp_path),
+        reference="paths:reference_fp32",
+        derive="paths:quantize",
+        inputs="x,w_q,scales",
+        min_bytes=35684352,
+        flops=2 * 8192 * 8192,
+    )
+    assert "error" not in r4, r4
+    b4 = Path(r4["files"]["baseline"]).read_text(encoding="utf-8")
+    c4 = Path(r4["files"]["candidate"]).read_text(encoding="utf-8")
+    ast.parse(b4)
+    ast.parse(c4)
+    assert "derive_fn = getattr(importlib.import_module('paths'), 'quantize')" in b4
+    assert "SHAPES = {'x': (8192,), 'w': (8192, 8192)}  # raw random inputs, before derive()" in b4
+    assert "INPUTS = ('x', 'w_q', 'scales')" in b4
+    assert "MIN_BYTES = 35684352" in b4
+    assert "def reference(x, w_q, scales):" in b4
+    assert (
+        "return reference_fn(x, w_q, scales).to(TARGET.dtype)" in b4
+    )  # no .float(): codes stay codes
+    assert "min_bytes=MIN_BYTES" in b4
+    assert "derive=derive_fn, derive_name='paths:quantize'" in b4
+    assert "reference_name='paths:reference_fp32 on the derived inputs'" in b4
+    assert "def int4_candidate(x, w_q, scales):" in c4
+    assert "return baseline_fn(x, w_q, scales)" in c4
+    assert r4["derive"] == {"function": "paths:quantize", "inputs": ["x", "w_q", "scales"]}
+    assert r4["min_bytes"] == 35684352
+    assert r4["inputs"] == {"x": [8192], "w": [8192, 8192]}
+    # The list form of inputs and the file form of derive; without min_bytes the knob is still
+    # there, as None. min_bytes alone (no derive) adds only its line.
+    r5 = new_target(
+        "int4f",
+        f"{user}:fused",
+        "8192",
+        extra=["w:8192x8192"],
+        rotate=["w"],
+        out_dir=str(tmp_path),
+        reference=f"{user}:fused",
+        derive=f"{user}:fused",
+        inputs=["x", "w_q"],
+    )
+    assert "error" not in r5, r5
+    b5 = Path(r5["files"]["baseline"]).read_text(encoding="utf-8")
+    assert "sys.modules['_hk_user_mykernels_derive'] = _mod_derive_fn" in b5
+    assert "INPUTS = ('x', 'w_q')" in b5
+    assert "derive_name='mykernels.py:fused'" in b5
+    assert "MIN_BYTES = None  #" in b5
+    assert "min_bytes=MIN_BYTES" in b5
+    assert "min_bytes" not in r5
+    r6 = new_target("mb", "torch:relu", "16", out_dir=str(tmp_path), min_bytes=64)
+    b6 = Path(r6["files"]["baseline"]).read_text(encoding="utf-8")
+    assert "MIN_BYTES = 64  # bytes one call must read; sizes the rotation K" in b6
+    assert "min_bytes=MIN_BYTES" in b6
+    assert "derive" not in b6
+    assert "INPUTS" not in b6
+    # Without --derive nothing changes.
+    assert "derive" not in baseline
+    assert "INPUTS" not in baseline
+    assert "MIN_BYTES" not in baseline
+    assert "min_bytes" not in baseline
+    assert ".to(x.dtype)" in baseline
+    files["contract"].write_text("# stale\nPROTOCOL = 2\n", encoding="utf-8")
+    stale = new_target("other", "torch:relu", "16", out_dir=str(tmp_path))
+    assert "error" in stale
+    assert "differs" in stale["error"]
+
+
+def test_new_target_rejects_bad_input() -> None:
+    assert "error" in new_target("Bad-Name", "torch:relu", "16")
+    assert "error" in new_target("ok", "torchrelu", "16")  # no colon
+    assert "error" in new_target("ok", "torch:relu", "16x0")
+    assert "error" in new_target("ok", "torch:relu", "16", extra=["noshape"])
+    assert "error" in new_target("ok", "torch:relu", "16", rotate=["y"])
+    # derive needs inputs and a separate reference; inputs needs derive; min_bytes is a byte count.
+    assert "needs --inputs" in new_target("ok", "m:f", "16", derive="m:d", reference="m:r")["error"]
+    assert "needs --reference" in new_target("ok", "m:f", "16", derive="m:d", inputs="a,b")["error"]
+    assert (
+        "only goes with --derive"
+        in new_target("ok", "m:f", "16", inputs="a,b", reference="m:r")["error"]
+    )
+    assert (
+        "duplicate"
+        in new_target("ok", "m:f", "16", derive="m:d", inputs="a,a", reference="m:r")["error"]
+    )
+    assert (
+        "bad input name"
+        in new_target("ok", "m:f", "16", derive="m:d", inputs="1a", reference="m:r")["error"]
+    )
+    assert "error" in new_target("ok", "m:f", "16", derive="m:d", inputs=" , ", reference="m:r")
+    assert "error" in new_target("ok", "m:f", "16", derive="nocolon", inputs="a", reference="m:r")
+    assert "error" in new_target("ok", "m:f", "16", min_bytes=0)
+
+
+def test_new_target_tool_passes_derive_through(tmp_path: Path) -> None:
+    r = new_target(
+        "q",
+        "m:f",
+        "16",
+        extra=["w:16x16"],
+        rotate=["w"],
+        out_dir=str(tmp_path),
+        reference="m:r",
+        derive="m:d",
+        inputs=["x", "codes"],
+        min_bytes=128,
+    )
+    assert "error" not in r, r
+    assert r["derive"] == {"function": "m:d", "inputs": ["x", "codes"]}
+    assert r["min_bytes"] == 128
+    assert "def q_candidate(x, codes):" in Path(r["files"]["candidate"]).read_text(encoding="utf-8")

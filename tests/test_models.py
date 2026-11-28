@@ -1,13 +1,22 @@
+"""analyze_model(): one worker, its latency statistics, and the peaks and Hub leads it adds."""
+
+from __future__ import annotations
+
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from hotkernel import server
+from hotkernel.device import calibration
+from hotkernel.models import analyze
+from hotkernel.runtime import interpreter, process
+
+RMSNORM: dict[str, Any] = {"flops": 134217728, "bytes": 134217728}
 
 
 def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(server, "_python_or_error", lambda: "workload-python")
+    monkeypatch.setattr(interpreter, "python_or_error", lambda: "workload-python")
     calls = []
     shapes = {"name": "aten::rms_norm", "input_shapes": "[[32, 512]]"}
     trace = {
@@ -40,8 +49,8 @@ def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> N
             "cmd": cmd,
         }
 
-    monkeypatch.setattr(server, "_run", run)
-    report = server.analyze_model("target.py", n=3, try_compile=True, args=["--fixture"])
+    monkeypatch.setattr(process, "run", run)
+    report = analyze.analyze_model("target.py", n=3, try_compile=True, args=["--fixture"])
 
     assert len(calls) == 1
     assert calls[0][2:] == ["analyze", "target.py", "10", "3", "1", "--fixture"]
@@ -54,7 +63,9 @@ def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_model_roofline_requires_explicit_traffic() -> None:
-    report = server._model_roofline("rtx4090", 0, {"dtype": "bf16", "flops": 0, "bytes": 1_008_000})
+    report = analyze._model_roofline(
+        "rtx4090", 0, {"dtype": "bf16", "flops": 0, "bytes": 1_008_000}
+    )
     assert report["declared_workload"]["attainable_ms"] == pytest.approx(0.001)
     assert "compute_floor_for_profiled_ops_ms" not in report
 
@@ -67,8 +78,43 @@ def test_unlisted_model_device_accepts_its_own_rates() -> None:
         "peak_tflops": 50,
         "measured_mem_gbs": 200,
     }
-    report = server._model_roofline("unlisted GPU", 1_000_000_000, assumptions, sm="sm_121")
+    report = analyze._model_roofline("unlisted GPU", 1_000_000_000, assumptions, sm="sm_121")
     assert report["sm"] == "sm_121"
     assert report["device_peaks"] is None
     assert report["compute_floor_for_profiled_ops_ms"] == pytest.approx(0.02)
     assert report["declared_workload"]["attainable_ms_measured"] == pytest.approx(0.02)
+
+
+def test_analyze_model_resolves_gb10_peaks(monkeypatch: pytest.MonkeyPatch, gb10: str) -> None:
+    def worker(mode: str, *_: object, **__: object) -> dict[str, Any]:
+        if mode == "calibrate":
+            return {"uuid": gb10, "mem_gbs": 220.0, "bf16_tflops": 100.0}
+        trace = {
+            "kernels": [],
+            "tensor_copy_calls": 0,
+            "aten_ops": [],
+            "estimated_flops_per_call": 2_000_000_000,
+        }
+        return {
+            "device": {"name": "NVIDIA GB10", "sm": "sm_121", "uuid": gb10},
+            "samples_ms": [2, 3, 4],
+            "roofline_assumptions": {"dtype": "bf16", **RMSNORM},
+            "profile": trace,
+        }
+
+    monkeypatch.setattr(interpreter, "run_torch_worker", worker)
+    before = analyze.analyze_model("model.py", n=3)["roofline"]
+    assert "error" not in before
+    assert "Run calibrate()" in before["note"]
+    assert "compute_floor_for_profiled_ops_ms" not in before
+    assert (before["device_peaks"], before["sm"]) == (None, "sm_121")
+    assert before["missing_peaks"] == ["peak_tflops", "mem_gbs"]
+
+    calibration.calibrate()
+    after = analyze.analyze_model("model.py", n=3)["roofline"]
+    assert after["sources"]["peak_tflops_measured"] == "measured"
+    assert Path(after["calibration_file"]).is_file()
+    assert after["compute_floor_for_profiled_ops_ms_measured"] == pytest.approx(0.02)
+    assert after["declared_workload"]["attainable_ms_measured"] == pytest.approx(
+        134217728 / 220e9 * 1e3, abs=1e-5
+    )

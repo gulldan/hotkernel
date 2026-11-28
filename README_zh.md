@@ -103,6 +103,24 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 - **Roofline 估算。** `roofline()` 默认检测设备。规格表里的卡（5090、4090、3090、H100）用规格书数字；其他卡的带宽和 FP32 峰值从 CUDA 驱动属性算出。每个设备先跑一次 `calibrate`（或 `hotkernel calibrate`）：它实测拷贝带宽和 GEMM 峰值，`roofline` 和 `analyze_model` 以 `*_measured` 字段给出，`sources` 说明每个数字的来源。离线估算可传 `arch="sm_121"`，可选的 `peak_tflops` 和 `mem_gbs` 来自具体型号。
 - **仅支持 Linux。** 不支持 Windows 和 WSL2。`nsys` 和 `ncu` 来自 NVIDIA 的 CUDA apt 源；用 `dpkg-deb -x` 把 .deb 解包到 `~/opt/nvidia` 不需要 sudo，server 会自己在那里找到它们。Triton 的 wheel 自带 `cuobjdump` 和 `nvdisasm`，读 SASS 不需要装 CUDA toolkit。`ncu` 需要一次性开放 GPU 性能计数器权限：在 `/etc/modprobe.d/` 里写入 `options nvidia NVreg_RestrictProfilingToAdminUsers=0` 后重启，或以 root 运行 `ncu`。
 
+## 代码结构
+
+`src/hotkernel/` 按领域划分，每个 MCP 工具都在它所属领域的目录里：
+
+| 目录 | 内容 |
+|------|------|
+| `server.py`、`cli.py` | 接口：注册工具的 MCP 服务器（`hotkernel.server:mcp`）和 `hotkernel` 命令 |
+| `runtime/` | 运行命令、GPU 锁（`HOTKERNEL_LOCK`）、找带 torch 的解释器、找 nsys、ncu、cuobjdump 和 trtexec |
+| `workers/` | 在带 torch 的解释器里按路径启动的脚本：torch.profiler 与校准 worker，以及 `profile` 用的脚本运行器 |
+| `device/` | `gpu_info`、`calibrate`：nvidia-smi、驱动属性、规格表、各架构的 tensor core 类型、校准缓存 |
+| `roofline/` | `roofline`：各精度的地板、瓶颈判断和可达时间 |
+| `measurement/` | `bench`、`verify`、`record`：裁决规则、`results/` 日志和 `LEADERBOARD.md` |
+| `profiling/` | `torch_trace`、`profile`、`top_kernels`、`memory_transfers`、`disasm` |
+| `targets/` | `new_target` 和 `templates/contract.py`，即每个目标随附的契约 |
+| `hub/`、`models/`、`tensorrt/` | `compare_hub`、`analyze_model`、`profile_tensorrt` |
+
+依赖只有一个方向：接口导入各领域，各领域导入 `runtime/`，没有任何模块导入 `server.py` 或 `cli.py`。`tests/` 里的测试也按同样方式划分。
+
 ## 许可证
 
 Apache-2.0。

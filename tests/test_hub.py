@@ -1,9 +1,14 @@
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from hotkernel import server
+from hotkernel.hub.compare import compare_hub
+from hotkernel.measurement import timing
+from hotkernel.profiling import torch_profiler
+from hotkernel.runtime import interpreter, process
 
 
 @pytest.mark.parametrize(
@@ -25,8 +30,8 @@ def test_compare_hub_candidates(
     baseline.touch()
     checked = []
     profiles = []
-    monkeypatch.setattr(server, "_python_or_error", lambda: "python")
-    monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 0})
+    monkeypatch.setattr(interpreter, "python_or_error", lambda: "python")
+    monkeypatch.setattr(process, "run", lambda *_args, **_kwargs: {"returncode": 0})
 
     def verify(
         candidate: str, reference: str, *, n: int, warmup: int, **_kwargs: object
@@ -51,9 +56,9 @@ def test_compare_hub_candidates(
             "tensor_copy_calls": 16 if name == "liger" else 0,
         }
 
-    monkeypatch.setattr(server, "verify", verify)
-    monkeypatch.setattr(server, "torch_trace", trace)
-    result = server.compare_hub(baseline.name, cwd=str(tmp_path))
+    monkeypatch.setattr(timing, "verify", verify)
+    monkeypatch.setattr(torch_profiler, "torch_trace", trace)
+    result = compare_hub(baseline.name, cwd=str(tmp_path))
 
     assert result["operation"] == "silu_and_mul"
     assert result["recommended"] == recommended
@@ -67,7 +72,7 @@ def test_compare_hub_candidates(
 
 
 def test_compare_hub_unknown_operation_reports_catalog() -> None:
-    result = server.compare_hub("not_in_catalog_baseline.py")
+    result = compare_hub("not_in_catalog_baseline.py")
     assert "error" in result
     assert result["supported_operations"] == ["rmsnorm", "silu_and_mul"]
 
@@ -77,6 +82,6 @@ def test_compare_hub_missing_optional_dependency(
 ) -> None:
     baseline = tmp_path / "rmsnorm_baseline.py"
     baseline.touch()
-    monkeypatch.setattr(server, "_python_or_error", lambda: "python")
-    monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 1})
-    assert "HOTKERNEL_PYTHON" in server.compare_hub(str(baseline))["error"]
+    monkeypatch.setattr(interpreter, "python_or_error", lambda: "python")
+    monkeypatch.setattr(process, "run", lambda *_args, **_kwargs: {"returncode": 1})
+    assert "HOTKERNEL_PYTHON" in compare_hub(str(baseline))["error"]

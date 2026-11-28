@@ -23,7 +23,7 @@ hub = ["kernels>=0.19.1"]
 dev = ["pytest>=9.2.0", "ruff>=0.17.6", "ty>=0.0.112"]
 
 [project.scripts]
-hotkernel = "hotkernel.server:main"
+hotkernel = "hotkernel.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/gulldan/hotkernel"
@@ -66,7 +66,8 @@ ignore = [
 ]
 # Triton reads JIT kernel argument annotations, so kernel arguments stay bare.
 "examples/rmsnorm_candidate.py" = ["ANN001", "ANN201", "ANN202"]
-"src/hotkernel/templates/**" = ["INP001"]  # data copied next to targets, never imported
+"src/hotkernel/targets/templates/**" = ["INP001"]  # data copied next to targets, never imported
+"src/hotkernel/workers/**" = ["INP001"]  # run by path in the user's interpreter, never imported
 "scripts/**" = [
   "INP001",        # standalone scripts run from their own directory, not a package
   "T201",          # these command-line tools report on stdout

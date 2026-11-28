@@ -1,0 +1,278 @@
+"""bench(), verify() and the verdict rules on stub scripts, and record()'s leaderboard."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hotkernel.measurement.leaderboard import record
+from hotkernel.measurement.timing import bench, verify
+from hotkernel.measurement.verdict import decide
+from hotkernel.runtime import process
+
+B = [0.330, 0.325, 0.328, 0.331, 0.327, 0.329, 0.326]  # baseline-like samples, ms
+
+
+def test_decide_faster_when_gap_beats_noise() -> None:
+    c = [0.110, 0.108, 0.112, 0.109, 0.111, 0.110, 0.108]
+    d = decide(B, c, [True] * 7, [True] * 7, [])
+    assert d["verdict"] == "faster"
+    assert d["significant"]
+    assert d["speedup"] == pytest.approx(0.328 / 0.1097, rel=1e-3)
+    assert d["baseline"]["n"] == 7
+    assert d["candidate"]["std_ms"] > 0
+
+
+def test_decide_inconclusive_inside_noise() -> None:
+    c = [0.329, 0.326, 0.327, 0.330, 0.328, 0.327, 0.329]
+    d = decide(B, c, [True] * 7, [True] * 7, [])
+    assert d["verdict"] == "inconclusive"
+    assert not d["significant"]
+    assert d["speedup"] is not None  # reported, but not a win
+
+
+def test_decide_slower() -> None:
+    c = [0.50, 0.51, 0.49, 0.50, 0.52, 0.50, 0.51]
+    assert decide(B, c, [True] * 7, [True] * 7, [])["verdict"] == "slower"
+
+
+def test_decide_incorrect_reports_no_speedup() -> None:
+    c = [0.01] * 7  # absurdly fast, but one run failed the check
+    d = decide(B, c, [True] * 7, [True] * 6 + [False], [])
+    assert d["verdict"] == "incorrect"
+    assert d["speedup"] is None
+    assert "no speedup" in d["reason"]
+
+
+def test_decide_invalid_on_contract_mismatch_or_bad_baseline() -> None:
+    c = [0.01] * 7
+    assert decide(B, c, [True] * 7, [True] * 7, ["shape"])["verdict"] == "invalid"
+    assert decide(B, c, [False] + [True] * 6, [True] * 7, [])["verdict"] == "invalid"
+
+
+def _contract_script(path: Path, *, ok: bool = True, **line: object) -> str:
+    line = {
+        "ms": 1.0,
+        "ok": ok,
+        "shape": [4],
+        "dtype": "bf16",
+        "iters": 5,
+        "seed": 0,
+        "rtol": 0.02,
+        "atol": 0.02,
+        **line,
+    }
+    path.write_text(f"import json, sys\nprint(json.dumps({line!r}))\nsys.exit({int(not ok)})\n")
+    return str(path)
+
+
+def test_verify_and_bench_on_stub_scripts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    base = _contract_script(tmp_path / "base.py")
+    loose = _contract_script(tmp_path / "loose.py", rtol=0.5)
+    v = verify(loose, base, n=2, warmup=0)
+    assert v["verdict"] == "invalid"
+    assert v["contract_mismatch"] == ["rtol"]
+    one = verify(base, base, n=1)
+    assert "error" in one
+    assert "verdict" not in one
+    b = bench(_contract_script(tmp_path / "wrong.py", ok=False), n=2, warmup=0)
+    assert "error" not in b, b
+    assert b["all_ok"] is False
+    assert b["mean_ms"] == 1.0
+    assert len(b["samples"]) == 2
+    assert "error" in bench(base, n=0)
+
+
+def test_verify_holds_exact_mode_and_cases_to_the_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    base = _contract_script(
+        tmp_path / "base.py", exact=True, cases="edge_cases", cases_failed_at=None
+    )
+    loose = _contract_script(tmp_path / "loose.py", cases="edge_cases", cases_failed_at=None)
+    fewer = _contract_script(tmp_path / "fewer.py", exact=True)
+    for candidate, dropped in ((loose, "exact"), (fewer, "cases")):
+        v = verify(candidate, base, n=2, warmup=0)
+        assert v["contract_mismatch"] == [dropped], v
+    wrong = _contract_script(
+        tmp_path / "wrong.py", ok=False, exact=True, cases="edge_cases", cases_failed_at=1
+    )
+    assert verify(wrong, base, n=2, warmup=0)["verdict"] == "incorrect"
+
+
+def test_gpu_runs_wait_for_the_shared_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = tmp_path / "gpu.lock"
+    monkeypatch.setenv("HOTKERNEL_LOCK", str(lock))
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    script = _contract_script(tmp_path / "t.py")
+    done: list[dict[str, Any]] = []
+    with lock.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)  # someone else is timing on this GPU
+        waiting = threading.Thread(target=lambda: done.append(bench(script, n=1, warmup=0)))
+        waiting.start()
+        waiting.join(1.0)
+        assert waiting.is_alive()
+        assert not done
+        assert process.run([sys.executable, "-c", "pass"])["returncode"] == 0  # not a GPU run
+    waiting.join(60)
+    assert done[0]["all_ok"] is True
+
+
+def _fake_verify(verdict: str, speedup: float | None = None) -> dict[str, Any]:
+    return {
+        "verdict": verdict,
+        "speedup": speedup,
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "power_limit_w": 575.0,
+        "baseline": {"n": 7, "mean_ms": 0.3281, "std_ms": 0.002},
+        "candidate": {"n": 7, "mean_ms": 0.1097, "std_ms": 0.001},
+    }
+
+
+def test_record_writes_log_and_regenerates_board(  # noqa: PLR0915 -- one scenario, end to end
+    tmp_path: Path,
+) -> None:
+    out = record(
+        "rmsnorm",
+        _fake_verify("faster", 2.991),
+        note="fused | one pass",
+        who="tester",
+        cwd=str(tmp_path),
+    )
+    assert "error" not in out, out
+    log = Path(out["log"])
+    assert log.exists()
+    assert json.loads(log.read_text())["verify"]["verdict"] == "faster"
+    board = (tmp_path / "LEADERBOARD.md").read_text()
+    assert board.startswith("# Leaderboard")
+    assert (
+        "| rmsnorm | NVIDIA GeForce RTX 5090 | 575 W | 0.3281 (7) | 0.1097 (7) | 2.99x | "
+        "fused / one pass ([log](results/rmsnorm/" in board
+    )
+    assert out["rows"] == 1
+    assert out["superseded_rows"] == 0
+    assert out["improved_on_best"] is True
+    assert out["keep"] is True
+    assert out["previous_best_candidate_ms"] is None
+    # A later 'faster' row that is slower than the best so far is not a keep.
+    slower = _fake_verify("faster", 2.0)
+    slower["candidate"]["mean_ms"] = 0.1600
+    r2 = record("rmsnorm", slower, who="tester", cwd=str(tmp_path))
+    assert r2["verdict"] == "faster"
+    assert r2["keep"] is False
+    assert r2["previous_best_candidate_ms"] == 0.1097
+    better = _fake_verify("faster", 3.5)
+    better["candidate"]["mean_ms"] = 0.0900
+    r3 = record("rmsnorm", better, who="tester", cwd=str(tmp_path))
+    assert r3["keep"] is True
+    assert r3["previous_best_candidate_ms"] == 0.1097
+    # A re-run of the same code lands within noise of the best: not a keep, but nothing to revert.
+    rerun = _fake_verify("faster", 3.5)
+    rerun["candidate"]["mean_ms"] = 0.0905
+    r3b = record("rmsnorm", rerun, who="tester", cwd=str(tmp_path))
+    assert r3b["keep"] is False
+    assert r3b["equivalent_to_best"] is True
+    assert "nothing to revert" in r3b["advice"]
+    Path(r3b["log"]).unlink()
+    # `keep` is scoped to rows with the same who; the all-time best is reported separately.
+    other = _fake_verify("faster", 2.5)
+    other["candidate"]["mean_ms"] = 0.1300
+    r4 = record("rmsnorm", other, who="agent:x, run 2", cwd=str(tmp_path))
+    assert r4["keep"] is True
+    assert r4["previous_best_candidate_ms"] is None
+    assert r4["all_time_best_candidate_ms"] == 0.0900
+    assert r4["all_time_best_log"].endswith(Path(r3["log"]).name)
+    for p in (Path(r2["log"]), Path(r3["log"]), Path(r4["log"])):
+        p.unlink()
+    # Other JSON under results/ (bench output, profiles) must not become rows.
+    (tmp_path / "results" / "rmsnorm" / "bench_baseline_n5.json").write_text(
+        '{"n": 5, "mean_ms": 0.3}'
+    )
+    (tmp_path / "results" / "profiles").mkdir()
+    (tmp_path / "results" / "profiles" / "torch_trace.json").write_text('{"kernels": []}')
+    for verdict, cell in (
+        ("inconclusive", "no gain"),
+        ("slower", "no gain"),
+        ("incorrect", "incorrect"),
+        ("invalid", "invalid"),
+    ):
+        r = record("rmsnorm", _fake_verify(verdict, 1.1), cwd=str(tmp_path))
+        assert r["speedup_cell"] == cell
+    rows = [
+        line
+        for line in (tmp_path / "LEADERBOARD.md").read_text().splitlines()
+        if line.startswith("| rmsnorm")
+    ]
+    assert len(rows) == 5
+    # The table is a pure function of the logs: delete one, re-record, and it is gone.
+    log.unlink()
+    r = record("softmax", _fake_verify("faster", 1.5), who="tester", cwd=str(tmp_path))
+    text = (tmp_path / "LEADERBOARD.md").read_text()
+    assert r["rows"] == 5
+    assert "2.99x" not in text
+    assert "| softmax |" in text
+    assert text.index("| rmsnorm |") < text.index("| softmax |")  # sorted by target
+
+
+def test_record_lists_superseded_logs_separately(tmp_path: Path) -> None:
+    record("rmsnorm", _fake_verify("faster", 1.5), who="tester", cwd=str(tmp_path))
+    old = tmp_path / "results" / "rmsnorm" / "superseded-no-l2-flush"
+    old.mkdir()
+    (old / "20260101-000000.json").write_text(
+        json.dumps(
+            {
+                "target": "rmsnorm",
+                "note": "old timing",
+                "who": "tester",
+                "commit": "abc1234",
+                "recorded_at": "20260101-000000",
+                "verify": _fake_verify("faster", 3.9),
+            }
+        )
+    )
+    r = record("rmsnorm", _fake_verify("inconclusive", 1.0), who="tester", cwd=str(tmp_path))
+    assert r["rows"] == 2
+    assert r["superseded_rows"] == 1
+    text = (tmp_path / "LEADERBOARD.md").read_text()
+    main, sup = text.split("## Superseded, not counted")
+    assert "3.90x" not in main
+    assert "| no-l2-flush | rmsnorm |" in sup
+    assert "3.90x" in sup
+    assert "2026-01-01" in sup
+
+
+def test_record_separates_models_with_the_same_architecture(tmp_path: Path) -> None:
+    first: dict[str, Any] = _fake_verify("faster", 2) | {"gpu": "GPU A", "sm": "sm_89"}
+    second = first | {"gpu": "GPU B"}
+    for sample in (first, second):
+        result = record("target", sample, who="runner", cwd=str(tmp_path))
+        assert result["keep"]
+        assert result["all_time_best_candidate_ms"] is None
+    rerun = record("target", first, who="runner", cwd=str(tmp_path))
+    assert not rerun["keep"]
+    assert rerun["previous_best_candidate_ms"] == first["candidate"]["mean_ms"]
+
+
+def test_record_rerun_of_best_that_does_not_reproduce(tmp_path: Path) -> None:
+    record("t", _fake_verify("faster", 2.99), who="runner", cwd=str(tmp_path))
+    rerun = record("t", _fake_verify("inconclusive"), who="runner", cwd=str(tmp_path))
+    assert (rerun["keep"], rerun["equivalent_to_best"]) == (False, True)
+    assert "did not reproduce" in rerun["advice"]
+    wrong = record("t", _fake_verify("incorrect"), who="runner", cwd=str(tmp_path))
+    assert (wrong["equivalent_to_best"], wrong["advice"]) == (
+        False,
+        "revert or fix the candidate; this row is not a win",
+    )
+
+
+def test_record_rejects_garbage() -> None:
+    assert "error" in record("x", "not json")
+    assert "error" in record("x", {"verdict": "faster"})
