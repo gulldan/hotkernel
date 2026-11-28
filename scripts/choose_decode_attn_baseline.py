@@ -98,7 +98,7 @@ def main(argv=None) -> int:
         r = server.bench(script, n=a.n, args=["--backend", be], timeout=900)
         if "error" in r:
             d = r.get("detail")
-            tail = (d.get("stderr", "") if isinstance(d, dict) else str(d or ""))[-400:]
+            tail = (d.get("stderr_tail", "") if isinstance(d, dict) else str(d or ""))[-400:]
             rows[be] = {"path_used": PATH_USED[be], "runs": False, "all_ok": False,
                         "error": r["error"], "stderr_tail": tail}
             print(f"{be:9s} ERROR {r['error'][:100]}")

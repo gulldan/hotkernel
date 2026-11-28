@@ -42,3 +42,4 @@ include = ["src/hotkernel", "skills", "README.md", "README_zh.md", "LICENSE", "p
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+extend-exclude = ["results"]

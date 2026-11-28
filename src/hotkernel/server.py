@@ -128,8 +128,8 @@ def _python_or_error() -> tuple[str | None, dict | None]:
 
 
 def _python() -> str:
-    """Best guess for places that only need an interpreter path (Triton's bundled cuobjdump,
-    profile commands); tools that run a target use _python_or_error() and fail loudly."""
+    """Best guess for places that only need an interpreter path (Triton's bundled cuobjdump);
+    tools that run a target use _python_or_error() and fail loudly."""
     py, _ = _python_or_error()
     return py or sys.executable
 
@@ -263,9 +263,9 @@ def gpu_info() -> dict:
         name = row[0].strip()
         spec = gpus.lookup(name)
         gpus_out.append({
-            "name": name, "driver": row[1].strip(), "memory_mib": float(row[2]),
-            "power_limit_w": float(row[3]) if row[3].strip() not in ("", "[N/A]") else None,
-            "compute_cap": row[4].strip(), "max_sm_clock_mhz": float(row[5]),
+            "name": name, "driver": row[1].strip(), "memory_mib": _num(row[2]),
+            "power_limit_w": _num(row[3]),
+            "compute_cap": row[4].strip(), "max_sm_clock_mhz": _num(row[5]),
             "roofline_entry": spec.as_dict() if spec else None,
         })
     return {"gpus": gpus_out, "platform": sys.platform,
@@ -301,36 +301,27 @@ def bench(script: str, n: int = 5, args: list[str] | None = None, cwd: str | Non
           timeout: int = _DEFAULT_TIMEOUT, warmup: int = 1) -> dict:
     """Run a Python script n times in the user's interpreter and aggregate its timing.
     Contract: the script prints one JSON line to stdout containing at least {"ms": <float>}
-    and optionally {"ok": <bool>} for a correctness check. Returns mean/std/min over the n
-    timed runs plus every raw sample, so a LEADERBOARD row can cite n and seed."""
+    and optionally {"ok": <bool>} for a correctness check. A run that prints ok=false counts as
+    a sample (all_ok is then false); a run without the JSON line is an error. Returns mean/sample
+    std/min over the n timed runs plus every raw sample, so a LEADERBOARD row can cite n and seed."""
+    if n < 1 or warmup < 0:
+        return {"error": "Use n >= 1 and warmup >= 0"}
     py, err = _python_or_error()
     if err:
         return err
     cmd = [py, script, *(args or [])]
-    samples: list[float] = []
-    oks: list[bool] = []
-    raw: list[dict] = []
+    runs = []
     for i in range(warmup + n):
-        r = _run(cmd, cwd=cwd, timeout=timeout)
+        r = _run_target(cmd, cwd, timeout)
         if "error" in r:
-            return r
-        if r["returncode"] != 0:
-            return {"error": f"script failed on run {i}", "detail": r}
-        j = _last_json_line(r["stdout"])
-        if not j or "ms" not in j:
-            return {"error": "script did not print a JSON line with an 'ms' field",
-                    "stdout_tail": r["stdout"][-2000:]}
-        if i < warmup:
-            continue
-        samples.append(float(j["ms"]))
-        oks.append(bool(j.get("ok", True)))
-        raw.append(j)
+            return {"error": f"script failed on run {i}: {r['error']}", "cmd": cmd,
+                    "detail": {k: v for k, v in r.items() if k != "error"}}
+        if i >= warmup:
+            runs.append(r)
+    raw = [r["json"] for r in runs]
     return {
-        "cmd": cmd, "n": n, "warmup": warmup,
-        "mean_ms": round(statistics.fmean(samples), 4),
-        "std_ms": round(statistics.pstdev(samples), 4) if n > 1 else 0.0,
-        "min_ms": round(min(samples), 4), "max_ms": round(max(samples), 4),
-        "all_ok": all(oks), "samples": raw,
+        "cmd": cmd, "warmup": warmup, **_stats([r["ms"] for r in runs]),
+        "all_ok": all(r["ok"] for r in runs), "samples": raw,
         "roofline_inputs": {k: raw[0].get(k) for k in ("min_bytes", "flops") if k in raw[0]},
     }
 
@@ -399,7 +390,10 @@ def profile(cmd: list[str], tool: str = "nsys", out_dir: str = "results/profiles
     # absolute so the agent can pass them straight to top_kernels() or read them.
     cwd, out_dir = _local_path(cwd), _local_path(out_dir) or out_dir
     if cmd and cmd[0] in ("python", "python3", "py"):
-        cmd = [_python(), *cmd[1:]]  # the interpreter that has the user's torch, not PATH's
+        py, err = _python_or_error()  # the interpreter that has the user's torch, not PATH's
+        if err:
+            return err
+        cmd = [py, *cmd[1:]]
     base = Path(cwd) if cwd else Path.cwd()
     out = Path(out_dir) if Path(out_dir).is_absolute() else base / out_dir
     out = out.resolve()
@@ -813,7 +807,9 @@ def _decide(b: list[float], c: list[float], b_ok: list[bool], c_ok: list[bool],
     if mismatch:
         out.update(verdict="invalid", speedup=None,
                    reason="baseline and candidate disagree on " + ", ".join(mismatch)
-                          + "; a candidate must keep the baseline's shape, dtype, iters and seed")
+                          + "; a candidate must hand its function to the baseline's run() and keep "
+                            "its target, shapes, rotation, derived inputs, dtype, iters, seed, "
+                            "tolerances, reference and timing")
         return out
     if not all(b_ok):
         out.update(verdict="invalid", speedup=None,
@@ -849,9 +845,12 @@ def verify(candidate: str, baseline: str, n: int = 7, warmup: int = 2,
     discards the warmup pairs, and returns mean/std/min for both plus a verdict:
     'faster' or 'slower' when |mean_b - mean_c| > 2*sqrt(std_b^2/n + std_c^2/n),
     'inconclusive' otherwise, 'incorrect' if the candidate printed ok=false in any run (then no
-    speedup is reported), 'invalid' if the two scripts disagree on shape/dtype/iters/seed or the
-    baseline fails its own check. Also records gpu, driver, power limit, timestamp and the exact
-    commands. Pass the result to record()."""
+    speedup is reported), 'invalid' if the two scripts disagree on target, shape(s), rotation,
+    derive/inputs, dtype, iters, seed, rtol/atol, reference or protocol/timing, or the
+    baseline fails its own check. Needs n >= 2. Also records gpu, driver, power limit, timestamp
+    and the exact commands. Pass the result to record()."""
+    if n < 2 or warmup < 0:
+        return {"error": "Use n >= 2 and warmup >= 0"}
     py, err = _python_or_error()
     if err:
         return err
@@ -877,10 +876,11 @@ def verify(candidate: str, baseline: str, n: int = 7, warmup: int = 2,
             else:
                 c_ms.append(r["ms"]); c_ok.append(r["ok"]); c_json = c_json or r["json"]
     assert b_json is not None and c_json is not None
-    # The candidate must measure the same thing the same way: shape, dtype, iteration count,
-    # seed, and the timing protocol (a candidate timed under an older protocol is not
-    # comparable, whatever its number says).
-    mismatch = [k for k in ("shape", "dtype", "iters", "seed", "protocol", "timing")
+    # The candidate must measure the same thing the same way: same inputs, iteration count,
+    # seed, correctness bar, and timing protocol (a candidate timed under an older protocol, or
+    # checked with looser tolerances, is not comparable, whatever its number says).
+    mismatch = [k for k in ("shape", "dtype", "iters", "seed", "protocol", "timing", "target",
+                            "shapes", "rotate", "rtol", "atol", "reference", "derive", "inputs")
                 if k in b_json and b_json.get(k) != c_json.get(k)]
     out = _decide(b_ms, c_ms, b_ok, c_ok, mismatch)
     out.update({
@@ -1278,76 +1278,53 @@ def new_target(target: str, from_: str, shape: str, dtype: str = "bf16",
 
 def main() -> None:
     """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
+    import argparse
+
     argv = sys.argv[1:]
-    if argv and argv[0] == "new":
+    if argv[:1] == ["new"]:
         from .newtarget import main as new_main
         sys.exit(new_main(argv[1:]))
-    if argv and argv[0] == "hub":
-        import argparse
+    parser = argparse.ArgumentParser(prog="hotkernel",
+                                     description="With no command, start the MCP server (stdio).")
+    parser.add_argument("-V", "--version", action="version", version=f"hotkernel {__version__}")
+    commands = parser.add_subparsers(metavar="command")
+    commands.add_parser("new", help="Scaffold a target from your function (see hotkernel new -h).")
 
-        parser = argparse.ArgumentParser(
-            prog="hotkernel hub", description="Compare pinned Hub kernels with a HotKernel target."
-        )
-        parser.add_argument("baseline")
-        parser.add_argument("--operation", help="Defaults to the name of the baseline target.")
-        parser.add_argument("-n", type=int, default=5, help="Number of measured pairs per candidate.")
-        parser.add_argument("--warmup", type=int, default=1, help="Warmup pairs per candidate.")
-        options = parser.parse_args(argv[1:])
-        result = compare_hub(options.baseline, options.operation, options.n, options.warmup)
-        print(json.dumps(result, indent=2))
-        sys.exit(1 if "error" in result or result["status"] == "unavailable" else 0)
-    if argv and argv[0] == "analyze":
-        import argparse
+    def command(name: str, tool, text: str) -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, help=text, description=text)
+        sub.set_defaults(tool=tool)
+        return sub
 
-        parser = argparse.ArgumentParser(
-            prog="hotkernel analyze", description="Measure and profile a warmed PyTorch model.",
-        )
-        parser.add_argument("script", help="Python file exporting prepare_profile().")
-        parser.add_argument("-n", type=int, default=20, help="Number of measured calls.")
-        parser.add_argument("--top", type=int, default=10, help="Rows per profile table.")
-        parser.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
-        options = parser.parse_args(argv[1:])
-        result = analyze_model(options.script, options.n, options.top, options.try_compile)
-        print(json.dumps(result, indent=2))
-        sys.exit(int("error" in result))
-    if argv and argv[0] == "tensorrt":
-        import argparse
-
-        parser = argparse.ArgumentParser(prog="hotkernel tensorrt",
-                                         description="Profile an engine or read trtexec exports.")
-        parser.add_argument("engine", nargs="?", default="")
-        parser.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")
-        parser.add_argument("--load-inputs", default="", help="trtexec input files, e.g. input:pixels.bin")
-        parser.add_argument("-n", type=int, default=40, help="Minimum number of timed inferences")
-        parser.add_argument("--top", type=int, default=10)
-        parser.add_argument("--times", dest="times_file", default="", help="Saved --exportTimes JSON")
-        parser.add_argument("--layers", dest="layers_file", default="", help="Saved --exportProfile JSON")
-        parser.add_argument("--out-dir", default="results/profiles")
-        result = profile_tensorrt(**vars(parser.parse_args(argv[1:])))
-        print(json.dumps(result, indent=2))
-        sys.exit(int("error" in result))
-    if argv and argv[0] == "transfers":
-        import argparse
-
-        parser = argparse.ArgumentParser(prog="hotkernel transfers",
-                                         description="Read CUDA copy volumes and times by direction.")
-        parser.add_argument("sqlite_file", help="Nsight Systems SQLite export")
-        result = memory_transfers(parser.parse_args(argv[1:]).sqlite_file)
-        print(json.dumps(result, indent=2))
-        sys.exit(int("error" in result))
-    if argv and argv[0] in ("--version", "-V"):
-        print(f"hotkernel {__version__}")
+    hub = command("hub", compare_hub, "Compare pinned Hub kernels with a HotKernel target.")
+    hub.add_argument("baseline")
+    hub.add_argument("--operation", help="Defaults to the name of the baseline target.")
+    hub.add_argument("-n", type=int, default=5, help="Number of measured pairs per candidate.")
+    hub.add_argument("--warmup", type=int, default=1, help="Warmup pairs per candidate.")
+    analyze = command("analyze", analyze_model, "Measure and profile a warmed PyTorch model.")
+    analyze.add_argument("script", help="Python file exporting prepare_profile().")
+    analyze.add_argument("-n", type=int, default=20, help="Number of measured calls.")
+    analyze.add_argument("--top", type=int, default=10, help="Rows per profile table.")
+    analyze.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
+    trt = command("tensorrt", profile_tensorrt, "Profile an engine or read trtexec exports.")
+    trt.add_argument("engine", nargs="?", default="")
+    trt.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")
+    trt.add_argument("--load-inputs", default="", help="trtexec input files, e.g. input:pixels.bin")
+    trt.add_argument("-n", type=int, default=40, help="Minimum number of timed inferences")
+    trt.add_argument("--top", type=int, default=10)
+    trt.add_argument("--times", dest="times_file", default="", help="Saved --exportTimes JSON")
+    trt.add_argument("--layers", dest="layers_file", default="", help="Saved --exportProfile JSON")
+    trt.add_argument("--out-dir", default="results/profiles")
+    transfers = command("transfers", memory_transfers,
+                        "Read CUDA copy volumes and times by direction.")
+    transfers.add_argument("sqlite_file", help="Nsight Systems SQLite export")
+    options = vars(parser.parse_args(argv))
+    tool = options.pop("tool", None)
+    if tool is None:
+        _mcp_server().run()
         return
-    if argv and argv[0] in ("-h", "--help"):
-        print("usage: hotkernel            start the MCP server (stdio)\n"
-              "       hotkernel new ...    scaffold a target from your function (see `hotkernel new -h`)\n"
-              "       hotkernel hub ...    compare ready Hub kernels (see hotkernel hub -h)\n"
-              "       hotkernel analyze ... profile a PyTorch model (see hotkernel analyze -h)\n"
-              "       hotkernel tensorrt ... profile a TensorRT engine or read saved timings\n"
-              "       hotkernel transfers ... read CUDA memory transfers from an Nsight SQLite export\n"
-              "       hotkernel --version")
-        return
-    _mcp_server().run()
+    result = tool(**options)
+    print(json.dumps(result, indent=2))
+    sys.exit(int("error" in result or result.get("status") == "unavailable"))
 
 
 if __name__ == "__main__":

@@ -63,10 +63,12 @@ def rotation_k(pair_bytes: int) -> int:
     return max(2, math.floor(2 * l2_bytes() / max(pair_bytes, 1)) + 1)
 
 
-def time_kernel(fn, inputs: list[tuple], iters: int = 50, warmup: int | None = None) -> float:
+def time_kernel(fn, inputs: list[tuple], iters: int = 50, warmup: int | None = None,
+                outputs: list | None = None) -> float:
     """Mean milliseconds per call of fn(*inputs[i % K]) over `iters` timed calls, cycling the
     K input tuples. fn must return a freshly allocated tensor (its output); the last K outputs
-    are held so outputs rotate too. Warmup covers every input at least twice."""
+    are held so outputs rotate too. Warmup covers every input at least twice. If `outputs` is a
+    list, the outputs of the last min(iters, K) timed calls are appended to it, oldest first."""
     k = len(inputs)
     held: collections.deque = collections.deque(maxlen=k)
     for i in range(2 * k + 3 if warmup is None else warmup):
@@ -81,6 +83,8 @@ def time_kernel(fn, inputs: list[tuple], iters: int = 50, warmup: int | None = N
         held.append(out)  # frees the oldest output after the event; the ring keeps rotating
         events.append((start, end))
     torch.cuda.synchronize()
+    if outputs is not None:
+        outputs.extend(list(held)[-min(iters, k):])
     return sum(s.elapsed_time(e) for s, e in events) / iters
 
 
@@ -157,9 +161,14 @@ class Target:
                 rotated[n][i] = None
         return derived
 
+    def _matches(self, out, args: tuple) -> bool:
+        ref = self.reference(*args)
+        return bool(torch.allclose(out.float(), ref.float(), rtol=self.rtol, atol=self.atol))
+
     def run(self, fn, impl: str, extra: dict | None = None) -> None:
-        """Check fn against the reference, time it under protocol 3, print the JSON line, exit
-        0 if correct and 1 if not. The candidate's only job is to pass fn."""
+        """Check fn against the reference on its first call and on every timed call still held
+        at the end (one per input set), time it under protocol 3, print the JSON line, exit 0
+        if all match and 1 if not. The candidate's only job is to pass fn."""
         rotated_bytes = sum(math.prod(self.shapes[n]) * torch.finfo(self.dtype).bits // 8
                             for n in self.rotate)
         # K is sized from the bytes one call must read: the rotated inputs plus the output,
@@ -170,8 +179,7 @@ class Target:
         inputs = self.make_inputs(k)
 
         out = fn(*inputs[0])
-        ref = self.reference(*inputs[0])
-        ok = bool(torch.allclose(out.float(), ref.float(), rtol=self.rtol, atol=self.atol))
+        ok = self._matches(out, inputs[0])
         if self.derive is not None:  # what actually differs between sets after derive()
             rotated_bytes = sum(_nbytes(a) for a, b in zip(inputs[0], inputs[1], strict=True) if a is not b)
         pair_bytes = rotated_bytes + _nbytes(out)
@@ -180,9 +188,12 @@ class Target:
         if k_needed > k:
             inputs = self.make_inputs(k_needed)
             k = k_needed
-        del out, ref
+        del out
 
-        ms = time_kernel(fn, inputs, iters=self.iters)
+        timed: list = []
+        ms = time_kernel(fn, inputs, iters=self.iters, outputs=timed)
+        first = self.iters - len(timed)
+        ok = ok and all(self._matches(o, inputs[(first + j) % k]) for j, o in enumerate(timed))
         min_bytes = pair_bytes if self.min_bytes is None else self.min_bytes
         line = {
             "ms": round(ms, 5), "ok": ok,
