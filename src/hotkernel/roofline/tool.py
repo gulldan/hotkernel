@@ -26,8 +26,10 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     to get the bound, the attainable TFLOPS and attainable_ms. Rates come from peak_tflops (for
     dtype) and mem_gbs when passed, else the spec sheet for known cards, else the device
     attributes (bandwidth and FP32). After calibrate() has run on the active device, its copy
-    bandwidth and GEMM TFLOPS give attainable_ms_measured, the floor a kernel can realistically
-    get within 10% of; measured_mem_gbs overrides the measured bandwidth. `sources` says where
+    bandwidth and library GEMM TFLOPS give attainable_ms_measured, the measured reference a
+    kernel can realistically get within 10% of (not a hard floor: a read-heavy kernel can
+    stream faster than a copy, a tuned one can beat the library); measured_mem_gbs overrides
+    the measured bandwidth. `sources` says where
     each number came from. For offline estimates pass a GPU name or arch such as 'sm_89' or
     '12.1'; an SM identifies an instruction set, not a model's peaks. dtype: fp64 | fp32 | tf32
     | fp16 | bf16 | fp8 | mxfp8 | fp6 | mxfp6 | nvfp4 | mxfp4 | int8 | int4. `precisions` gives

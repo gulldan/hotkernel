@@ -12,11 +12,11 @@ hotkernel 是一个 MCP server 加一个 skill（`kernel-speedrun`），给 Clau
 
 1. **分析模型。** `analyze_model` 运行你的脚本，报告 p50/p95 延迟、峰值显存、CPU 和 GPU 热点、最耗时的 kernel 和算子、已剖析算子的计算下限，以及可以替换某个算子的 Hugging Face kernel。`--try-compile` 额外对比 `torch.compile`。TensorRT 引擎用 `profile_tensorrt` 做同样的事。
 2. **隔离一个热点算子。** `new_target` 把任意 PyTorch 函数变成一个目标：固定的基线、要修改的候选，以及两者共同导入的契约。对 `silu_and_mul` 和 `rmsnorm`，`compare_hub` 先试现成的 Hub kernel。
-3. **了解这块 GPU。** `gpu_info` 给出架构、tensor core 支持的类型，以及 tile 必须满足的上限。`calibrate` 按类型实测拷贝带宽和 GEMM 峰值，让 `roofline` 给出真正够得着的下限。
+3. **了解这块 GPU。** `gpu_info` 给出架构、tensor core 支持的类型，以及 tile 必须满足的上限。`calibrate` 按类型实测拷贝带宽和库 GEMM 峰值，`roofline` 把它们作为规格表之外更现实的参考。这是参考值，不是硬性下限：读多写少或调得好的 kernel 可以超过它。
 4. **观察。** `torch_trace` 或 `profile`（nsys、ncu）找出占主导的 kernel。`roofline` 判断它受带宽还是算力限制，它的 `precisions` 显示改用 fp8、int8 或 nvfp4 能赢多少。`disasm` 读 SASS：跑的是哪些 tensor core 指令，寄存器有没有溢出。
 5. **只改一处**候选代码。
 6. **验证。** `verify` 交替运行基线和候选，给出 `faster`、`slower`、`inconclusive`、`incorrect` 或 `invalid`。
-7. **保留或回滚。** `record` 记录每一次结果，并说明它是否超过目前最好的版本；保留的改动还要再复现两次。连续三次改动都没超过最好版本，或已经在实测下限的 10% 以内时，循环停止。然后把胜出的版本放回模型，再分析一次。
+7. **保留或回滚。** `record` 记录每一次结果，并说明它是否超过目前最好的版本；保留的改动还要再复现两次。连续三次改动都没超过最好版本，或最好版本已经在实测参考值的 10% 以内时，循环停止。然后把胜出的版本放回模型，再分析一次。
 
 ## 安装
 
@@ -85,7 +85,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 ## 环境要求
 
 - 带 NVIDIA GPU 的 Linux（不支持 Windows 和 WSL2）、运行 server 用的 `uv`，以及 `HOTKERNEL_PYTHON` 里的 PyTorch。
-- 可选：`profile` 需要 `nsys` 和 `ncu`（在 PATH、`/opt/nvidia`、`~/opt/nvidia` 或 `HOTKERNEL_TOOL_DIRS` 中查找）；`disasm` 需要 `cuobjdump`（Triton 的 wheel 自带）；`profile_tensorrt` 需要 `trtexec`；`compare_hub` 需要在 `HOTKERNEL_PYTHON` 里装 `kernels>=0.19.1`。`ncu` 需要 GPU 性能计数器权限：在 `/etc/modprobe.d/` 里写 `options nvidia NVreg_RestrictProfilingToAdminUsers=0` 并重启，或以 root 运行。
+- 可选：`profile` 需要 `nsys` 和 `ncu`（在 PATH、`/opt/nvidia`、`~/opt/nvidia` 或 `HOTKERNEL_TOOL_DIRS` 中查找）；`disasm` 需要 `cuobjdump`（Triton 的 wheel 自带）；`profile_tensorrt` 需要 `trtexec`；`compare_hub` 需要在 `HOTKERNEL_PYTHON` 里装 `kernels>=0.19.1`。`ncu` 需要 GPU 性能计数器权限：驱动 R610 起，给用户 `/dev/nvidia-caps` 下 profiler 节点的读权限（R565 起也可以用 `CAP_PERFMON`）；旧办法是在 `/etc/modprobe.d/` 里写 `options nvidia NVreg_RestrictProfilingToAdminUsers=0`，重建 initrd 后重启，这个办法将被移除。见 [NVIDIA 的 ERR_NVGPUCTRPERM 页面](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters)。
 - 多人共用一块 GPU：把 `HOTKERNEL_LOCK` 指向同一个锁文件，每个计时或剖析 GPU 的任务都会等其他任务结束。GPU 在另一台机器上：server 通过 stdio 讲 MCP，ssh 就能转发：`claude mcp add hotkernel -- ssh <gpu-host> env HOTKERNEL_PYTHON=<python> <path>/hotkernel`。
 
 ## 代码结构

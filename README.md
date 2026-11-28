@@ -12,11 +12,11 @@ hotkernel is an MCP server and one skill, `kernel-speedrun`, for coding agents s
 
 1. **Analyze the model.** `analyze_model` runs your script and reports latency p50/p95, peak memory, CPU and GPU hotspots, the top kernels and ops, a compute floor for the profiled ops, and Hugging Face kernels that could replace an op. `--try-compile` adds a `torch.compile` comparison. For a TensorRT engine, `profile_tensorrt` does the same job.
 2. **Isolate a hot op.** `new_target` turns any PyTorch function into a target: a fixed baseline, a candidate to edit, and the contract both import. For `silu_and_mul` and `rmsnorm`, `compare_hub` first tries ready-made Hub kernels.
-3. **Learn this GPU.** `gpu_info` gives the architecture, tensor-core types and the limits a tile must fit. `calibrate` measures copy bandwidth and GEMM peaks per type, so `roofline` gives a floor you can reach.
+3. **Learn this GPU.** `gpu_info` gives the architecture, tensor-core types and the limits a tile must fit. `calibrate` measures copy bandwidth and library GEMM peaks per type, which `roofline` uses as a realistic reference next to the spec sheet. It is a reference, not a hard floor: a read-heavy or well-tuned kernel can beat it.
 4. **Look.** `torch_trace` or `profile` (nsys, ncu) finds the dominant kernel. `roofline` says if it is memory- or compute-bound, and its `precisions` show what fp8, int8 or nvfp4 could win. `disasm` reads the SASS: which tensor-core instructions run and whether registers spill.
 5. **Change one thing** in the candidate.
 6. **Verify** it. `verify` runs baseline and candidate interleaved and returns `faster`, `slower`, `inconclusive`, `incorrect` or `invalid`.
-7. **Keep or revert.** `record` logs every result and says if it beats the best so far; a kept change must reproduce twice more. The loop stops after three changes in a row that do not beat the best, or within 10% of the measured floor. Then put the winner into the model and analyze it again.
+7. **Keep or revert.** `record` logs every result and says if it beats the best so far; a kept change must reproduce twice more. The loop stops after three changes in a row that do not beat the best, or when the best is within 10% of the measured reference. Then put the winner into the model and analyze it again.
 
 ## Install
 
@@ -85,7 +85,7 @@ Your own model and kernels:
 ## Requirements
 
 - Linux with an NVIDIA GPU (Windows and WSL2 are not supported), `uv` to run the server, and PyTorch in `HOTKERNEL_PYTHON`.
-- Optional: `nsys` and `ncu` for `profile` (found on PATH, under `/opt/nvidia` or `~/opt/nvidia`, or in `HOTKERNEL_TOOL_DIRS`); `cuobjdump` for `disasm` (Triton wheels include it); `trtexec` for `profile_tensorrt`; `kernels>=0.19.1` in `HOTKERNEL_PYTHON` for `compare_hub`. `ncu` needs access to GPU counters: `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/` and a reboot, or run it as root.
+- Optional: `nsys` and `ncu` for `profile` (found on PATH, under `/opt/nvidia` or `~/opt/nvidia`, or in `HOTKERNEL_TOOL_DIRS`); `cuobjdump` for `disasm` (Triton wheels include it); `trtexec` for `profile_tensorrt`; `kernels>=0.19.1` in `HOTKERNEL_PYTHON` for `compare_hub`. `ncu` needs access to GPU counters: from driver R610, read access to the `/dev/nvidia-caps` profiler nodes (or `CAP_PERFMON` from R565); the legacy route, `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/` plus an initrd rebuild and a reboot, will be removed. See [NVIDIA's ERR_NVGPUCTRPERM page](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters).
 - A shared GPU: point `HOTKERNEL_LOCK` at one lock file, and every run that times or profiles the GPU waits for the others. A remote GPU: the server speaks MCP over stdio, so ssh carries it: `claude mcp add hotkernel -- ssh <gpu-host> env HOTKERNEL_PYTHON=<python> <path>/hotkernel`.
 
 ## Code layout

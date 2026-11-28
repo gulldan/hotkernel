@@ -22,10 +22,12 @@ BITS = {
     "int4": 4,
 }
 
-# Tensor-core input types of each architecture and the accumulate types its MMA instructions
-# take. Read 2026-11-28 from the PTX ISA 9.5 Target ISA Notes of mma, wgmma.mma_async and
-# tcgen05.mma, then checked with ptxas 13.4 per target: where an instruction still assembles
-# but ptxas emits other SASS, the type is left out.
+# Tensor-core input types each architecture runs natively, and the accumulate types its MMA
+# instructions take. Read 2026-11-28 from the PTX ISA 9.5 Target ISA Notes of mma,
+# wgmma.mma_async and tcgen05.mma, then checked with ptxas 13.4 per target: where an
+# instruction still assembles but ptxas emulates it with other SASS, the type is left out.
+# So int4 is listed only up to sm_89: PTX accepts .s4/.u4 from sm_75 on, but on sm_90 and
+# later ptxas emulates it with IMMA.S8.
 #   https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#warp-level-matrix-instructions-mma
 #   https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#asynchronous-warpgroup-level-matrix-operation-wgmma-mma-async
 #   https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-mma-instructions-mma
@@ -42,7 +44,7 @@ BITS = {
 #            BF16, TF32, FP64, and INT8 MMA data types are supported"
 #            (https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/). FP8 wgmma
 #            with an f32 accumulator adds "at higher than half precision but lower than single
-#            precision" (PTX ISA). Hopper dropped INT4: mma .s4 still assembles, but ptxas
+#            precision" (PTX ISA). Hopper dropped native INT4: mma .s4 still assembles, but ptxas
 #            unpacks it into two IMMA.16832.S8 on sm_90a and on every later target below.
 # sm_100     tcgen05 kinds f16, tf32, f8f6f4 (e4m3, e5m2, e3m2, e2m3), mxf8f6f4, mxf4, mxf4nvf4
 #            and i8; f64 through mma (DMMA).

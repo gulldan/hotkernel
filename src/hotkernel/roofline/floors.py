@@ -35,8 +35,9 @@ def _floors(
         ai = flops / bytes_
         out["bound"] = "memory" if ai * mem < peak * 1e3 else "compute"
         out["attainable_tflops"] = round(min(peak, ai * mem / 1e3), 2)
-        # What the loop compares against: the best possible time for this traffic and work
-        # on this device. Within 10% of it is the stop condition.
+        # The time this work and traffic take at these rates: the paper bound with spec or
+        # device-attribute rates, a reference a kernel can beat with calibrate()'s measured
+        # rates. Within 10% of the measured one is the loop's stop condition.
         out["attainable_ms"] = max(out["compute_floor_ms"], out["memory_floor_ms"])
     return out
 
@@ -117,9 +118,11 @@ def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name ea
     from the first source that has it, and `sources` names it: peak_tflops / mem_gbs passed
     by hand (manual), the spec sheet when the card is in SPECS (spec), then derived_peaks()
     (derived: bandwidth and FP32 only). measured is a calibrate() result, what a streaming
-    copy and a large GEMM reach on this device under the repo's timer; measured_mem_gbs
-    (manual) overrides its bandwidth. GDDR parts stream at 80-90% of the spec sheet, so the
-    *_measured floors are the ones a kernel can get within 10% of.
+    copy and a large library (cuBLAS) GEMM reach on this device under the repo's timer;
+    measured_mem_gbs (manual) overrides its bandwidth. GDDR parts stream at 80-90% of the spec
+    sheet, so the *_measured times are the realistic reference to get within 10% of. They are
+    measured reference ceilings, not hard floors: a read-heavy kernel can stream faster than a
+    copy, and a tuned kernel can beat the library GEMM.
 
     When the SM is in TENSOR_TYPES, `precisions` repeats the floors for fp32 and every type
     its tensor cores take, as if the same work ran in that type: what a lower precision could
@@ -180,8 +183,10 @@ def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name ea
             }
         )
         out["measured_note"] = (
-            "floors from what a streaming copy and a large GEMM reach under "
-            "the repo's timer; this is the number to be within 10% of"
+            "*_measured: the time at the rates a streaming copy and a large library GEMM "
+            "reach under the repo's timer. A measured reference to get within 10% of, not a "
+            "hard floor: a read-heavy kernel can stream faster than a copy, and a tuned kernel "
+            "can beat the library GEMM"
         )
     else:
         del sources["peak_tflops_measured"], sources["mem_gbs_measured"]

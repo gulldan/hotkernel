@@ -29,8 +29,9 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
     DRAM throughput, SM throughput) and is much slower, so use ncu_kernel_regex to target one
     kernel. ncu_cache_control: 'all' (ncu's default) flushes the caches before every replay
     pass, a cold-cache view; 'none' leaves them as the previous pass did, a warm-L2 view, as
-    when the kernel's input was written just before. Neither is a steady stream: time a
-    streaming kernel with verify().
+    when the kernel's input was written just before. Neither is a steady stream, and ncu also
+    locks the clocks (--clock-control: base before Nsight Compute 2026.1, boost from 2026.1):
+    compare times with verify().
     """
     if ncu_cache_control not in ("all", "none"):
         return {"error": f"ncu_cache_control must be 'all' or 'none', got {ncu_cache_control!r}"}
@@ -141,9 +142,14 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
                 "error": "ncu ran but the driver refused GPU performance-counter access "
                 "(ERR_NVGPUCTRPERM). This is a one-time driver setting, not a hotkernel bug.",
                 "fix": {
-                    "linux": "/etc/modprobe.d/nvidia.conf: options nvidia "
-                    "NVreg_RestrictProfilingToAdminUsers=0, then reboot (or run ncu as root).",
-                    "docs": "https://developer.nvidia.com/ERR_NVGPUCTRPERM",
+                    "linux": "From driver R610, give your user read access to the "
+                    "/dev/nvidia-caps profiler nodes (profiler-device, profiler-context); from "
+                    "R565, CAP_PERFMON also grants access. The legacy route, options nvidia "
+                    "NVreg_RestrictProfilingToAdminUsers=0 in a .conf under /etc/modprobe.d, "
+                    "then rebuild the initrd if needed and reboot, will be removed. Or run ncu "
+                    "as root.",
+                    "docs": "https://developer.nvidia.com/nvidia-development-tools-solutions-"
+                    "err_nvgpuctrperm-permission-issue-performance-counters",
                 },
                 "fallback": "profile(tool='nsys') and torch_trace work without this permission.",
                 "detail": r,
@@ -177,14 +183,15 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             "details_csv": csv_path,
             "top": parsed.get("kernels"),
             "parse_error": parsed.get("error"),
-            "note": "ncu replays each kernel and by default flushes the caches before "
-            "every pass, so duration_us here is not comparable with bench()/verify() "
-            "(protocol 3: rotated buffers, no flush); use ncu for throughput %, "
-            "occupancy and registers, verify() for time",
+            "note": "ncu replays each kernel, by default flushes the caches before every "
+            "pass and locks the clocks (--clock-control: base before Nsight Compute 2026.1, "
+            "boost from 2026.1), so duration_us here is not comparable with bench()/verify() "
+            "(protocol 3: rotated buffers, no flush, clocks as they run); use ncu for "
+            "throughput %, occupancy and registers, verify() for time",
         }
     return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}
 
 
 def _ncu_report(rep: str) -> str | None:
-    """Return the report `ncu -o rep` wrote: .ncu-rep, or .ncu-repz (Nsight Compute 2026.3)."""
+    """Return the report `ncu -o rep` wrote: .ncu-rep, or .ncu-repz (Nsight Compute 2025.4)."""
     return next((rep + ext for ext in (".ncu-rep", ".ncu-repz") if Path(rep + ext).exists()), None)
