@@ -42,4 +42,33 @@ include = ["src/hotkernel", "skills", "README.md", "README_zh.md", "LICENSE", "p
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["results"]
+extend-exclude = ["results"]  # archived agent output
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  "D203",    # contradicts D211 (no blank line before a class docstring), which is kept
+  "D213",    # contradicts D212 (summary on the docstring's first line), which is kept
+  "COM812",  # the formatter decides trailing commas
+  "CPY001",  # the licence is stated once in LICENSE; per-file copyright headers are the owner's call
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+  "S101",          # pytest asserts
+  "PLR2004",       # expected values are literals
+  "D100", "D103",  # test names say what each test checks
+  "SLF001",        # tests exercise private helpers directly
+  "INP001",        # pytest collects tests/ as a plain directory
+]
+"examples/**" = [
+  "INP001",        # standalone scripts run from their own directory, not a package
+  "N803", "N812",  # Triton constexpr arguments are UPPER_CASE; torch.nn.functional is F
+]
+# Triton reads JIT kernel argument annotations, so kernel arguments stay bare.
+"examples/{copy_calibration,rmsnorm_candidate}.py" = ["ANN001", "ANN201", "ANN202"]
+"src/hotkernel/templates/**" = ["INP001"]  # data copied next to targets, never imported
+"scripts/**" = [
+  "INP001",        # standalone scripts run from their own directory, not a package
+  "T201",          # these command-line tools report on stdout
+]

@@ -27,12 +27,16 @@ _INPUT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def contract_source() -> str:
-    """The contract file as shipped in this hotkernel version."""
-    return (importlib.resources.files("hotkernel").joinpath("templates/contract.py")
-            .read_text(encoding="utf-8"))
+    """Return the contract file as shipped in this hotkernel version."""
+    return (
+        importlib.resources.files("hotkernel")
+        .joinpath("templates/contract.py")
+        .read_text(encoding="utf-8")
+    )
 
 
 def contract_protocol() -> int:
+    """Return the PROTOCOL number the shipped contract declares, or 0 if it declares none."""
     m = re.search(r"^PROTOCOL\s*=\s*(\d+)", contract_source(), re.MULTILINE)
     return int(m.group(1)) if m else 0
 
@@ -43,21 +47,25 @@ def parse_shape(spec: str) -> tuple[int, ...]:
     try:
         dims = tuple(int(p) for p in parts)
     except ValueError:
-        raise ValueError(f"bad shape {spec!r}; write it like 4096x8192") from None
+        msg = f"bad shape {spec!r}; write it like 4096x8192"
+        raise ValueError(msg) from None
     if not dims or any(d <= 0 for d in dims):
-        raise ValueError(f"bad shape {spec!r}; every dimension must be a positive integer")
+        msg = f"bad shape {spec!r}; every dimension must be a positive integer"
+        raise ValueError(msg)
     return dims
 
 
 def parse_inputs(shape: str, extra: list[str] | None) -> dict[str, tuple[int, ...]]:
-    """The primary input is `x` with `shape`; extras are 'name:shape' items in call order."""
+    """Map input names to shapes: `x` has `shape`, extras are 'name:shape' items in call order."""
     shapes = {"x": parse_shape(shape)}
     for item in extra or []:
         if ":" not in item:
-            raise ValueError(f"extra input {item!r} must look like name:shape, e.g. w:8192")
+            msg = f"extra input {item!r} must look like name:shape, e.g. w:8192"
+            raise ValueError(msg)
         name, s = item.split(":", 1)
         if not _INPUT_RE.match(name) or name in shapes:
-            raise ValueError(f"bad or duplicate input name {name!r}")
+            msg = f"bad or duplicate input name {name!r}"
+            raise ValueError(msg)
         shapes[name] = parse_shape(s)
     return shapes
 
@@ -67,26 +75,35 @@ def parse_derived_inputs(spec: str | list[str] | tuple[str, ...]) -> tuple[str, 
     names = re.split(r"[,\s]+", spec.strip()) if isinstance(spec, str) else list(spec)
     names = [n for n in names if n]
     if not names:
-        raise ValueError("--inputs must name what derive() returns, in call order, e.g. x,w_q,scales")
+        msg = "--inputs must name what derive() returns, in call order, e.g. x,w_q,scales"
+        raise ValueError(msg)
     for n in names:
         if not _INPUT_RE.match(n):
-            raise ValueError(f"bad input name {n!r}")
+            msg = f"bad input name {n!r}"
+            raise ValueError(msg)
     if len(set(names)) != len(names):
-        raise ValueError(f"duplicate input name in {names}")
+        msg = f"duplicate input name in {names}"
+        raise ValueError(msg)
     return tuple(names)
 
 
 def parse_from(spec: str) -> tuple[str, str, bool]:
-    """'torch.nn.functional:gelu' -> (module, function, False);
-    'mykernels.py:fused' or './dir/k.py:f' -> (file path, function, True)."""
+    """Split a --from spec into (module or file path, function, is_file).
+
+    'torch.nn.functional:gelu' -> (module, function, False);
+    'mykernels.py:fused' or './dir/k.py:f' -> (file path, function, True).
+    """
     if ":" not in spec:
-        raise ValueError(f"--from must be module:function or file.py:function, got {spec!r}")
+        msg = f"--from must be module:function or file.py:function, got {spec!r}"
+        raise ValueError(msg)
     module, function = spec.rsplit(":", 1)
     if not _INPUT_RE.match(function):
-        raise ValueError(f"bad function name {function!r}")
+        msg = f"bad function name {function!r}"
+        raise ValueError(msg)
     is_file = module.endswith(".py")
     if not is_file and not re.match(r"^[A-Za-z_][\w.]*$", module):
-        raise ValueError(f"bad module name {module!r}")
+        msg = f"bad module name {module!r}"
+        raise ValueError(msg)
     return module, function, is_file
 
 
@@ -131,25 +148,29 @@ def run(fn, impl: str, extra: dict | None = None) -> None:
 
 if __name__ == "__main__":
     run(baseline_fn, impl={spec!r})
-'''
+'''  # noqa: E501 -- the generated assert line is part of the scaffold's output
 
-_REF_DOC = '''The reference is `reference_fn` ({refspec}) run in fp32 and cast back to DTYPE. If your
+_REF_DOC = """\
+The reference is `reference_fn` ({refspec}) run in fp32 and cast back to DTYPE. If your
 function needs a different reference (a different formula, a library call), regenerate with
---reference or edit `reference` below before the first verify(), not after.'''
+--reference or edit `reference` below before the first verify(), not after."""
 
-_DERIVE_DOC = '''The call's inputs are derived: `derive_fn` ({derivespec}) maps the dict of raw random
+_DERIVE_DOC = """\
+The call's inputs are derived: `derive_fn` ({derivespec}) maps the dict of raw random
 tensors in SHAPES to the dict of inputs named in INPUTS, in call order, once per rotated set
 and outside the timed region (a quantizer, a packed layout). The reference is `reference_fn`
 ({refspec}) on those inputs exactly as derived, cast back to DTYPE: nothing is cast to fp32
 for it, since a derived input may be integer codes, so the reference function must do its own
 fp32 math. MIN_BYTES is what one call must read (one weight layout, not every layout derive
 returns) and sizes the rotation K; None sizes it from the rotated derived inputs and the
-output. To change any of this, regenerate before the first verify(), not after.'''
+output. To change any of this, regenerate before the first verify(), not after."""
 
 _INPUTS_LINE = "INPUTS = {inputs!r}  # what derive() returns, in call order\n"
 _MIN_BYTES_LINE = "MIN_BYTES = {min_bytes}  # bytes one call must read; sizes the rotation K\n"
-_MIN_BYTES_DERIVED_LINE = ("MIN_BYTES = {min_bytes}  # bytes one call must read (one weight layout; "
-                           "None = rotated derived inputs + output)\n")
+_MIN_BYTES_DERIVED_LINE = (
+    "MIN_BYTES = {min_bytes}  # bytes one call must read (one weight layout; "
+    "None = rotated derived inputs + output)\n"
+)
 
 _CANDIDATE = '''"""Candidate for the "{target}" target: the file the kernel-speedrun loop edits.
 
@@ -171,13 +192,13 @@ if __name__ == "__main__":
     run({target}_candidate, impl="candidate (starts as the baseline)")
 '''
 
-_BIND_MODULE = '''import importlib
+_BIND_MODULE = """import importlib
 
 import torch  # noqa: F401  (the generated scripts run in the interpreter that has your torch)
 
-{var} = getattr(importlib.import_module({module!r}), {function!r})'''
+{var} = getattr(importlib.import_module({module!r}), {function!r})"""
 
-_BIND_FILE = '''import importlib.util
+_BIND_FILE = """import importlib.util
 import sys
 
 import torch  # noqa: F401  (the generated scripts run in the interpreter that has your torch)
@@ -186,60 +207,84 @@ _spec_{var} = importlib.util.spec_from_file_location({modname!r}, {path!r})
 _mod_{var} = importlib.util.module_from_spec(_spec_{var})
 sys.modules[{modname!r}] = _mod_{var}
 _spec_{var}.loader.exec_module(_mod_{var})
-{var} = getattr(_mod_{var}, {function!r})'''
+{var} = getattr(_mod_{var}, {function!r})"""
 
 _BIND_SAME = "reference_fn = baseline_fn  # no --reference given: the baseline itself, run in fp32"
 _BIND_SUFFIX = {"baseline_fn": "", "reference_fn": "_ref", "derive_fn": "_derive"}
 
 
-def _binding(module: str, function: str, is_file: bool, var: str) -> tuple[str, str]:
-    """Python that binds `var` to the function, and the spec to show for it."""
+def _binding(parsed: tuple[str, str, bool], var: str) -> tuple[str, str]:
+    """Return Python that binds `var` to the parsed function, and the spec to show for it."""
+    module, function, is_file = parsed
     if is_file:
         path = str(Path(module).expanduser().resolve())
         modname = "_hk_user_" + re.sub(r"\W", "_", Path(module).stem) + _BIND_SUFFIX[var]
-        return (_BIND_FILE.format(modname=modname, path=path, function=function, var=var),
-                f"{Path(module).name}:{function}")
+        return (
+            _BIND_FILE.format(modname=modname, path=path, function=function, var=var),
+            f"{Path(module).name}:{function}",
+        )
     return (_BIND_MODULE.format(module=module, function=function, var=var), f"{module}:{function}")
 
 
-def new_target(target: str, from_: str, shape: str, dtype: str = "bf16",
-               extra: list[str] | None = None, rotate: list[str] | None = None,
-               out_dir: str = ".", flops: int | None = None, iters: int = 50, seed: int = 0,
-               rtol: float | None = None, atol: float | None = None, force: bool = False,
-               reference: str | None = None, derive: str | None = None,
-               inputs: str | list[str] | None = None, min_bytes: int | None = None) -> dict:
-    """Write the three files and return what was written plus the next commands. Errors come
-    back as {"error": ...} so an agent can read them. `reference` names a different function
-    (module:function or file.py:function) to run in fp32 as the reference, for baselines that
-    cannot run in fp32 themselves (a backend-forced SDPA call, a bf16-only library kernel).
-    `derive` names a function from the dict of raw random tensors (named by the shapes) to the
-    dict of tensors the call takes, in call order (a quantizer, a packed layout); `inputs` lists
-    the names it returns and becomes the signature of reference and candidate, and `reference`
-    is then required and gets the derived inputs as they are (integer codes cannot be cast to
-    fp32, so it must do its own fp32 math). `min_bytes` is what one call must read; the
-    contract sizes the rotation K from it (with derive, one weight layout, not every layout)."""
+def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered scaffold
+    target: str,
+    from_: str,
+    shape: str,
+    *,
+    dtype: str = "bf16",
+    extra: list[str] | None = None,
+    rotate: list[str] | None = None,
+    out_dir: str = ".",
+    flops: int | None = None,
+    iters: int = 50,
+    seed: int = 0,
+    rtol: float | None = None,
+    atol: float | None = None,
+    force: bool = False,
+    reference: str | None = None,
+    derive: str | None = None,
+    inputs: str | list[str] | None = None,
+    min_bytes: int | None = None,
+) -> dict:
+    """Write the three files and return what was written plus the next commands.
+
+    Errors come back as {"error": ...} so an agent can read them. `reference` names a different
+    function (module:function or file.py:function) to run in fp32 as the reference, for
+    baselines that cannot run in fp32 themselves (a backend-forced SDPA call, a bf16-only
+    library kernel). `derive` names a function from the dict of raw random tensors (named by the
+    shapes) to the dict of tensors the call takes, in call order (a quantizer, a packed layout);
+    `inputs` lists the names it returns and becomes the signature of reference and candidate,
+    and `reference` is then required and gets the derived inputs as they are (integer codes
+    cannot be cast to fp32, so it must do its own fp32 math). `min_bytes` is what one call must
+    read; the contract sizes the rotation K from it (with derive, one weight layout, not every
+    layout).
+    """
     try:
         if not _NAME_RE.match(target):
-            raise ValueError(f"target name {target!r} must be lowercase letters, digits and _")
+            return {"error": f"target name {target!r} must be lowercase letters, digits and _"}
         shapes = parse_inputs(shape, extra)
         module, function, is_file = parse_from(from_)
         ref_parsed = parse_from(reference) if reference else None
         rotate_names = tuple(rotate) if rotate else ("x",)
         if any(r not in shapes for r in rotate_names):
-            raise ValueError(f"--rotate names must be inputs: {list(shapes)}")
+            return {"error": f"--rotate names must be inputs: {list(shapes)}"}
         derive_parsed = parse_from(derive) if derive else None
         if derive_parsed and not inputs:
-            raise ValueError("--derive needs --inputs: the names derive() returns, in call order")
+            return {"error": "--derive needs --inputs: the names derive() returns, in call order"}
         if derive_parsed and not ref_parsed:
-            raise ValueError("--derive needs --reference: the scaffold cannot cast derived inputs to "
-                             "fp32, so a separate reference function must do its own fp32 math")
+            return {
+                "error": "--derive needs --reference: the scaffold cannot cast derived inputs to "
+                "fp32, so a separate reference function must do its own fp32 math"
+            }
         if inputs and not derive_parsed:
-            raise ValueError("--inputs only goes with --derive; without derive the inputs are SHAPES")
+            return {
+                "error": "--inputs only goes with --derive; without derive the inputs are SHAPES"
+            }
         derived_names = parse_derived_inputs(inputs) if derive_parsed else None
         if min_bytes is not None:
             min_bytes = int(min_bytes)
             if min_bytes <= 0:
-                raise ValueError(f"--min-bytes must be a positive byte count, got {min_bytes!r}")
+                return {"error": f"--min-bytes must be a positive byte count, got {min_bytes!r}"}
     except ValueError as e:
         return {"error": str(e)}
 
@@ -250,9 +295,11 @@ def new_target(target: str, from_: str, shape: str, dtype: str = "bf16",
     candidate = out / f"{target}_candidate.py"
     src = contract_source()
     if contract.exists() and contract.read_text(encoding="utf-8") != src and not force:
-        return {"error": f"{contract} exists and differs from this hotkernel's contract "
-                         f"(protocol {contract_protocol()}); pass force=True / --force to replace "
-                         "it, which re-times every target in that directory under the new contract"}
+        return {
+            "error": f"{contract} exists and differs from this hotkernel's contract "
+            f"(protocol {contract_protocol()}); pass force=True / --force to replace "
+            "it, which re-times every target in that directory under the new contract"
+        }
     clashes = [str(p) for p in (baseline, candidate) if p.exists()]
     if clashes and not force:
         return {"error": f"already exists: {clashes}; pass force=True / --force to overwrite"}
@@ -260,17 +307,20 @@ def new_target(target: str, from_: str, shape: str, dtype: str = "bf16",
     call_names = derived_names or tuple(shapes)
     params = ", ".join(call_names)
     primary = rotate_names[0]
-    binding, spec = _binding(module, function, is_file, "baseline_fn")
+    binding, spec = _binding((module, function, is_file), "baseline_fn")
     if ref_parsed:
-        ref_binding, refspec = _binding(*ref_parsed, "reference_fn")
+        ref_binding, refspec = _binding(ref_parsed, "reference_fn")
     else:
         ref_binding, refspec = _BIND_SAME, spec
     derive_consts = ""
     if derive_parsed:
-        derive_binding, derivespec = _binding(*derive_parsed, "derive_fn")
+        derive_binding, derivespec = _binding(derive_parsed, "derive_fn")
         derive_binding += "\n"
         ref_doc = _DERIVE_DOC.format(derivespec=derivespec, refspec=refspec)
-        shapes_note, refname = "raw random inputs, before derive()", f"{refspec} on the derived inputs"
+        shapes_note, refname = (
+            "raw random inputs, before derive()",
+            f"{refspec} on the derived inputs",
+        )
         args, cast = params, "TARGET.dtype"  # derived inputs as they are; the output in DTYPE
         derive_consts += _INPUTS_LINE.format(inputs=tuple(call_names))
         derive_consts += _MIN_BYTES_DERIVED_LINE.format(min_bytes=repr(min_bytes))
@@ -284,14 +334,32 @@ def new_target(target: str, from_: str, shape: str, dtype: str = "bf16",
             derive_consts += _MIN_BYTES_LINE.format(min_bytes=min_bytes)
     protocol = contract_protocol()
     baseline_text = _BASELINE.format(
-        target=target, spec=spec, ref_doc=ref_doc, date=time.strftime("%Y-%m-%d"),
-        protocol=protocol, contract=CONTRACT_FILE, binding=binding, ref_binding=ref_binding,
-        derive_binding=derive_binding, dtype=dtype,
-        shapes="{" + ", ".join(f"{n!r}: {s!r}" for n, s in shapes.items()) + "}", shapes_note=shapes_note,
-        rotate=repr(tuple(rotate_names)), derive_consts=derive_consts, iters=int(iters), seed=int(seed),
-        rtol=repr(rtol), atol=repr(atol), flops=repr(None if flops is None else int(flops)),
-        params=params, args=args, cast=cast, refname=refname,
-        min_bytes_kw=", min_bytes=MIN_BYTES" if "MIN_BYTES" in derive_consts else "", derive_kw=derive_kw)
+        target=target,
+        spec=spec,
+        ref_doc=ref_doc,
+        date=time.strftime("%Y-%m-%d"),
+        protocol=protocol,
+        contract=CONTRACT_FILE,
+        binding=binding,
+        ref_binding=ref_binding,
+        derive_binding=derive_binding,
+        dtype=dtype,
+        shapes="{" + ", ".join(f"{n!r}: {s!r}" for n, s in shapes.items()) + "}",
+        shapes_note=shapes_note,
+        rotate=repr(tuple(rotate_names)),
+        derive_consts=derive_consts,
+        iters=int(iters),
+        seed=int(seed),
+        rtol=repr(rtol),
+        atol=repr(atol),
+        flops=repr(None if flops is None else int(flops)),
+        params=params,
+        args=args,
+        cast=cast,
+        refname=refname,
+        min_bytes_kw=", min_bytes=MIN_BYTES" if "MIN_BYTES" in derive_consts else "",
+        derive_kw=derive_kw,
+    )
     candidate_text = _CANDIDATE.format(target=target, params=params)
 
     contract.write_text(src, encoding="utf-8", newline="\n")
@@ -299,66 +367,133 @@ def new_target(target: str, from_: str, shape: str, dtype: str = "bf16",
     candidate.write_text(candidate_text, encoding="utf-8", newline="\n")
     rel = out.as_posix()
     result = {
-        "target": target, "protocol": protocol,
-        "files": {"contract": str(contract), "baseline": str(baseline), "candidate": str(candidate)},
-        "inputs": {n: list(s) for n, s in shapes.items()}, "dtype": dtype, "rotate": list(rotate_names),
+        "target": target,
+        "protocol": protocol,
+        "files": {
+            "contract": str(contract),
+            "baseline": str(baseline),
+            "candidate": str(candidate),
+        },
+        "inputs": {n: list(s) for n, s in shapes.items()},
+        "dtype": dtype,
+        "rotate": list(rotate_names),
     }
     if derive_parsed:
         result["derive"] = {"function": derivespec, "inputs": list(call_names)}
     if min_bytes is not None:
         result["min_bytes"] = min_bytes
     result["next"] = [
-        (f"python {baseline.name} (run from {rel}, in the interpreter that has your torch) "
-         "to see the baseline's JSON line"),
+        (
+            f"python {baseline.name} (run from {rel}, in the interpreter that has your torch) "
+            "to see the baseline's JSON line"
+        ),
         f"bench(script='{rel}/{baseline.name}', n=5): the number to beat",
-        (f"verify(candidate='{rel}/{candidate.name}', baseline='{rel}/{baseline.name}', n=7): "
-         "must be 'inconclusive' before you change anything"),
-        f"edit {candidate.name}, then verify() and record(target='{target}', ...) after every change",
+        (
+            f"verify(candidate='{rel}/{candidate.name}', baseline='{rel}/{baseline.name}', n=7): "
+            "must be 'inconclusive' before you change anything"
+        ),
+        (
+            f"edit {candidate.name}, then verify() and record(target='{target}', ...) "
+            "after every change"
+        ),
     ]
     return result
 
 
 def build_parser(prog: str = "hotkernel new") -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog=prog, description="Scaffold a hotkernel target from your "
-                                "own PyTorch function: baseline, blank candidate and the vendored contract.")
+    """Build the `hotkernel new` argument parser."""
+    p = argparse.ArgumentParser(
+        prog=prog,
+        description="Scaffold a hotkernel target from your "
+        "own PyTorch function: baseline, blank candidate and the vendored contract.",
+    )
     p.add_argument("target", help="target name, e.g. gelu (lowercase letters, digits, _)")
-    p.add_argument("--from", dest="from_", required=True, metavar="MODULE:FUNCTION",
-                   help="the function to speed up: torch.nn.functional:gelu or ./mykernels.py:fused")
+    p.add_argument(
+        "--from",
+        dest="from_",
+        required=True,
+        metavar="MODULE:FUNCTION",
+        help="the function to speed up: torch.nn.functional:gelu or ./mykernels.py:fused",
+    )
     p.add_argument("--shape", required=True, help="shape of the primary input x, e.g. 4096x8192")
     p.add_argument("--dtype", default="bf16", help="bf16 (default), fp16, fp32, fp64")
-    p.add_argument("--extra", nargs="*", default=[], metavar="NAME:SHAPE",
-                   help="more inputs in call order, e.g. w:8192 b:8192 (random, same dtype)")
-    p.add_argument("--rotate", nargs="*", default=None, metavar="NAME",
-                   help="inputs that stream through memory and get K copies (default: x)")
+    p.add_argument(
+        "--extra",
+        nargs="*",
+        default=[],
+        metavar="NAME:SHAPE",
+        help="more inputs in call order, e.g. w:8192 b:8192 (random, same dtype)",
+    )
+    p.add_argument(
+        "--rotate",
+        nargs="*",
+        default=None,
+        metavar="NAME",
+        help="inputs that stream through memory and get K copies (default: x)",
+    )
     p.add_argument("--out", default=".", help="directory for the generated files (default: .)")
     p.add_argument("--flops", type=int, default=None, help="nominal flops per call for roofline()")
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--rtol", type=float, default=None, help="override the dtype default")
     p.add_argument("--atol", type=float, default=None, help="override the dtype default")
-    p.add_argument("--reference", default=None, metavar="MODULE:FUNCTION",
-                   help="a different function to run in fp32 as the reference (default: the "
-                        "baseline itself); for baselines that cannot run in fp32")
-    p.add_argument("--derive", default=None, metavar="MODULE:FUNCTION",
-                   help="a function from the dict of raw random inputs (the shapes) to the dict of "
-                        "inputs the call takes, in call order (a quantizer, a packed layout); needs "
-                        "--inputs and --reference")
-    p.add_argument("--inputs", default=None, metavar="A,B,C",
-                   help="the names --derive returns, in call order; the candidate's signature")
-    p.add_argument("--min-bytes", dest="min_bytes", type=int, default=None, metavar="N",
-                   help="bytes one call must read (with --derive: one weight layout, not every "
-                        "layout derive returns); the rotation K is sized from it")
+    p.add_argument(
+        "--reference",
+        default=None,
+        metavar="MODULE:FUNCTION",
+        help="a different function to run in fp32 as the reference (default: the "
+        "baseline itself); for baselines that cannot run in fp32",
+    )
+    p.add_argument(
+        "--derive",
+        default=None,
+        metavar="MODULE:FUNCTION",
+        help="a function from the dict of raw random inputs (the shapes) to the dict of "
+        "inputs the call takes, in call order (a quantizer, a packed layout); needs "
+        "--inputs and --reference",
+    )
+    p.add_argument(
+        "--inputs",
+        default=None,
+        metavar="A,B,C",
+        help="the names --derive returns, in call order; the candidate's signature",
+    )
+    p.add_argument(
+        "--min-bytes",
+        dest="min_bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="bytes one call must read (with --derive: one weight layout, not every "
+        "layout derive returns); the rotation K is sized from it",
+    )
     p.add_argument("--force", action="store_true", help="overwrite existing files")
     return p
 
 
 def main(argv: list[str]) -> int:
+    """Run `hotkernel new` and return the exit code."""
     args = build_parser().parse_args(argv)
-    result = new_target(args.target, args.from_, args.shape, args.dtype, args.extra, args.rotate,
-                        args.out, args.flops, args.iters, args.seed, args.rtol, args.atol, args.force,
-                        reference=args.reference, derive=args.derive, inputs=args.inputs,
-                        min_bytes=args.min_bytes)
-    print(json.dumps(result, indent=1))
+    result = new_target(
+        args.target,
+        args.from_,
+        args.shape,
+        dtype=args.dtype,
+        extra=args.extra,
+        rotate=args.rotate,
+        out_dir=args.out,
+        flops=args.flops,
+        iters=args.iters,
+        seed=args.seed,
+        rtol=args.rtol,
+        atol=args.atol,
+        force=args.force,
+        reference=args.reference,
+        derive=args.derive,
+        inputs=args.inputs,
+        min_bytes=args.min_bytes,
+    )
+    print(json.dumps(result, indent=1))  # noqa: T201 -- CLI output
     return 1 if "error" in result else 0
 
 

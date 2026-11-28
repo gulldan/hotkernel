@@ -39,12 +39,18 @@ from PIL import Image, ImageDraw, ImageFont
 
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 BG, BAR, FG, DIM = (13, 17, 23), (22, 27, 34), (201, 209, 217), (139, 148, 158)
-GREEN, CYAN, YELLOW, MAGENTA, RED = (126, 231, 135), (121, 192, 255), (227, 179, 65), (210, 168, 255), (255, 123, 114)
+GREEN, CYAN, YELLOW, MAGENTA, RED = (
+    (126, 231, 135),
+    (121, 192, 255),
+    (227, 179, 65),
+    (210, 168, 255),
+    (255, 123, 114),
+)
 HK = "mcp__hotkernel__"
 
 
 # ----------------------------------------------------------------------------- parsing
-def parse(stream: pathlib.Path) -> dict:
+def parse(stream: pathlib.Path) -> dict:  # noqa: C901 -- one pass over the recorded events
     """Events in recorded order: init, text, call, result; tool results joined to their call."""
     init = final = None
     events: list[tuple] = []  # (index, kind, payload)
@@ -64,17 +70,29 @@ def parse(stream: pathlib.Path) -> dict:
         for b in content:
             if not isinstance(b, dict):
                 continue
-            if b.get("type") == "text" and m.get("role") == "assistant" and b.get("text", "").strip():
+            if (
+                b.get("type") == "text"
+                and m.get("role") == "assistant"
+                and b.get("text", "").strip()
+            ):
                 events.append((len(events), "text", b["text"]))
             elif b.get("type") == "tool_use":
-                c = {"index": len(events), "name": b["name"], "input": b.get("input") or {},
-                     "out": None, "json": None}
+                c = {
+                    "index": len(events),
+                    "name": b["name"],
+                    "input": b.get("input") or {},
+                    "out": None,
+                    "json": None,
+                }
                 calls[b["id"]] = c
                 events.append((len(events), "call", c))
             elif b.get("type") == "tool_result" and b.get("tool_use_id") in calls:
                 cc = b.get("content")
-                txt = cc if isinstance(cc, str) else "\n".join(
-                    x.get("text", "") for x in cc if isinstance(x, dict))
+                txt = (
+                    cc
+                    if isinstance(cc, str)
+                    else "\n".join(x.get("text", "") for x in cc if isinstance(x, dict))
+                )
                 c = calls[b["tool_use_id"]]
                 c["out"] = txt
                 try:
@@ -82,18 +100,23 @@ def parse(stream: pathlib.Path) -> dict:
                     c["json"] = j if isinstance(j, dict) else None
                 except (json.JSONDecodeError, TypeError):
                     c["json"] = None
-    return {"init": init, "final": final, "events": events,
-            "calls": [c for _, k, c in events if k == "call"]}
+    return {
+        "init": init,
+        "final": final,
+        "events": events,
+        "calls": [c for _, k, c in events if k == "call"],
+    }
 
 
-def rel(p) -> str:
-    """Display form of a recorded path: relative to the repo when it lies inside it."""
+def rel(p: object) -> str:
+    """Return the display form of a recorded path: relative to the repo when inside it."""
     s = str(p).replace("\\", "/")
     i = s.rfind("hotkernel/")
-    return s[i + len("hotkernel/"):] if i >= 0 else s
+    return s[i + len("hotkernel/") :] if i >= 0 else s
 
 
 def short_tool(name: str) -> str:
+    """Drop the hotkernel MCP prefix from a tool name."""
     return name.removeprefix(HK)
 
 
@@ -101,12 +124,18 @@ HYPOTHESIS_WORDS = re.compile(
     r"\b(kernel|triton|block|warp|tile|vector|fuse|fused|load|store|coalesc|register|launch|grid|"
     r"compile|hypothesis|idea|try|trying|implement|wrote|rewrite|split|reduc|pass|cache|bytes|"
     r"bandwidth|occupancy|num_warps|num_stages|unroll|pipeline|tma|cta|thread)",
-    re.IGNORECASE)
+    re.IGNORECASE,
+)
 
 
-def pick_hypothesis(texts_after: list[tuple[int, str]], texts_before: list[tuple[int, str]]):
-    """What the agent said it built: the first sentence after its winning edit that talks about
-    the kernel, else the last such sentence before the edit, else whatever is nearest."""
+def pick_hypothesis(
+    texts_after: list[tuple[int, str]], texts_before: list[tuple[int, str]]
+) -> tuple[int, str] | None:
+    """Return what the agent said it built.
+
+    That is the first sentence after its winning edit that talks about the kernel, else the last
+    such sentence before the edit, else whatever is nearest.
+    """
     for cands in (texts_after, list(reversed(texts_before))):
         for i, t in cands:
             s = first_sentence(t)
@@ -120,6 +149,7 @@ def pick_hypothesis(texts_after: list[tuple[int, str]], texts_before: list[tuple
 
 
 def fmt_call(c: dict, keys: tuple[str, ...]) -> str:
+    """Format a recorded tool call as name(key=value, ...) for the given keys."""
     args = []
     for k in keys:
         if k not in c["input"]:
@@ -131,13 +161,16 @@ def fmt_call(c: dict, keys: tuple[str, ...]) -> str:
 
 
 def first_sentence(text: str, limit: int = 170) -> str:
+    """Return the first sentence of text without Markdown marks, cut to limit characters."""
     t = re.sub(r"[*`_#>]+", "", text).strip()
     t = re.split(r"(?<=[.!?])\s+|\n", t, maxsplit=1)[0].strip()
     return t if len(t) <= limit else t[: limit - 1].rstrip() + "…"
 
 
 # ----------------------------------------------------------------------------- moments
-def moments(run: dict) -> list[tuple[int, list[tuple[str, str]]]]:
+def moments(  # noqa: C901, PLR0915 -- the moments in recorded order, one after another
+    run: dict,
+) -> list[tuple[int, list[tuple[str, str]]]]:
     """Each moment: (recorded index, [(kind, text), ...]). kind: cmd/out/hi/agent/sass/sys."""
     out: list[tuple[int, list[tuple[str, str]]]] = []
     calls = run["calls"]
@@ -145,8 +178,20 @@ def moments(run: dict) -> list[tuple[int, list[tuple[str, str]]]]:
 
     if run["init"]:
         tools = [t for t in (run["init"].get("tools") or []) if str(t).startswith(HK)]
-        out.append((-1, [("sys", (f"kernel-speedrun · model {run['init'].get('model')} · "
-                                  f"{len(tools)} hotkernel MCP tools"))]))
+        out.append(
+            (
+                -1,
+                [
+                    (
+                        "sys",
+                        (
+                            f"kernel-speedrun · model {run['init'].get('model')} · "
+                            f"{len(tools)} hotkernel MCP tools"
+                        ),
+                    )
+                ],
+            )
+        )
 
     r = next((c for c in hk if short_tool(c["name"]) == "roofline"), None)
     if r:
@@ -158,41 +203,85 @@ def moments(run: dict) -> list[tuple[int, list[tuple[str, str]]]]:
             lines.append(("out", f"floor {att} ms at {gbs} GB/s  ({j.get('bound')}-bound)"))
         out.append((r["index"], lines))
 
-    b = next((c for c in hk if short_tool(c["name"]) == "bench"
-              and "_baseline" in str(c["input"].get("script", "")) and "mean_ms" in c["json"]), None)
+    b = next(
+        (
+            c
+            for c in hk
+            if short_tool(c["name"]) == "bench"
+            and "_baseline" in str(c["input"].get("script", ""))
+            and "mean_ms" in c["json"]
+        ),
+        None,
+    )
     if b:
         j = b["json"]
-        out.append((b["index"], [("cmd", fmt_call(b, ("script", "n", "args"))),
-                                 ("out", (f"mean {j['mean_ms']} ms   std {j.get('std_ms')}   "
-                                          f"n={j.get('n')}   all_ok={j.get('all_ok')}"))]))
+        out.append(
+            (
+                b["index"],
+                [
+                    ("cmd", fmt_call(b, ("script", "n", "args"))),
+                    (
+                        "out",
+                        (
+                            f"mean {j['mean_ms']} ms   std {j.get('std_ms')}   "
+                            f"n={j.get('n')}   all_ok={j.get('all_ok')}"
+                        ),
+                    ),
+                ],
+            )
+        )
 
-    t = next((c for c in hk if short_tool(c["name"]) == "torch_trace" and c["json"].get("kernels")), None)
+    t = next(
+        (c for c in hk if short_tool(c["name"]) == "torch_trace" and c["json"].get("kernels")), None
+    )
     if t:
         k0 = t["json"]["kernels"][0]
         name = k0.get("short_name") or str(k0.get("name", ""))[:60]
-        out.append((t["index"], [("cmd", fmt_call(t, ("script", "top", "args"))),
-                                 ("out", (f"top kernel  {name}   {k0.get('pct')}% of GPU time   "
-                                          f"avg {k0.get('avg_us')} us   {k0.get('calls')} calls"))]))
+        out.append(
+            (
+                t["index"],
+                [
+                    ("cmd", fmt_call(t, ("script", "top", "args"))),
+                    (
+                        "out",
+                        (
+                            f"top kernel  {name}   {k0.get('pct')}% of GPU time   "
+                            f"avg {k0.get('avg_us')} us   {k0.get('calls')} calls"
+                        ),
+                    ),
+                ],
+            )
+        )
 
     d = next((c for c in hk if short_tool(c["name"]) == "disasm" and c["json"].get("text")), None)
     if d:
         sass = [ln.strip() for ln in d["json"]["text"].splitlines() if ln.strip().startswith("/*")]
         sass = sass[:6] or [ln.strip() for ln in d["json"]["text"].splitlines() if ln.strip()][:6]
-        lines = [("cmd", fmt_call(d, ("target", "level", "kernel", "max_lines"))),
-                 ("out", f"{d['json'].get('n_lines')} SASS lines in {rel(d['json'].get('path', ''))}")]
+        lines = [
+            ("cmd", fmt_call(d, ("target", "level", "kernel", "max_lines"))),
+            ("out", f"{d['json'].get('n_lines')} SASS lines in {rel(d['json'].get('path', ''))}"),
+        ]
         lines += [("sass", ln[:96]) for ln in sass]
         out.append((d["index"], lines))
 
-    verifies = [c for c in hk if short_tool(c["name"]) == "verify"
-                and isinstance(c["json"].get("speedup"), int | float)]
+    verifies = [
+        c
+        for c in hk
+        if short_tool(c["name"]) == "verify" and isinstance(c["json"].get("speedup"), int | float)
+    ]
     v = None
     if verifies:
         faster = [c for c in verifies if c["json"].get("verdict") == "faster"]
         v = max(faster or verifies, key=lambda c: c["json"]["speedup"])
     if v:
         j = v["json"]
-        edits = [c for c in calls if c["name"] in ("Edit", "Write", "MultiEdit") and c["index"] < v["index"]
-                 and "candidate" in str(c["input"].get("file_path", ""))]
+        edits = [
+            c
+            for c in calls
+            if c["name"] in ("Edit", "Write", "MultiEdit")
+            and c["index"] < v["index"]
+            and "candidate" in str(c["input"].get("file_path", ""))
+        ]
         # The sentence the agent wrote right after its winning edit (what it built and why),
         # else the last thing it said before that edit.
         edit_i = edits[-1]["index"] if edits else -1
@@ -200,36 +289,70 @@ def moments(run: dict) -> list[tuple[int, list[tuple[str, str]]]]:
         before = [(i, p) for i, k, p in run["events"] if k == "text" and i < max(edit_i, 0)]
         pick = pick_hypothesis(after, before)
         if pick:
-            out.append((pick[0], [("agent", "agent › " + pick[1])]))
+            out.append((pick[0], [("agent", "agent › " + pick[1])]))  # noqa: RUF001 -- prompt glyph
         verdict = j.get("verdict")
         bm, cm = j.get("baseline", {}).get("mean_ms"), j.get("candidate", {}).get("mean_ms")
-        out.append((v["index"], [("cmd", fmt_call(v, ("candidate", "baseline", "n"))),
-                                 ("hi" if verdict == "faster" else "out",
-                                  (f"verdict: {verdict}   speedup {j['speedup']:.2f}x   "
-                                   f"baseline {bm} ms → candidate {cm} ms   n={j.get('n')}"))]))
-        rec = next((c for c in hk if short_tool(c["name"]) == "record" and c["index"] > v["index"]), None)
+        out.append(
+            (
+                v["index"],
+                [
+                    ("cmd", fmt_call(v, ("candidate", "baseline", "n"))),
+                    (
+                        "hi" if verdict == "faster" else "out",
+                        (
+                            f"verdict: {verdict}   speedup {j['speedup']:.2f}x   "
+                            f"baseline {bm} ms → candidate {cm} ms   n={j.get('n')}"
+                        ),
+                    ),
+                ],
+            )
+        )
+        rec = next(
+            (c for c in hk if short_tool(c["name"]) == "record" and c["index"] > v["index"]), None
+        )
         if rec:
             rj = rec["json"]
-            lines = [("cmd", fmt_call(rec, ("target", "who"))),
-                     ("hi" if rj.get("keep") else "out",
-                      f"keep: {rj.get('keep')}   improved_on_best: {rj.get('improved_on_best')}")]
+            lines = [
+                ("cmd", fmt_call(rec, ("target", "who"))),
+                (
+                    "hi" if rj.get("keep") else "out",
+                    f"keep: {rj.get('keep')}   improved_on_best: {rj.get('improved_on_best')}",
+                ),
+            ]
             if rj.get("log"):
-                lines.append(("out", f"wrote {rel(rj['log'])}  and  {rel(rj.get('leaderboard', ''))}"))
+                lines.append(
+                    ("out", f"wrote {rel(rj['log'])}  and  {rel(rj.get('leaderboard', ''))}")
+                )
             out.append((rec["index"], lines))
 
     if run["final"]:
         f = run["final"]
         n_verify = sum(1 for c in calls if short_tool(c["name"]) == "verify")
         mins = (f.get("duration_ms") or 0) / 60000
-        out.append((10**9, [("sys", (f"done · {mins:.1f} min · {f.get('num_turns')} turns · "
-                                     f"{n_verify} verify() calls"))]))
+        out.append(
+            (
+                10**9,
+                [
+                    (
+                        "sys",
+                        (
+                            f"done · {mins:.1f} min · {f.get('num_turns')} turns · "
+                            f"{n_verify} verify() calls"
+                        ),
+                    )
+                ],
+            )
+        )
     out.sort(key=lambda m: m[0])
     return out
 
 
 # ----------------------------------------------------------------------------- rendering
 class Terminal:
-    def __init__(self, width: int, rows: int, font_path: str, footer: str, title: str):
+    """A fixed-size terminal that renders its lines into GIF frames."""
+
+    def __init__(self, width: int, rows: int, font_path: str, footer: str, title: str) -> None:
+        """Size the terminal for width pixels and rows lines in the given font."""
         self.font = ImageFont.truetype(font_path, 16)
         self.small = ImageFont.truetype(font_path, 12)
         self.cw = self.font.getlength("M")
@@ -258,11 +381,20 @@ class Terminal:
             out.append((kind if not out else cont, cur))
         return out
 
-    def color(self, kind: str):
-        return {"cmd": FG, "cmd2": FG, "out": DIM, "hi": GREEN, "agent": YELLOW, "sass": MAGENTA,
-                "sys": DIM}[kind]
+    def color(self, kind: str) -> tuple[int, int, int]:
+        """Return the text colour for a line kind."""
+        return {
+            "cmd": FG,
+            "cmd2": FG,
+            "out": DIM,
+            "hi": GREEN,
+            "agent": YELLOW,
+            "sass": MAGENTA,
+            "sys": DIM,
+        }[kind]
 
     def render(self, note: str | None = None) -> Image.Image:
+        """Draw the window, the last rows of text, the optional note and the footer."""
         im = Image.new("RGB", (self.width, self.height), BG)
         dr = ImageDraw.Draw(im)
         dr.rectangle([0, 0, self.width, self.bar], fill=BAR)
@@ -270,31 +402,46 @@ class Terminal:
             dr.ellipse([14 + i * 20, 11, 26 + i * 20, 23], fill=col)
         dr.text((self.width / 2, self.bar / 2), self.title, fill=DIM, font=self.small, anchor="mm")
         y = self.bar + 6
-        for kind, text in self.lines[-self.rows:]:
+        for kind, text in self.lines[-self.rows :]:
             x = self.pad
             if kind == "cmd":
-                dr.text((x, y), "› ", fill=GREEN, font=self.font)
+                dr.text((x, y), "› ", fill=GREEN, font=self.font)  # noqa: RUF001 -- prompt glyph
                 x += 2 * self.cw
                 name, _, rest = text.partition("(")
                 dr.text((x, y), name, fill=CYAN, font=self.font)
                 x += len(name) * self.cw
-                dr.text((x, y), "(" + rest if rest or text.endswith("(") else "", fill=FG, font=self.font)
+                dr.text(
+                    (x, y),
+                    "(" + rest if rest or text.endswith("(") else "",
+                    fill=FG,
+                    font=self.font,
+                )
             elif kind == "cmd2":
                 dr.text((x + 4 * self.cw, y), text, fill=FG, font=self.font)
             else:
                 dr.text((x, y), text, fill=self.color(kind), font=self.font)
             y += self.lh
         if note:
-            dr.text((self.pad, self.height - self.foot - 6), note, fill=FG, font=self.small, anchor="ls")
+            dr.text(
+                (self.pad, self.height - self.foot - 6), note, fill=FG, font=self.small, anchor="ls"
+            )
         dr.rectangle([0, self.height - self.foot, self.width, self.height], fill=BAR)
-        dr.text((self.pad, self.height - self.foot / 2), self.footer, fill=DIM, font=self.small, anchor="lm")
+        dr.text(
+            (self.pad, self.height - self.foot / 2),
+            self.footer,
+            fill=DIM,
+            font=self.small,
+            anchor="lm",
+        )
         return im
 
-    def snap(self, ms: int):
+    def snap(self, ms: int) -> None:
+        """Add the current screen as a frame shown for ms milliseconds."""
         self.frames.append(self.render())
         self.durations.append(ms)
 
-    def type_line(self, kind: str, text: str, chars_per_frame: int = 3, ms: int = 40):
+    def type_line(self, kind: str, text: str, chars_per_frame: int = 3, ms: int = 40) -> None:
+        """Type a line a few characters per frame."""
         rows = self.wrap(kind, text)
         self.lines.extend(rows)
         full = [t for _, t in rows]
@@ -306,26 +453,42 @@ class Terminal:
                 take = max(0, min(len(t), left))
                 vis.append(t[:take])
                 left -= take
-            self.lines[-len(rows):] = [(k, s) for (k, _), s in zip(rows, vis, strict=True)]
+            self.lines[-len(rows) :] = [(k, s) for (k, _), s in zip(rows, vis, strict=True)]
             self.snap(ms)
 
-    def put_line(self, kind: str, text: str, ms: int = 110):
+    def put_line(self, kind: str, text: str, ms: int = 110) -> None:
+        """Show a whole line in one frame."""
         self.lines.extend(self.wrap(kind, text))
         self.snap(ms)
 
-    def hold(self, ms: int):
+    def hold(self, ms: int) -> None:
+        """Keep the last frame on screen ms milliseconds longer."""
         self.durations[-1] += ms
 
 
-def build(run_dir: pathlib.Path, out: pathlib.Path, seconds: float, width: int, rows: int,
-          font: str, final_note: str | None = None) -> dict:
+def build(  # noqa: PLR0913 -- one argument per command-line option
+    run_dir: pathlib.Path,
+    out: pathlib.Path,
+    *,
+    seconds: float,
+    width: int,
+    rows: int,
+    font: str,
+    final_note: str | None = None,
+) -> dict:
+    """Render the run's GIF to out and return its size, length and moments."""
     stream = run_dir / "stream.jsonl"
     run = parse(stream)
     moms = moments(run)
     rel_run = rel(run_dir.resolve())
     target = rel_run.split("/")[1] if rel_run.startswith("results/") else run_dir.name
-    term = Terminal(width, rows, font, f"replay of {rel_run}/stream.jsonl",
-                    f"hotkernel · kernel-speedrun · {target}")
+    term = Terminal(
+        width,
+        rows,
+        font,
+        f"replay of {rel_run}/stream.jsonl",
+        f"hotkernel · kernel-speedrun · {target}",
+    )
     term.snap(600)
     for _, lines in moms:
         for kind, text in lines:
@@ -350,26 +513,51 @@ def build(run_dir: pathlib.Path, out: pathlib.Path, seconds: float, width: int, 
     palette = term.frames[-1].quantize(colors=64, method=Image.Quantize.MEDIANCUT)
     frames = [f.quantize(palette=palette, dither=Image.Dither.NONE) for f in term.frames]
     out.parent.mkdir(parents=True, exist_ok=True)
-    frames[0].save(out, save_all=True, append_images=frames[1:], duration=durs, loop=0,
-                   optimize=False, disposal=1)
-    return {"out": str(out), "bytes": out.stat().st_size, "frames": len(frames),
-            "seconds": round(sum(durs) / 1000, 1), "size": [term.width, term.height],
-            "moments": [lines[0][0] + ":" + lines[0][1][:50] for _, lines in moms]}
+    frames[0].save(
+        out,
+        save_all=True,
+        append_images=frames[1:],
+        duration=durs,
+        loop=0,
+        optimize=False,
+        disposal=1,
+    )
+    return {
+        "out": str(out),
+        "bytes": out.stat().st_size,
+        "frames": len(frames),
+        "seconds": round(sum(durs) / 1000, 1),
+        "size": [term.width, term.height],
+        "moments": [lines[0][0] + ":" + lines[0][1][:50] for _, lines in moms],
+    }
 
 
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def main(argv: list[str] | None = None) -> int:
+    """Parse the command line, render the GIF and print its summary."""
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("run_dir", help="results/<target>/agent-run-<ts> (scrubbed)")
     ap.add_argument("--out", default="docs/images/demo.gif")
     ap.add_argument("--seconds", type=float, default=26.0, help="total replay length, 20-30")
     ap.add_argument("--width", type=int, default=1000)
     ap.add_argument("--rows", type=int, default=20)
     ap.add_argument("--font", default=FONT)
-    ap.add_argument("--final-note", default=None,
-                    help="one short line drawn in small type on the closing frame only")
+    ap.add_argument(
+        "--final-note",
+        default=None,
+        help="one short line drawn in small type on the closing frame only",
+    )
     a = ap.parse_args(argv)
-    info = build(pathlib.Path(a.run_dir), pathlib.Path(a.out), a.seconds, a.width, a.rows, a.font,
-                 final_note=a.final_note)
+    info = build(
+        pathlib.Path(a.run_dir),
+        pathlib.Path(a.out),
+        seconds=a.seconds,
+        width=a.width,
+        rows=a.rows,
+        font=a.font,
+        final_note=a.final_note,
+    )
     print(json.dumps(info, indent=1, ensure_ascii=False))
     return 0
 

@@ -28,7 +28,9 @@ def _copy_rows(x_ptr, y_ptr, n_cols, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK)
     mask = offs < n_cols
-    tl.store(y_ptr + row * n_cols + offs, tl.load(x_ptr + row * n_cols + offs, mask=mask), mask=mask)
+    tl.store(
+        y_ptr + row * n_cols + offs, tl.load(x_ptr + row * n_cols + offs, mask=mask), mask=mask
+    )
 
 
 @triton.jit
@@ -41,26 +43,41 @@ def _sum_rows(x_ptr, out_ptr, n_cols, BLOCK: tl.constexpr):
 
 
 def triton_copy(x: torch.Tensor) -> torch.Tensor:
+    """Copy x with one Triton program per row."""
     y = torch.empty_like(x)
-    _copy_rows[(x.shape[0],)](x, y, x.shape[1], BLOCK=triton.next_power_of_2(x.shape[1]), num_warps=8)
+    _copy_rows[(x.shape[0],)](
+        x, y, x.shape[1], BLOCK=triton.next_power_of_2(x.shape[1]), num_warps=8
+    )
     return y
 
 
 def triton_rowsum(x: torch.Tensor) -> torch.Tensor:
+    """Sum each row of x in fp32 with one Triton program per row."""
     out = torch.empty(x.shape[0], device=x.device, dtype=torch.float32)
-    _sum_rows[(x.shape[0],)](x, out, x.shape[1], BLOCK=triton.next_power_of_2(x.shape[1]), num_warps=8)
+    _sum_rows[(x.shape[0],)](
+        x, out, x.shape[1], BLOCK=triton.next_power_of_2(x.shape[1]), num_warps=8
+    )
     return out
 
 
 def main() -> None:
+    """Time every copy and read kernel at K and 2K and print the results as one JSON line."""
     torch.manual_seed(0)
     elem = torch.finfo(DTYPE).bits // 8
     in_bytes = ROWS * COLS * elem
     k = rotation_k(2 * in_bytes)
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
-    results = {"protocol": PROTOCOL, "timing": TIMING, "rotation_k": k, "l2_bytes": l2_bytes(),
-               "gpu": properties.name, "sm": f"sm_{properties.major}{properties.minor}", "torch": torch.__version__,
-               "triton": triton.__version__, "kernels": {}}
+    results = {
+        "protocol": PROTOCOL,
+        "timing": TIMING,
+        "rotation_k": k,
+        "l2_bytes": l2_bytes(),
+        "gpu": properties.name,
+        "sm": f"sm_{properties.major}{properties.minor}",
+        "torch": torch.__version__,
+        "triton": triton.__version__,
+        "kernels": {},
+    }
     for kk in (k, 2 * k):
         xs = [torch.randn(ROWS, COLS, device="cuda", dtype=DTYPE) for _ in range(kk)]
         for name, fn, nbytes in [
@@ -72,10 +89,13 @@ def main() -> None:
         ]:
             ms = time_kernel(fn, [(x,) for x in xs], iters=ITERS)
             results["kernels"][f"K={kk} {name}"] = {
-                "ms": round(ms, 5), "bytes": nbytes, "gbs": round(nbytes / (ms / 1e3) / 1e9, 1)}
+                "ms": round(ms, 5),
+                "bytes": nbytes,
+                "gbs": round(nbytes / (ms / 1e3) / 1e9, 1),
+            }
         del xs
         torch.cuda.empty_cache()
-    print(json.dumps(results))
+    print(json.dumps(results))  # noqa: T201 -- the result is this JSON line
 
 
 if __name__ == "__main__":

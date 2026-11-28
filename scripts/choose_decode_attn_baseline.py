@@ -28,7 +28,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from hotkernel import gpus, server
+from hotkernel import gpus, server  # noqa: E402 -- imported from ROOT/src, inserted above
 
 BACKENDS = ("flash", "cudnn", "efficient", "math")
 PATH_USED = {
@@ -70,23 +70,34 @@ print("PROBE " + json.dumps(out))
 
 
 def probe(python: str) -> dict:
-    p = subprocess.run([python, "-c", PROBE, str(ROOT / "examples")], capture_output=True,
-                       text=True, timeout=600, check=False)
+    """Run PROBE in the torch interpreter and return what it found."""
+    p = subprocess.run(  # noqa: S603 -- argv list with our own probe source
+        [python, "-c", PROBE, str(ROOT / "examples")],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
     for line in reversed(p.stdout.splitlines()):
         if line.startswith("PROBE "):
             return json.loads(line[6:])
-    raise SystemExit(f"probe failed (rc={p.returncode}):\n{p.stderr[-2000:]}")
+    msg = f"probe failed (rc={p.returncode}):\n{p.stderr[-2000:]}"
+    raise SystemExit(msg)
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:  # noqa: C901, PLR0915 -- one linear report
+    """Probe, bench every candidate, write the choice and the log section."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=5)
-    ap.add_argument("--measured-mem-gbs", type=gpus.positive_rate,
-                    help="Streaming copy bandwidth measured on the current device, in GB/s.")
+    ap.add_argument(
+        "--measured-mem-gbs",
+        type=gpus.positive_rate,
+        help="Streaming copy bandwidth measured on the current device, in GB/s.",
+    )
     ap.add_argument("--out", default=str(ROOT / "results" / "decode_attn"))
     a = ap.parse_args(argv)
 
-    python, err = server._python_or_error()
+    python, err = server._python_or_error()  # noqa: SLF001 -- the server's interpreter lookup
     if err:
         raise SystemExit(json.dumps(err))
 
@@ -100,26 +111,40 @@ def main(argv=None) -> int:
         if "error" in r:
             d = r.get("detail")
             tail = (d.get("stderr_tail", "") if isinstance(d, dict) else str(d or ""))[-400:]
-            rows[be] = {"path_used": PATH_USED[be], "runs": False, "all_ok": False,
-                        "error": r["error"], "stderr_tail": tail}
+            rows[be] = {
+                "path_used": PATH_USED[be],
+                "runs": False,
+                "all_ok": False,
+                "error": r["error"],
+                "stderr_tail": tail,
+            }
             print(f"{be:9s} ERROR {r['error'][:100]}")
             continue
         s0 = r["samples"][0]
         rows[be] = {
-            "path_used": PATH_USED[be], "runs": True, "all_ok": r["all_ok"],
-            "n": r["n"], "mean_ms": r["mean_ms"], "std_ms": r["std_ms"],
-            "min_ms": r["min_ms"], "max_ms": r["max_ms"],
+            "path_used": PATH_USED[be],
+            "runs": True,
+            "all_ok": r["all_ok"],
+            "n": r["n"],
+            "mean_ms": r["mean_ms"],
+            "std_ms": r["std_ms"],
+            "min_ms": r["min_ms"],
+            "max_ms": r["max_ms"],
             "samples_ms": [s["ms"] for s in r["samples"]],
             "achieved_gbs_lower_bound": s0.get("achieved_gbs_lower_bound"),
-            "min_bytes": s0.get("min_bytes"), "rotation_k": s0.get("rotation_k"),
+            "min_bytes": s0.get("min_bytes"),
+            "rotation_k": s0.get("rotation_k"),
             "impl": s0.get("impl"),
         }
-        print(f"{be:9s} mean {r['mean_ms']:.4f} ms  std {r['std_ms']:.4f}  min {r['min_ms']:.4f}"
-              f"  ok={r['all_ok']}  >= {s0.get('achieved_gbs_lower_bound')} GB/s")
+        print(
+            f"{be:9s} mean {r['mean_ms']:.4f} ms  std {r['std_ms']:.4f}  min {r['min_ms']:.4f}"
+            f"  ok={r['all_ok']}  >= {s0.get('achieved_gbs_lower_bound')} GB/s"
+        )
 
     ok = {be: v for be, v in rows.items() if v.get("runs") and v.get("all_ok")}
     if not ok:
-        raise SystemExit("no backend both runs and passes the fp32 reference check")
+        msg = "no backend both runs and passes the fp32 reference check"
+        raise SystemExit(msg)
     chosen = min(ok, key=lambda be: ok[be]["mean_ms"])
     min_bytes = next((v["min_bytes"] for v in ok.values() if v.get("min_bytes")), None)
     floor_ms = min_bytes / (a.measured_mem_gbs * 1e6) if min_bytes and a.measured_mem_gbs else None
@@ -128,35 +153,47 @@ def main(argv=None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     choice = {
         "target": "decode_attn",
-        "date": dt.date.today().isoformat(),
-        "gpu": env["gpu"], "capability": env["capability"],
-        "torch": env["torch"], "cudnn": env["cudnn"],
-        "protocol": 3, "bench_n": a.n,
+        "date": dt.date.today().isoformat(),  # noqa: DTZ011 -- the local date of the run
+        "gpu": env["gpu"],
+        "capability": env["capability"],
+        "torch": env["torch"],
+        "cudnn": env["cudnn"],
+        "protocol": 3,
+        "bench_n": a.n,
         "availability_on_this_gpu": avail,
         "backends": rows,
         "chosen": chosen,
         "chosen_mean_ms": ok[chosen]["mean_ms"],
-        "reason": (f"fastest mean over bench n={a.n} among backends that run on this GPU and "
-                   "pass the fp32 reference check (bf16 default tolerances)"),
+        "reason": (
+            f"fastest mean over bench n={a.n} among backends that run on this GPU and "
+            "pass the fp32 reference check (bf16 default tolerances)"
+        ),
         "min_bytes": min_bytes,
         "measured_mem_gbs": a.measured_mem_gbs,
         "floor_ms_at_measured_bandwidth": floor_ms,
         "chosen_pct_of_measured_bandwidth": (
-            round(100 * floor_ms / ok[chosen]["mean_ms"], 1) if floor_ms else None),
+            round(100 * floor_ms / ok[chosen]["mean_ms"], 1) if floor_ms else None
+        ),
     }
     (out_dir / "baseline_choice.json").write_text(json.dumps(choice, indent=1) + "\n")
 
     cap = "sm_{}{}".format(*env["capability"])
     lines = [
-        (f"## Baseline choice ({choice['date']}, {env['gpu']}, {cap}, torch {env['torch']}, "
-         f"cuDNN {env['cudnn']})"),
+        (
+            f"## Baseline choice ({choice['date']}, {env['gpu']}, {cap}, torch {env['torch']}, "
+            f"cuDNN {env['cudnn']})"
+        ),
         "",
-        ("q (1,32,1,128), k/v (1,8,32768,128), bf16; reference = fp32 math attention; "
-         f"protocol 3, bench n={a.n}. Written by scripts/choose_decode_attn_baseline.py; raw "
-         "numbers in baseline_choice.json."),
+        (
+            "q (1,32,1,128), k/v (1,8,32768,128), bf16; reference = fp32 math attention; "
+            f"protocol 3, bench n={a.n}. Written by scripts/choose_decode_attn_baseline.py; raw "
+            "numbers in baseline_choice.json."
+        ),
         "",
-        (f"| backend | runs on {cap}? (enable_gqa / repeat_interleave) | path timed | mean ms | "
-         "std ms | min ms | correct | >= GB/s |"),
+        (
+            f"| backend | runs on {cap}? (enable_gqa / repeat_interleave) | path timed | mean ms | "
+            "std ms | min ms | correct | >= GB/s |"
+        ),
         "|---|---|---|---|---|---|---|---|",
     ]
     for be in BACKENDS:
@@ -165,9 +202,11 @@ def main(argv=None) -> int:
         a1 = "yes" if av["enable_gqa"] == "ok" else "no"
         a2 = "yes" if av["repeat_interleave"] == "ok" else "no"
         if v.get("runs"):
-            lines.append(f"| {be} | {a1} / {a2} | {v['path_used']} | {v['mean_ms']:.4f} | "
-                         f"{v['std_ms']:.4f} | {v['min_ms']:.4f} | {v['all_ok']} | "
-                         f"{v['achieved_gbs_lower_bound']} |")
+            lines.append(
+                f"| {be} | {a1} / {a2} | {v['path_used']} | {v['mean_ms']:.4f} | "
+                f"{v['std_ms']:.4f} | {v['min_ms']:.4f} | {v['all_ok']} | "
+                f"{v['achieved_gbs_lower_bound']} |"
+            )
         else:
             lines.append(f"| {be} | {a1} / {a2} | {v['path_used']} | - | - | - | did not run | - |")
     lines += [
@@ -175,9 +214,11 @@ def main(argv=None) -> int:
         f"Chosen baseline: **{chosen}** ({ok[chosen]['mean_ms']:.4f} ms mean), {choice['reason']}.",
     ]
     if floor_ms:
-        lines.append(f"Floor at the measured {a.measured_mem_gbs:.0f} GB/s for {min_bytes} B: "
-                     f"{floor_ms:.4f} ms; the chosen baseline is at "
-                     f"{choice['chosen_pct_of_measured_bandwidth']}% of it.")
+        lines.append(
+            f"Floor at the measured {a.measured_mem_gbs:.0f} GB/s for {min_bytes} B: "
+            f"{floor_ms:.4f} ms; the chosen baseline is at "
+            f"{choice['chosen_pct_of_measured_bandwidth']}% of it."
+        )
     for be in BACKENDS:
         for mode, msg in avail[be].items():
             if msg != "ok":

@@ -29,6 +29,8 @@ from dataclasses import asdict, dataclass
 
 @dataclass(frozen=True)
 class GpuSpec:
+    """Spec-sheet peaks of one card, with the document they come from."""
+
     name: str
     arch: str
     sm: str
@@ -42,6 +44,7 @@ class GpuSpec:
     source: str
 
     def as_dict(self) -> dict:
+        """Return the spec as a JSON-ready dict."""
         return asdict(self)
 
 
@@ -70,27 +73,55 @@ _H100_DS = "https://www.nvidia.com/en-us/data-center/h100/"  # spec table; datas
 #            RTX 5090: torch.cuda.get_device_properties(0).shared_memory_per_block_optin = 101376 B.
 SPECS: dict[str, GpuSpec] = {
     "rtx5090": GpuSpec(
-        name="NVIDIA GeForce RTX 5090", arch="Blackwell (GB202)", sm="sm_120",
-        bf16_tflops=209.5, fp8_tflops=419.0, fp32_tflops=104.8,
-        mem_gbs=1792.0, mem_gb=32.0, smem_kb_block=99, tdp_w=575,
+        name="NVIDIA GeForce RTX 5090",
+        arch="Blackwell (GB202)",
+        sm="sm_120",
+        bf16_tflops=209.5,
+        fp8_tflops=419.0,
+        fp32_tflops=104.8,
+        mem_gbs=1792.0,
+        mem_gb=32.0,
+        smem_kb_block=99,
+        tdp_w=575,
         source=_BLACKWELL_WP,
     ),
     "rtx4090": GpuSpec(
-        name="NVIDIA GeForce RTX 4090", arch="Ada (AD102)", sm="sm_89",
-        bf16_tflops=165.2, fp8_tflops=330.3, fp32_tflops=82.6,
-        mem_gbs=1008.0, mem_gb=24.0, smem_kb_block=99, tdp_w=450,
+        name="NVIDIA GeForce RTX 4090",
+        arch="Ada (AD102)",
+        sm="sm_89",
+        bf16_tflops=165.2,
+        fp8_tflops=330.3,
+        fp32_tflops=82.6,
+        mem_gbs=1008.0,
+        mem_gb=24.0,
+        smem_kb_block=99,
+        tdp_w=450,
         source=_ADA_WP,
     ),
     "rtx3090": GpuSpec(
-        name="NVIDIA GeForce RTX 3090", arch="Ampere (GA102)", sm="sm_86",
-        bf16_tflops=71.0, fp8_tflops=None, fp32_tflops=35.6,
-        mem_gbs=936.0, mem_gb=24.0, smem_kb_block=99, tdp_w=350,
+        name="NVIDIA GeForce RTX 3090",
+        arch="Ampere (GA102)",
+        sm="sm_86",
+        bf16_tflops=71.0,
+        fp8_tflops=None,
+        fp32_tflops=35.6,
+        mem_gbs=936.0,
+        mem_gb=24.0,
+        smem_kb_block=99,
+        tdp_w=350,
         source=_AMPERE_WP,
     ),
     "h100sxm": GpuSpec(
-        name="NVIDIA H100 SXM", arch="Hopper (GH100)", sm="sm_90",
-        bf16_tflops=989.0, fp8_tflops=1979.0, fp32_tflops=67.0,
-        mem_gbs=3350.0, mem_gb=80.0, smem_kb_block=227, tdp_w=700,
+        name="NVIDIA H100 SXM",
+        arch="Hopper (GH100)",
+        sm="sm_90",
+        bf16_tflops=989.0,
+        fp8_tflops=1979.0,
+        fp32_tflops=67.0,
+        mem_gbs=3350.0,
+        mem_gb=80.0,
+        smem_kb_block=227,
+        tdp_w=700,
         source=_H100_DS,
     ),
 }
@@ -112,6 +143,7 @@ _ALIASES = {
 
 
 def lookup(name_or_key: str) -> GpuSpec | None:
+    """Return the spec for a card name, alias or SPECS key, or None if the card is unknown."""
     key = name_or_key.strip().lower()
     key = _ALIASES.get(key, key.replace(" ", ""))
     return SPECS.get(key)
@@ -128,15 +160,23 @@ def cuda_arch(value: str) -> str | None:
 
 
 def positive_rate(value: float | str) -> float:
+    """Parse a rate and reject zero, negative and non-finite values."""
     rate = float(value)
     if not math.isfinite(rate) or rate <= 0:
-        raise ValueError("expected a positive finite rate")
+        msg = "expected a positive finite rate"
+        raise ValueError(msg)
     return rate
 
 
 # CUdevice_attribute values from cuda.h.
-_ATTRIBUTES = {"clock_khz": 13, "sms": 16, "integrated": 18, "memory_clock_khz": 36,
-               "bus_width_bits": 37, "l2_bytes": 38}
+_ATTRIBUTES = {
+    "clock_khz": 13,
+    "sms": 16,
+    "integrated": 18,
+    "memory_clock_khz": 36,
+    "bus_width_bits": 37,
+    "l2_bytes": 38,
+}
 
 # FP32 add/multiply/multiply-add results per clock per SM, the "32-bit floating-point add,
 # multiply, multiply-add" row of "Throughput of Native Arithmetic Instructions", read
@@ -147,9 +187,23 @@ _ATTRIBUTES = {"clock_khz": 13, "sms": 16, "integrated": 18, "memory_clock_khz":
 # 64 for 7.x and 8.0, 128 for 8.6 to 12.0.
 #   https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html#arithmetic-instructions
 _FP32_PER_CLOCK = {
-    "sm_50": 128, "sm_52": 128, "sm_53": 128, "sm_60": 64, "sm_61": 128, "sm_62": 128,
-    "sm_70": 64, "sm_72": 64, "sm_75": 64, "sm_80": 64, "sm_86": 128, "sm_89": 128,
-    "sm_90": 128, "sm_100": 128, "sm_103": 128, "sm_120": 128, "sm_121": 128,
+    "sm_50": 128,
+    "sm_52": 128,
+    "sm_53": 128,
+    "sm_60": 64,
+    "sm_61": 128,
+    "sm_62": 128,
+    "sm_70": 64,
+    "sm_72": 64,
+    "sm_75": 64,
+    "sm_80": 64,
+    "sm_86": 128,
+    "sm_89": 128,
+    "sm_90": 128,
+    "sm_100": 128,
+    "sm_103": 128,
+    "sm_120": 128,
+    "sm_121": 128,
 }
 
 
@@ -176,15 +230,19 @@ def device_facts() -> list[dict]:
             failed = cuda.cuDeviceGetAttribute(ctypes.byref(value), code, device)
             attr[key] = None if failed else value.value
         h = uuid.raw.hex()
-        facts.append({
-            "uuid": f"GPU-{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}",
-            "sms": attr["sms"] or None,
-            "clock_mhz": attr["clock_khz"] / 1000 if attr["clock_khz"] else None,
-            "memory_clock_mhz": (attr["memory_clock_khz"] / 1000
-                                 if attr["memory_clock_khz"] else None),
-            "bus_width_bits": attr["bus_width_bits"] or None, "l2_bytes": attr["l2_bytes"] or None,
-            "integrated": bool(attr["integrated"]),
-        })
+        facts.append(
+            {
+                "uuid": f"GPU-{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}",
+                "sms": attr["sms"] or None,
+                "clock_mhz": attr["clock_khz"] / 1000 if attr["clock_khz"] else None,
+                "memory_clock_mhz": (
+                    attr["memory_clock_khz"] / 1000 if attr["memory_clock_khz"] else None
+                ),
+                "bus_width_bits": attr["bus_width_bits"] or None,
+                "l2_bytes": attr["l2_bytes"] or None,
+                "integrated": bool(attr["integrated"]),
+            }
+        )
     return facts
 
 
@@ -196,18 +254,22 @@ def derived_peaks(facts: dict) -> dict:
     reports its LPDDR5X-8533 transfer rate (8533 MHz, 256 bit) as the memory clock, so the
     formula gives 546 GB/s for a 273 GB/s part. calibrate() measures it instead.
     """
-    sms, clock, mem, bus = (facts.get(k) for k in ("sms", "clock_mhz", "memory_clock_mhz",
-                                                     "bus_width_bits"))
+    sms, clock, mem, bus = (
+        facts.get(k) for k in ("sms", "clock_mhz", "memory_clock_mhz", "bus_width_bits")
+    )
     if facts.get("integrated"):
         mem = None
     per_clock = _FP32_PER_CLOCK.get(facts.get("sm", ""))
     fp32 = sms * per_clock * 2 * clock / 1e6 if sms and per_clock and clock else None
-    return {"mem_gbs": round(2 * mem * bus / 8 / 1e3, 1) if mem and bus else None,
-            "fp32_tflops": round(fp32, 1) if fp32 else None}
+    return {
+        "mem_gbs": round(2 * mem * bus / 8 / 1e3, 1) if mem and bus else None,
+        "fp32_tflops": round(fp32, 1) if fp32 else None,
+    }
 
 
-def _floors(peak: float | None, mem: float | None, flops: float | None,
-            bytes_: float | None) -> dict:
+def _floors(
+    peak: float | None, mem: float | None, flops: float | None, bytes_: float | None
+) -> dict:
     """Ridge, floors and bound for one pair of rates; whatever needs a missing one is left out."""
     out: dict = {}
     if peak and mem:
@@ -226,8 +288,9 @@ def _floors(peak: float | None, mem: float | None, flops: float | None,
     return out
 
 
-def _check(spec: GpuSpec | None, sm: str | None, dtype: str, flops: float | None,
-           bytes_: float | None) -> None:
+def _check(
+    spec: GpuSpec | None, sm: str | None, dtype: str, flops: float | None, bytes_: float | None
+) -> None:
     if dtype not in ("bf16", "fp16", "fp8", "fp32"):
         msg = f"unknown roofline dtype: {dtype}"
         raise ValueError(msg)
@@ -242,11 +305,19 @@ def _check(spec: GpuSpec | None, sm: str | None, dtype: str, flops: float | None
         raise ValueError(msg)
 
 
-def roofline(
-    spec: GpuSpec | None, flops: float | None = None, bytes_: float | None = None,
-    dtype: str = "bf16", measured_mem_gbs: float | None = None, *,
-    gpu: str | None = None, sm: str | None = None, peak_tflops: float | None = None,
-    mem_gbs: float | None = None, derived: dict | None = None, measured: dict | None = None,
+def roofline(  # noqa: PLR0913 -- every rate has its own source; callers name each one
+    spec: GpuSpec | None,
+    flops: float | None = None,
+    bytes_: float | None = None,
+    dtype: str = "bf16",
+    measured_mem_gbs: float | None = None,
+    *,
+    gpu: str | None = None,
+    sm: str | None = None,
+    peak_tflops: float | None = None,
+    mem_gbs: float | None = None,
+    derived: dict | None = None,
+    measured: dict | None = None,
 ) -> dict:
     """Return the ridge point and, if flops/bytes are given, where a kernel sits.
 
@@ -263,14 +334,26 @@ def roofline(
     derived, measured = derived or {}, measured or {}
     sheet = {}
     if spec:
-        sheet = {"peak_tflops": {"bf16": spec.bf16_tflops, "fp16": spec.bf16_tflops,
-                                 "fp8": spec.fp8_tflops, "fp32": spec.fp32_tflops}[dtype],
-                 "mem_gbs": spec.mem_gbs}
+        sheet = {
+            "peak_tflops": {
+                "bf16": spec.bf16_tflops,
+                "fp16": spec.bf16_tflops,
+                "fp8": spec.fp8_tflops,
+                "fp32": spec.fp32_tflops,
+            }[dtype],
+            "mem_gbs": spec.mem_gbs,
+        }
     options = {
-        "peak_tflops": (("manual", peak_tflops), ("spec", sheet.get("peak_tflops")),
-                        ("derived", derived.get("fp32_tflops") if dtype == "fp32" else None)),
-        "mem_gbs": (("manual", mem_gbs), ("spec", sheet.get("mem_gbs")),
-                    ("derived", derived.get("mem_gbs"))),
+        "peak_tflops": (
+            ("manual", peak_tflops),
+            ("spec", sheet.get("peak_tflops")),
+            ("derived", derived.get("fp32_tflops") if dtype == "fp32" else None),
+        ),
+        "mem_gbs": (
+            ("manual", mem_gbs),
+            ("spec", sheet.get("mem_gbs")),
+            ("derived", derived.get("mem_gbs")),
+        ),
         "peak_tflops_measured": (("measured", measured.get(f"{dtype}_tflops")),),
         "mem_gbs_measured": (("manual", measured_mem_gbs), ("measured", measured.get("mem_gbs"))),
     }
@@ -284,8 +367,13 @@ def roofline(
     if spec and peak is None:
         msg = f"{spec.name} has no {dtype} tensor-core peak in the table"
         raise ValueError(msg)
-    out: dict = {"gpu": spec.name if spec else gpu, "sm": sm or (spec.sm if spec else None),
-                 "dtype": dtype, "peak_tflops": peak, "mem_gbs": mem}
+    out: dict = {
+        "gpu": spec.name if spec else gpu,
+        "sm": sm or (spec.sm if spec else None),
+        "dtype": dtype,
+        "peak_tflops": peak,
+        "mem_gbs": mem,
+    }
     if spec and "spec" in (sources["peak_tflops"], sources["mem_gbs"]):
         out["source"] = spec.source
     missing = [key for key in ("peak_tflops", "mem_gbs") if out[key] is None]
@@ -299,21 +387,34 @@ def roofline(
         sources["peak_tflops_measured"] = sources["peak_tflops_measured"] or sources["peak_tflops"]
         sources["mem_gbs_measured"] = sources["mem_gbs_measured"] or sources["mem_gbs"]
         out.update({"peak_tflops_measured": peak_m or peak, "mem_gbs_measured": mem_m or mem})
-        out.update({f"{k}_measured": v for k, v in _floors(peak_m or peak, mem_m or mem,
-                                                            flops, bytes_).items()})
-        out["measured_note"] = ("floors from what a streaming copy and a large GEMM reach under "
-                                "the repo's timer; this is the number to be within 10% of")
+        out.update(
+            {
+                f"{k}_measured": v
+                for k, v in _floors(peak_m or peak, mem_m or mem, flops, bytes_).items()
+            }
+        )
+        out["measured_note"] = (
+            "floors from what a streaming copy and a large GEMM reach under "
+            "the repo's timer; this is the number to be within 10% of"
+        )
     else:
         del sources["peak_tflops_measured"], sources["mem_gbs_measured"]
-    gaps = [(what, m) for what, t, m in ((f"{dtype} peak", peak, peak_m),
-                                         ("memory bandwidth", mem, mem_m)) if not t]
+    gaps = [
+        (what, m)
+        for what, t, m in ((f"{dtype} peak", peak, peak_m), ("memory bandwidth", mem, mem_m))
+        if not t
+    ]
     if gaps:
         out["note"] = (
             f"no {' and no '.join(what for what, _ in gaps)} for this device from the arguments, "
             "the spec table or its device attributes (tensor-core rates differ between cards "
             "with the same SM; integrated GPUs report their memory clock differently), so the "
             "floors that need it are left out. "
-            + ("The *_measured fields fill the gap from calibrate()." if all(m for _, m in gaps)
-               else "Run calibrate() on the device, or pass the rate by hand."))
+            + (
+                "The *_measured fields fill the gap from calibrate()."
+                if all(m for _, m in gaps)
+                else "Run calibrate() on the device, or pass the rate by hand."
+            )
+        )
     out["sources"] = sources
     return out

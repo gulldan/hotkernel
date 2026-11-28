@@ -28,7 +28,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from hotkernel import gpus, server
+from hotkernel import gpus, server  # noqa: E402 -- imported from ROOT/src, inserted above
 
 PROBE = r"""
 import json, sys, warnings
@@ -108,27 +108,38 @@ except Exception as e:
 out["torchao_module_paths_warm_l2"] = rows
 out["fp32_unquantized_matvec_absmax"] = round(float(wref.abs().max()), 3)
 print("PROBE " + json.dumps(out))
-"""
+"""  # noqa: E501 -- probe source for the torch interpreter, kept as written
 
 
 def probe(python: str) -> dict:
-    p = subprocess.run([python, "-c", PROBE, str(ROOT / "examples")], capture_output=True,
-                       text=True, timeout=900, check=False)
+    """Run PROBE in the torch interpreter and return what it found."""
+    p = subprocess.run(  # noqa: S603 -- argv list with our own probe source
+        [python, "-c", PROBE, str(ROOT / "examples")],
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
     for line in reversed(p.stdout.splitlines()):
         if line.startswith("PROBE "):
             return json.loads(line[6:])
-    raise SystemExit(f"probe failed (rc={p.returncode}):\n{p.stderr[-2000:]}")
+    msg = f"probe failed (rc={p.returncode}):\n{p.stderr[-2000:]}"
+    raise SystemExit(msg)
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:  # noqa: C901, PLR0912, PLR0915 -- one linear report
+    """Probe, bench every candidate, write the choice and the log section."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=5)
-    ap.add_argument("--measured-mem-gbs", type=gpus.positive_rate,
-                    help="Streaming copy bandwidth measured on the current device, in GB/s.")
+    ap.add_argument(
+        "--measured-mem-gbs",
+        type=gpus.positive_rate,
+        help="Streaming copy bandwidth measured on the current device, in GB/s.",
+    )
     ap.add_argument("--out", default=str(ROOT / "results" / "int4_gemv"))
     a = ap.parse_args(argv)
 
-    python, err = server._python_or_error()
+    python, err = server._python_or_error()  # noqa: SLF001 -- the server's interpreter lookup
     if err:
         raise SystemExit(json.dumps(err))
 
@@ -140,8 +151,11 @@ def main(argv=None) -> int:
     rows: dict[str, dict] = {}
     for name in paths:
         if not pr["contract_paths_warm_l2"][name].get("runs"):
-            rows[name] = {"runs": False, "all_ok": False,
-                          "error": pr["contract_paths_warm_l2"][name].get("error")}
+            rows[name] = {
+                "runs": False,
+                "all_ok": False,
+                "error": pr["contract_paths_warm_l2"][name].get("error"),
+            }
             print(f"{name:13s} does not run: {rows[name]['error']}")
             continue
         r = server.bench(script, n=a.n, args=["--path", name], timeout=1800)
@@ -153,20 +167,32 @@ def main(argv=None) -> int:
             continue
         s0 = r["samples"][0]
         rows[name] = {
-            "runs": True, "all_ok": r["all_ok"], "n": r["n"], "mean_ms": r["mean_ms"],
-            "std_ms": r["std_ms"], "min_ms": r["min_ms"], "max_ms": r["max_ms"],
+            "runs": True,
+            "all_ok": r["all_ok"],
+            "n": r["n"],
+            "mean_ms": r["mean_ms"],
+            "std_ms": r["std_ms"],
+            "min_ms": r["min_ms"],
+            "max_ms": r["max_ms"],
             "samples_ms": [s["ms"] for s in r["samples"]],
             "achieved_gbs_lower_bound": s0.get("achieved_gbs_lower_bound"),
-            "min_bytes": s0.get("min_bytes"), "rotation_k": s0.get("rotation_k"),
-            "rotation_bytes": s0.get("rotation_bytes"), "l2_bytes": s0.get("l2_bytes"),
-            "inner_k_tiles": s0.get("inner_k_tiles"), "impl": s0.get("impl"),
+            "min_bytes": s0.get("min_bytes"),
+            "rotation_k": s0.get("rotation_k"),
+            "rotation_bytes": s0.get("rotation_bytes"),
+            "l2_bytes": s0.get("l2_bytes"),
+            "inner_k_tiles": s0.get("inner_k_tiles"),
+            "impl": s0.get("impl"),
         }
-        print(f"{name:13s} mean {r['mean_ms']:.5f} ms  std {r['std_ms']:.5f}  min {r['min_ms']:.5f}"
-              f"  ok={r['all_ok']}  >= {s0.get('achieved_gbs_lower_bound')} GB/s  K={s0.get('rotation_k')}")
+        print(
+            f"{name:13s} mean {r['mean_ms']:.5f} ms  std {r['std_ms']:.5f}  min {r['min_ms']:.5f}"
+            f"  ok={r['all_ok']}  >= {s0.get('achieved_gbs_lower_bound')} GB/s"
+            f"  K={s0.get('rotation_k')}"
+        )
 
     ok = {k: v for k, v in rows.items() if v.get("runs") and v.get("all_ok")}
     if not ok:
-        raise SystemExit("no path both runs and passes the reference check")
+        msg = "no path both runs and passes the reference check"
+        raise SystemExit(msg)
     chosen = min(ok, key=lambda k: ok[k]["mean_ms"])
     min_bytes = ok[chosen].get("min_bytes")
     floor_ms = min_bytes / (a.measured_mem_gbs * 1e6) if min_bytes and a.measured_mem_gbs else None
@@ -177,36 +203,51 @@ def main(argv=None) -> int:
     out_dir = pathlib.Path(a.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     choice = {
-        "target": "int4_gemv", "date": dt.date.today().isoformat(),
-        "gpu": env["gpu"], "capability": env["capability"], "torch": env["torch"],
-        "torchao": env.get("torchao"), "protocol": 3, "bench_n": a.n,
+        "target": "int4_gemv",
+        "date": dt.date.today().isoformat(),  # noqa: DTZ011 -- the local date of the run
+        "gpu": env["gpu"],
+        "capability": env["capability"],
+        "torch": env["torch"],
+        "torchao": env.get("torchao"),
+        "protocol": 3,
+        "bench_n": a.n,
         "quantizer_vs_torchao": pr.get("quantizer_vs_torchao"),
         "contract_paths_warm_l2_probe": pr["contract_paths_warm_l2"],
         "torchao_module_paths_warm_l2_probe": pr["torchao_module_paths_warm_l2"],
         "fp32_unquantized_matvec_absmax": pr.get("fp32_unquantized_matvec_absmax"),
         "contract_paths": rows,
-        "chosen": chosen, "chosen_mean_ms": ok[chosen]["mean_ms"],
-        "reason": (f"fastest mean over bench n={a.n} among contract paths that run on this GPU "
-                   "and pass the fp32 dequantize reference check (bf16 default tolerances); "
-                   "torchao's module paths quantize with their own parameters, so they are "
-                   "compared on warm-L2 time only"),
-        "min_bytes": min_bytes, "rotation_k": k, "l2_bytes": l2,
+        "chosen": chosen,
+        "chosen_mean_ms": ok[chosen]["mean_ms"],
+        "reason": (
+            f"fastest mean over bench n={a.n} among contract paths that run on this GPU "
+            "and pass the fp32 dequantize reference check (bf16 default tolerances); "
+            "torchao's module paths quantize with their own parameters, so they are "
+            "compared on warm-L2 time only"
+        ),
+        "min_bytes": min_bytes,
+        "rotation_k": k,
+        "l2_bytes": l2,
         "rotation_streams_more_than_2x_l2": rotation_ok,
         "measured_mem_gbs": a.measured_mem_gbs,
         "floor_ms_at_measured_bandwidth": floor_ms,
         "chosen_pct_of_measured_bandwidth": (
-            round(100 * floor_ms / ok[chosen]["mean_ms"], 1) if floor_ms else None),
+            round(100 * floor_ms / ok[chosen]["mean_ms"], 1) if floor_ms else None
+        ),
     }
     (out_dir / "baseline_choice.json").write_text(json.dumps(choice, indent=1) + "\n")
 
     cap = "sm_{}{}".format(*env["capability"])
     lines = [
-        (f"## Baseline choice ({choice['date']}, {env['gpu']}, {cap}, torch {env['torch']}, "
-         f"torchao {env.get('torchao')})"),
+        (
+            f"## Baseline choice ({choice['date']}, {env['gpu']}, {cap}, torch {env['torch']}, "
+            f"torchao {env.get('torchao')})"
+        ),
         "",
-        ("W 8192x8192 int4 (group 128, bf16 scale and zero), x bf16 (8192,); reference = fp32 "
-         f"dequantize + fp32 matvec; protocol 3, bench n={a.n}. Written by "
-         "scripts/choose_int4_gemv_baseline.py; raw numbers in baseline_choice.json."),
+        (
+            "W 8192x8192 int4 (group 128, bf16 scale and zero), x bf16 (8192,); reference = fp32 "
+            f"dequantize + fp32 matvec; protocol 3, bench n={a.n}. Written by "
+            "scripts/choose_int4_gemv_baseline.py; raw numbers in baseline_choice.json."
+        ),
         "",
         "| path | runs? | mean ms | std ms | min ms | correct | >= GB/s | K |",
         "|---|---|---|---|---|---|---|---|",
@@ -214,33 +255,53 @@ def main(argv=None) -> int:
     for name in paths:
         v = rows[name]
         if v.get("runs"):
-            lines.append(f"| {name} | yes | {v['mean_ms']:.5f} | {v['std_ms']:.5f} | {v['min_ms']:.5f} | "
-                         f"{v['all_ok']} | {v['achieved_gbs_lower_bound']} | {v['rotation_k']} |")
+            lines.append(
+                f"| {name} | yes | {v['mean_ms']:.5f} | {v['std_ms']:.5f} | {v['min_ms']:.5f} | "
+                f"{v['all_ok']} | {v['achieved_gbs_lower_bound']} | {v['rotation_k']} |"
+            )
         else:
             lines.append(f"| {name} | no: {v.get('error')} | - | - | - | - | - | - |")
-    lines += ["", ("torchao Int4WeightOnlyConfig packing formats on an nn.Linear (own quantization, "
-                   "warm-L2 CUDA events, outside the contract):"), ""]
+    lines += [
+        "",
+        (
+            "torchao Int4WeightOnlyConfig packing formats on an nn.Linear (own quantization, "
+            "warm-L2 CUDA events, outside the contract):"
+        ),
+        "",
+    ]
     for fmt, v in pr["torchao_module_paths_warm_l2"].items():
         if v.get("runs"):
-            lines.append(f"- {fmt}: runs ({v['weight_type']}), {v['warm_us']} us warm, max abs err vs "
-                         f"fp32 unquantized matvec {v['max_abs_err_vs_fp32_unquantized_matvec']} "
-                         f"(absmax {pr.get('fp32_unquantized_matvec_absmax')})")
+            lines.append(
+                f"- {fmt}: runs ({v['weight_type']}), {v['warm_us']} us warm, max abs err vs "
+                f"fp32 unquantized matvec {v['max_abs_err_vs_fp32_unquantized_matvec']} "
+                f"(absmax {pr.get('fp32_unquantized_matvec_absmax')})"
+            )
         else:
             lines.append(f"- {fmt}: does not run: {v.get('error')}")
     w4 = pr["contract_paths_warm_l2"].get("int4pack_k4", {})
     if w4.get("runs"):
-        lines.append(f"- for comparison, int4pack_k4 warm: {w4['warm_us']} us, max abs err vs fp32 "
-                     f"unquantized matvec {w4['max_abs_err_vs_fp32_unquantized_matvec']}")
+        lines.append(
+            f"- for comparison, int4pack_k4 warm: {w4['warm_us']} us, max abs err vs fp32 "
+            f"unquantized matvec {w4['max_abs_err_vs_fp32_unquantized_matvec']}"
+        )
     q = pr.get("quantizer_vs_torchao") or {}
-    lines += ["", f"Quantizer vs torchao groupwise-affine on the same weight: {json.dumps(q)}", "",
-              f"Chosen baseline: **{chosen}** ({ok[chosen]['mean_ms']:.5f} ms mean), {choice['reason']}."]
+    lines += [
+        "",
+        f"Quantizer vs torchao groupwise-affine on the same weight: {json.dumps(q)}",
+        "",
+        f"Chosen baseline: **{chosen}** ({ok[chosen]['mean_ms']:.5f} ms mean), {choice['reason']}.",
+    ]
     if floor_ms:
-        lines.append(f"Floor at the measured {a.measured_mem_gbs:.0f} GB/s for {min_bytes} B: "
-                     f"{floor_ms:.5f} ms; the chosen baseline is at "
-                     f"{choice['chosen_pct_of_measured_bandwidth']}% of it.")
+        lines.append(
+            f"Floor at the measured {a.measured_mem_gbs:.0f} GB/s for {min_bytes} B: "
+            f"{floor_ms:.5f} ms; the chosen baseline is at "
+            f"{choice['chosen_pct_of_measured_bandwidth']}% of it."
+        )
     if k and min_bytes and l2:
-        lines.append(f"Rotation K={k} streams {k * min_bytes} B per cycle against "
-                     f"2 x L2 = {2 * l2} B ({'ok' if rotation_ok else 'NOT ENOUGH'}).")
+        lines.append(
+            f"Rotation K={k} streams {k * min_bytes} B per cycle against "
+            f"2 x L2 = {2 * l2} B ({'ok' if rotation_ok else 'NOT ENOUGH'})."
+        )
     lines.append("")
     log = out_dir / "log.md"
     head = "" if log.exists() else "# int4_gemv\n\n"

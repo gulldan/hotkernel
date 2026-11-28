@@ -1,5 +1,6 @@
-"""Baseline target: matrix-vector product, A[8192, 8192] bf16 times x[8192] bf16, as a PyTorch
-user writes it: torch.mv (cuBLAS underneath).
+"""Baseline target: matrix-vector product, A[8192, 8192] bf16 times x[8192] bf16.
+
+The baseline is what a PyTorch user writes: torch.mv (cuBLAS underneath).
 
 The baseline is the library call on purpose. If a candidate beats it, the row says "faster
 than examples/gemv_baseline.py", measured the same way; it never says "beats cuBLAS". gemv is
@@ -10,6 +11,8 @@ Contract (see skills/kernel-speedrun/SKILL.md): a target prints ONE JSON line
 and in _hotkernel_contract.py (protocol 3); a candidate defines a function with the same
 signature and calls run(candidate, impl="..."). This file is never edited.
 """
+
+from collections.abc import Callable
 
 import torch
 from _hotkernel_contract import Target
@@ -22,19 +25,31 @@ RTOL, ATOL = 2e-2, 5e-2  # outputs are O(sqrt(N)) ~ 90; fp32-accumulated bf16 re
 
 
 def gemv_reference(a: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Multiply in fp32 and cast back to the input dtype."""
     return (a.float() @ x.float()).to(a.dtype)
 
 
 def gemv_baseline(a: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Multiply with torch.mv."""
     return torch.mv(a, x)
 
 
-TARGET = Target(name="gemv", dtype=DTYPE, shapes={"a": (M, N), "x": (N,)}, rotate=("a",),
-                reference=gemv_reference, rtol=RTOL, atol=ATOL, iters=ITERS, seed=SEED,
-                flops=2 * M * N, reference_name="fp32 matmul")
+TARGET = Target(
+    name="gemv",
+    dtype=DTYPE,
+    shapes={"a": (M, N), "x": (N,)},
+    rotate=("a",),
+    reference=gemv_reference,
+    rtol=RTOL,
+    atol=ATOL,
+    iters=ITERS,
+    seed=SEED,
+    flops=2 * M * N,
+    reference_name="fp32 matmul",
+)
 
 
-def run(fn, impl: str, extra: dict | None = None) -> None:
+def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict | None = None) -> None:
     """Check fn against the reference, time it under protocol 3, print the JSON line, exit."""
     TARGET.run(fn, impl, extra)
 

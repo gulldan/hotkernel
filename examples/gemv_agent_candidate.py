@@ -12,6 +12,7 @@ from gemv_baseline import run
 
 
 def gemv_candidate(a: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Multiply a by x; starts as the baseline's torch.mv."""
     # Starting point: identical to the baseline. Replace with something faster.
     return torch.mv(a, x)
 

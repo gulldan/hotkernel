@@ -1,5 +1,6 @@
-"""4-bit weight-only matvec paths for the int4_gemv target, plus the quantizer and the fp32
-reference. Plain torch only, so the target runs in any interpreter with a CUDA PyTorch;
+"""4-bit weight-only matvec paths for the int4_gemv target, the quantizer and the reference.
+
+Plain torch only, so the target runs in any interpreter with a CUDA PyTorch;
 torchao is used once, by scripts/choose_int4_gemv_baseline.py, to confirm the quantizer
 follows its tinygemm convention and to probe its own int4 paths.
 
@@ -18,7 +19,12 @@ the target's min_bytes states.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 N, K, GROUP = 8192, 8192, 128
 QMAX, QMID = 15, 8
@@ -42,17 +48,28 @@ def quantize(w: torch.Tensor, inner_k_tiles: int = 4) -> dict[str, torch.Tensor]
     q = ((g - lo) / scales.float().unsqueeze(-1)).round_().clamp_(0, QMAX).to(torch.uint8)
     q = q.reshape(n, k)
     w_q = ((q[:, ::2] << 4) | q[:, 1::2]).contiguous()  # (n, k/2)
-    w_packed = torch._convert_weight_to_int4pack(w_q, inner_k_tiles)
+    w_packed = torch._convert_weight_to_int4pack(w_q, inner_k_tiles)  # noqa: SLF001 -- tinygemm op
     scales_and_zeros = torch.stack([scales, zeros], dim=-1).transpose(0, 1).contiguous()
-    return {"w_q": w_q, "scales": scales, "zeros": zeros, "w_packed": w_packed,
-            "scales_and_zeros": scales_and_zeros}
+    return {
+        "w_q": w_q,
+        "scales": scales,
+        "zeros": zeros,
+        "w_packed": w_packed,
+        "scales_and_zeros": scales_and_zeros,
+    }
 
 
-def make_derive(inner_k_tiles: int = 4):
-    """derive() for the contract: keep x, scale w to W_STD and quantize it into every layout a
-    path may read."""
+def make_derive(
+    inner_k_tiles: int = 4,
+) -> Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
+    """Return derive() for the contract.
+
+    It keeps x, scales w to W_STD and quantizes it into every layout a path may read.
+    """
+
     def derive(raw: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         return {"x": raw["x"], **quantize(raw["w"] * W_STD, inner_k_tiles)}
+
     derive.__name__ = f"int4_gemv_paths.quantize(inner_k_tiles={inner_k_tiles})"
     return derive
 
@@ -69,26 +86,52 @@ def unpack(w_q: torch.Tensor) -> torch.Tensor:
 
 
 def dequantize_fp32(w_q: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor) -> torch.Tensor:
+    """Dequantize the codes to an fp32 (n, k) weight."""
     q = unpack(w_q).float()
     s = scales.float().repeat_interleave(GROUP, dim=1)
     z = zeros.float().repeat_interleave(GROUP, dim=1)
     return (q - QMID) * s + z
 
 
-def reference_fp32(x, w_q, scales, zeros, w_packed, scales_and_zeros):
-    """fp32 dequantize, fp32 matvec; the reference every path and candidate is checked against."""
+def reference_fp32(
+    x: torch.Tensor,
+    w_q: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    _w_packed: torch.Tensor,
+    _scales_and_zeros: torch.Tensor,
+) -> torch.Tensor:
+    """Dequantize and multiply in fp32; every path and candidate is checked against this."""
     return dequantize_fp32(w_q, scales, zeros) @ x.float()
 
 
 # --------------------------------------------------------------------------- the paths
-def int4pack_mm(x, w_q, scales, zeros, w_packed, scales_and_zeros):
-    """torch._weight_int4pack_mm (tinygemm) on the packed layout; x is the single M row."""
-    return torch._weight_int4pack_mm(x.unsqueeze(0), w_packed, GROUP, scales_and_zeros).squeeze(0)
+def int4pack_mm(
+    x: torch.Tensor,
+    _w_q: torch.Tensor,
+    _scales: torch.Tensor,
+    _zeros: torch.Tensor,
+    w_packed: torch.Tensor,
+    scales_and_zeros: torch.Tensor,
+) -> torch.Tensor:
+    """Run torch._weight_int4pack_mm (tinygemm) on the packed layout; x is the single M row."""
+    return torch._weight_int4pack_mm(  # noqa: SLF001 -- tinygemm is a private torch op
+        x.unsqueeze(0), w_packed, GROUP, scales_and_zeros
+    ).squeeze(0)
 
 
-def dequant_mv(x, w_q, scales, zeros, w_packed, scales_and_zeros):
-    """Eager unpack + bf16 dequantize + torch.mv: what naive code does. It materialises the
-    128 MiB bf16 weight every call, so it reads far more than min_bytes."""
+def dequant_mv(
+    x: torch.Tensor,
+    w_q: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    _w_packed: torch.Tensor,
+    _scales_and_zeros: torch.Tensor,
+) -> torch.Tensor:
+    """Unpack, dequantize to bf16 and call torch.mv eagerly: what naive code does.
+
+    It materialises the 128 MiB bf16 weight every call, so it reads far more than min_bytes.
+    """
     q = unpack(w_q).to(torch.bfloat16)
     s = scales.repeat_interleave(GROUP, dim=1)
     z = zeros.repeat_interleave(GROUP, dim=1)
