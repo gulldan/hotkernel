@@ -39,7 +39,7 @@ _RUNTIME_ROWS = (
 )
 _COPY_SHAPE = (4096, 8192)
 _GEMM_N = 8192
-_FP64_N = 2048  # FP64 runs at 1/64 of FP32 on GeForce and GB10; 8192^3 would take minutes
+_FP64_N = 2048  # FP64 is a small fraction of FP32 on most parts; 8192^3 can take minutes
 _CALIBRATION_ITERS = 50
 _REL_TOL = 2e-2
 _NVFP4_BLOCK = 16
@@ -274,8 +274,7 @@ def _int8() -> Gemm:
     )
 
     def call(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        # Column-major B: cuBLASLt's int8 kernels for row-major B ran at a quarter of the rate
-        # (146 against 610 TOPS on an RTX 4090, 61 against 154 on a GB10).
+        # Column-major B: cuBLASLt's int8 kernels for row-major B run at a fraction of the rate.
         return torch._int_mm(a, b.t())  # noqa: SLF001 -- torch's int8 GEMM
 
     return call, (a, b), a.float() @ b.float().t()

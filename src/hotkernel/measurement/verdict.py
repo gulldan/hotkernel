@@ -22,6 +22,11 @@ def stats(xs: list[float]) -> dict[str, Any]:
     }
 
 
+def tflops(flops: float, mean_ms: float) -> float | None:
+    """Return the TFLOPS that `flops` per call reach at `mean_ms` per call."""
+    return round(flops / mean_ms / 1e9, 2) if mean_ms > 0 else None
+
+
 def decide(
     b: list[float], c: list[float], b_ok: list[bool], c_ok: list[bool], mismatch: list[str]
 ) -> dict[str, Any]:

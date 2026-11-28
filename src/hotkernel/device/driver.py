@@ -11,13 +11,27 @@ from typing import Any, TypeGuard
 
 # CUdevice_attribute values from cuda.h.
 _ATTRIBUTES = {
+    "registers_per_block": 12,
     "clock_khz": 13,
     "sms": 16,
     "integrated": 18,
     "memory_clock_khz": 36,
     "bus_width_bits": 37,
     "l2_bytes": 38,
+    "threads_per_sm": 39,
+    "shared_per_sm_bytes": 81,
+    "registers_per_sm": 82,
+    "shared_per_block_optin_bytes": 97,
 }
+# What one block's tile has to fit, and what the SM shares between resident blocks.
+LIMITS = (
+    "shared_per_block_optin_bytes",
+    "shared_per_sm_bytes",
+    "registers_per_block",
+    "registers_per_sm",
+    "threads_per_sm",
+    "l2_bytes",
+)
 
 # FP32 add/multiply/multiply-add results per clock per SM, the "32-bit floating-point add,
 # multiply, multiply-add" row of "Throughput of Native Arithmetic Instructions", read
@@ -54,7 +68,7 @@ def nonzero(value: float | None) -> TypeGuard[float]:
 
 
 def device_facts() -> list[dict[str, Any]]:
-    """Read each CUDA device's rates from the driver API; gpu_info() joins them by UUID.
+    """Read each CUDA device's rates and LIMITS from the driver API; gpu_info() joins them by UUID.
 
     Returns [] without a driver. An attribute the driver reports as 0 comes back as None.
     """
@@ -85,7 +99,7 @@ def device_facts() -> list[dict[str, Any]]:
                     attr["memory_clock_khz"] / 1000 if nonzero(attr["memory_clock_khz"]) else None
                 ),
                 "bus_width_bits": attr["bus_width_bits"] or None,
-                "l2_bytes": attr["l2_bytes"] or None,
+                **{k: attr[k] or None for k in LIMITS},
                 "integrated": bool(attr["integrated"]),
             }
         )

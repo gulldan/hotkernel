@@ -22,6 +22,11 @@ GB10_FACTS = {
     "memory_clock_mhz": 8533.0,
     "bus_width_bits": 256,
     "l2_bytes": 25165824,
+    "shared_per_block_optin_bytes": 101376,
+    "shared_per_sm_bytes": 102400,
+    "registers_per_block": 65536,
+    "registers_per_sm": 65536,
+    "threads_per_sm": 1536,
     "integrated": True,
 }
 

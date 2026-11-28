@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+from typing import Any
 
 import pytest
 
@@ -129,6 +131,57 @@ def test_telemetry_matches_target_device_even_with_identical_names(
     assert info.nvidia_smi_state("GPU")["power_limit_w"] is None
 
 
+class _FakeLibcuda:
+    """libcuda.so.1 with one device whose attributes are `values`; a missing code fails."""
+
+    def __init__(self, values: dict[int, int]) -> None:
+        self.values = values
+
+    @staticmethod
+    def cuInit(_flags: int) -> int:  # noqa: N802 -- the driver API's name
+        return 0
+
+    @staticmethod
+    def cuDeviceGetCount(count: Any) -> int:  # noqa: ANN401, N802 -- a ctypes byref
+        count._obj.value = 1
+        return 0
+
+    @staticmethod
+    def cuDeviceGet(device: Any, ordinal: int) -> int:  # noqa: ANN401, N802 -- a ctypes byref
+        device._obj.value = ordinal
+        return 0
+
+    @staticmethod
+    def cuDeviceGetUuid(uuid: Any, _device: Any) -> int:  # noqa: ANN401, N802 -- a ctypes buffer
+        ctypes.memmove(uuid, bytes(range(16)), 16)
+        return 0
+
+    def cuDeviceGetAttribute(self, value: Any, code: int, _device: Any) -> int:  # noqa: ANN401, N802
+        if code not in self.values:
+            return 1
+        value._obj.value = self.values[code]
+        return 0
+
+
+def test_device_facts_read_the_limits_a_tile_must_fit(monkeypatch: pytest.MonkeyPatch) -> None:
+    # cuDeviceGetAttribute on an RTX 4090, driver 580: codes 12, 38, 39, 81, 82, 97 of cuda.h.
+    values = {12: 65536, 38: 75497472, 39: 1536, 81: 102400, 82: 65536, 97: 101376, 16: 128}
+    monkeypatch.setattr(ctypes, "CDLL", lambda _name: _FakeLibcuda(values))
+    (fact,) = driver.device_facts()
+    assert fact["uuid"] == "GPU-00010203-0405-0607-0809-0a0b0c0d0e0f"
+    assert {k: fact[k] for k in driver.LIMITS} == {
+        "shared_per_block_optin_bytes": 101376,
+        "shared_per_sm_bytes": 102400,
+        "registers_per_block": 65536,
+        "registers_per_sm": 65536,
+        "threads_per_sm": 1536,
+        "l2_bytes": 75497472,
+    }
+    assert (fact["sms"], fact["clock_mhz"]) == (128, None)  # a failed attribute is unknown
+    monkeypatch.setattr(ctypes, "CDLL", lambda _name: _FakeLibcuda({}))
+    assert all(v is None for k, v in driver.device_facts()[0].items() if k in driver.LIMITS)
+
+
 @pytest.mark.usefixtures("gb10")
 def test_gpu_info_reads_gb10_unknown_fields() -> None:
     gpu = info.gpu_info()["gpus"][0]
@@ -144,3 +197,4 @@ def test_gpu_info_reads_gb10_unknown_fields() -> None:
     assert gpu["derived_peaks"] == {"mem_gbs": None, "fp32_tflops": 29.7}
     assert gpu["tensor_types"] == arch.tensor_types("sm_121")
     assert gpu["tensor_types"]["nvfp4"] == ("fp32",)
+    assert (gpu["shared_per_block_optin_bytes"], gpu["registers_per_sm"]) == (101376, 65536)

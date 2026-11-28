@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import ast
+import collections
 import importlib.util
+import json
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +37,8 @@ def _contract_target(**kw: object) -> Any:  # noqa: ANN401 -- the contract's Tar
     assert spec.loader is not None
     contract = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(contract)
-    return contract.Target(
-        name="t", dtype="fp32", shapes={"x": (4,)}, rotate=("x",), reference=lambda x: x, **kw
-    )
+    fields = {"name": "t", "dtype": "fp32", "shapes": {"x": (4,)}, "rotate": ("x",)}
+    return contract.Target(**({**fields, "reference": lambda x: x} | kw))
 
 
 def test_contract_exact_mode_compares_bits() -> None:
@@ -44,18 +47,18 @@ def test_contract_exact_mode_compares_bits() -> None:
     b = torch.tensor([1.0, 2.0, 3.0])
     nudged = b.clone()
     nudged[2] = torch.nextafter(nudged[2], torch.tensor(4.0))
-    assert loose._matches(nudged, (b,))
-    assert not exact._matches(nudged, (b,))  # one ulp
+    assert loose._matches(nudged, b)
+    assert not exact._matches(nudged, b)  # one ulp
     a = torch.tensor([1.0, -0.0, float("nan"), 3.0])
-    assert not loose._matches(a.clone(), (a,))  # allclose: NaN is not close to NaN
-    assert exact._matches(a.clone(), (a,))  # same NaN payload, same signed zero
+    assert not loose._matches(a.clone(), a)  # allclose: NaN is not close to NaN
+    assert exact._matches(a.clone(), a)  # same NaN payload, same signed zero
     zero = a.clone()
     zero[1] = 0.0
-    assert not exact._matches(zero, (a,))  # -0.0 is not 0.0 bit for bit
-    assert not exact._matches(a.double(), (a,))  # nor is the same value in another dtype
-    assert not exact._matches(a[:2], (a,))  # nor a different shape
+    assert not exact._matches(zero, a)  # -0.0 is not 0.0 bit for bit
+    assert not exact._matches(a.double(), a)  # nor is the same value in another dtype
+    assert not exact._matches(a[:2], a)  # nor a different shape
     u8 = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
-    assert exact._matches(u8.t().contiguous().t(), (u8,))  # layout does not matter, values do
+    assert exact._matches(u8.t().contiguous().t(), u8)  # layout does not matter, values do
 
 
 def test_contract_cases_name_the_first_failure() -> None:
@@ -69,6 +72,35 @@ def test_contract_cases_name_the_first_failure() -> None:
     assert t.first_failing_case(lambda x: x.contiguous() + 0.0) == 2  # -0.0 + 0.0 is +0.0
     assert t.first_failing_case(lambda x: x.as_strided(x.shape, (1,)) * 1) == 1  # stride ignored
     assert _contract_target().first_failing_case(lambda _x: None) is None  # no cases given
+
+
+def test_contract_run_builds_each_set_once_and_reuses_the_first_reference(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("Target.run times on a CUDA device")
+    calls: collections.Counter[str] = collections.Counter()
+
+    def quarter(raw: dict[str, Any]) -> dict[str, Any]:  # derived input 4x smaller than raw
+        calls["derive"] += 1
+        return {"x": raw["x"][: raw["x"].numel() // 4].clone()}
+
+    def reference(x: Any) -> Any:  # noqa: ANN401 -- a torch tensor
+        calls["reference"] += 1
+        return x * 2
+
+    t = _contract_target(shapes={"x": (1 << 20,)}, reference=reference, derive=quarter, iters=200)
+    first, more = t.make_inputs(3), t.make_inputs(5)[:3]  # more sets leave the first ones alone
+    assert all(torch.equal(a[0], b[0]) for a, b in zip(first, more, strict=True))
+    calls.clear()
+    with pytest.raises(SystemExit) as done:
+        t.run(lambda x: x * 2, impl="doubling")
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert (done.value.code, line["ok"]) == (0, True)
+    k, l2 = line["rotation_k"], line["l2_bytes"]
+    assert k == 2 * l2 // (2 << 20) + 1 > 2 * l2 // (8 << 20) + 1  # K grew past the estimate
+    assert calls == {"derive": k, "reference": k}
 
 
 def test_new_target_exact_flag(tmp_path: Path) -> None:
@@ -193,7 +225,8 @@ def test_new_target_scaffolds_three_files(  # noqa: PLR0915 -- one scenario, end
     )
     assert "error" not in r5, r5
     b5 = Path(r5["files"]["baseline"]).read_text(encoding="utf-8")
-    assert "sys.modules['_hk_user_mykernels_derive'] = _mod_derive_fn" in b5
+    assert b5.count("exec_module") == 1  # one file named three times is loaded once
+    assert "derive_fn = getattr(_hk_user_mykernels, 'fused')" in b5
     assert "INPUTS = ('x', 'w_q')" in b5
     assert "derive_name='mykernels.py:fused'" in b5
     assert "MIN_BYTES = None  #" in b5
@@ -215,6 +248,47 @@ def test_new_target_scaffolds_three_files(  # noqa: PLR0915 -- one scenario, end
     stale = new_target("other", "torch:relu", "16", out_dir=str(tmp_path))
     assert "error" in stale
     assert "differs" in stale["error"]
+
+
+def test_new_target_binds_every_function_from_one_load_per_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib = tmp_path / "nvfp4_lib.py"
+    lib.write_text(
+        "LOADS = []\nLOADS.append(1)\n"
+        "def gemm(a, b): return a\ndef ref(a, b): return a\ndef quantize(raw): return raw\n"
+    )
+    other = tmp_path / "sub" / "nvfp4_lib.py"  # same stem, different file: its own module
+    other.parent.mkdir()
+    other.write_text("def quantize(raw): return raw\n")
+    r = new_target(
+        "nvfp4",
+        f"{lib}:gemm",
+        "128x64",
+        extra=["w:128x64"],
+        rotate=["x", "w"],
+        out_dir=str(tmp_path),
+        reference=f"{lib}:ref",
+        derive=f"{lib}:quantize",
+        inputs="a,b",
+    )
+    assert "error" not in r, r
+    text = Path(r["files"]["baseline"]).read_text(encoding="utf-8")
+    assert text.count("exec_module") == 1
+    assert "import importlib\n" not in text  # nothing is imported by module name
+    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+    scope: dict[str, Any] = {}
+    exec(text[: text.index("from _hotkernel_contract")], scope)  # noqa: S102 -- generated code
+    sys.modules.pop("_hk_user_nvfp4_lib")
+    module = scope["baseline_fn"].__globals__
+    assert module is scope["reference_fn"].__globals__ is scope["derive_fn"].__globals__
+    assert module["LOADS"] == [1]
+    two = new_target(
+        "two", f"{lib}:gemm", "16", out_dir=str(tmp_path), reference=f"{other}:quantize"
+    )
+    text = Path(two["files"]["baseline"]).read_text(encoding="utf-8")
+    assert text.count("exec_module") == 2
+    assert "reference_fn = getattr(_hk_user_nvfp4_lib_1, 'quantize')" in text
 
 
 def test_new_target_rejects_bad_input() -> None:

@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import struct
 import sys
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from hotkernel.profiling import disasm as disasm_module
 from hotkernel.profiling import nsight
-from hotkernel.profiling.disasm import disasm
+from hotkernel.profiling.disasm import disasm, sass_summary
 from hotkernel.profiling.reports import short_kernel_name, top_kernels
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.runtime import interpreter, process, toolchain
@@ -333,9 +336,179 @@ def test_disasm_prefers_the_exact_kernel_and_lists_other_matches(
     cached("b", "foo_rows", 300)  # newest, but only contains the name
     newer = cached("c", "foo", 200)  # another specialization of foo
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
-    out = disasm("triton-cache", level="ptx", kernel="foo")
+    out = disasm("cache", level="ptx", kernel="foo")
     assert out["path"] == str(newer)
-    assert out["other_matches"] == [str(oldest)]
-    out = disasm("triton-cache", level="ptx", kernel="foo_r")
+    assert out["match"]["cache"] == "triton"
+    assert [m["path"] for m in out["other_matches"]] == [str(oldest)]
+    assert out["n_matches"] == 2
+    out = disasm("cache", level="ptx", kernel="foo_r")
     assert out["path"].endswith("foo_rows.ptx")
     assert "other_matches" not in out
+
+
+def _elf(*functions: str) -> bytes:
+    """Build a 64-bit ELF whose .symtab holds one FUNC symbol per name, plus one data object."""
+    names = [*functions, "a_global_buffer"]
+    strtab = b"\0" + b"".join(n.encode() + b"\0" for n in names)
+    symtab, offset = b"\0" * 24, 1
+    for n in names:
+        kind = 0x11 if n == "a_global_buffer" else 0x12  # STB_GLOBAL | STT_OBJECT or STT_FUNC
+        symtab += struct.pack("<IBBHQQ", offset, kind, 0, 0, 0, 0)
+        offset += len(n) + 1
+    shoff = 64 + len(strtab) + len(symtab)
+    header = b"\x7fELF\x02\x01\x01" + b"\0" * 9
+    header += struct.pack("<HHIQQQIHHHHHH", 2, 190, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 3, 0)
+    sections = b"\0" * 64
+    sections += struct.pack("<IIQQQQIIQQ", 0, 2, 0, 0, 64 + len(strtab), len(symtab), 2, 0, 8, 24)
+    sections += struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, 64, len(strtab), 0, 0, 1, 0)
+    return header + strtab + symtab + sections
+
+
+def test_disasm_searches_every_kernel_cache(  # noqa: PLR0915 -- one cache of each kind
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def write(path: Path, data: bytes, mtime: int) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    triton = tmp_path / "triton"
+    for digest, warps, mtime in (("H1", 4, 100), ("H2", 8, 200)):
+        write(triton / digest / "gemm_kernel.cubin", _elf("gemm_kernel"), mtime)
+        meta = {"num_warps": warps, "num_stages": 3, "maxnreg": None, "shared": 36912}
+        meta["tensordesc_meta"] = [{"block_size": [128, 64]}, {"block_size": [1, 1, 2, 2, 256]}]
+        (triton / digest / "gemm_kernel.json").write_text(json.dumps(meta))
+    write(tmp_path / "cute" / "cutlass___call___my_gemm.sm_121a.cubin", _elf("k"), 300)
+    tilelang = tmp_path / "tilelang" / "0.1.16" / "cuda-binaries" / "abc"
+    write(tilelang / "kernel.cubin", _elf("tl_gemm_kernel"), 400)
+    (tilelang / "metadata.json").write_text('{"format": "tilelang.cuda-binary-cache.v1"}')
+    ext = write(
+        tmp_path / "ext" / "py312_cu132" / "myext" / "myext.so",
+        _elf("_Z28__device_stub__Z8ext_gemmPfPf", "_Z8ext_gemmPf"),
+        500,
+    )
+    (tmp_path / "cutile").mkdir()
+    blob = _elf("tile_gemm_I128")
+    with closing(sqlite3.connect(tmp_path / "cutile" / "cache.db")) as db, db:
+        db.execute(
+            "CREATE TABLE cache (key TEXT PRIMARY KEY, blob BLOB NOT NULL, "
+            "blob_size INTEGER NOT NULL, atime REAL NOT NULL, metadata TEXT)"
+        )
+        db.execute(
+            "INSERT INTO cache VALUES ('k1', ?, ?, 600.0, ?)",
+            (blob, len(blob), json.dumps({"kernel_names": ["tile_gemm_I128"]})),
+        )
+    for var, sub in (
+        ("TRITON_CACHE_DIR", "triton"),
+        ("CUTE_DSL_DUMP_DIR", "cute"),
+        ("TILELANG_CACHE_DIR", "tilelang"),
+        ("CUDA_TILE_CACHE_DIR", "cutile"),
+        ("TORCH_EXTENSIONS_DIR", "ext"),
+    ):
+        monkeypatch.setenv(var, str(tmp_path / sub))
+    cuobjdump = tmp_path / "cuobjdump"
+    cuobjdump.write_text('#!/bin/sh\necho "$1 $(basename "$2") $(wc -c < "$2" | tr -d " ")"\n')
+    cuobjdump.chmod(0o700)
+    monkeypatch.setattr(toolchain, "which_or_error", lambda _name: str(cuobjdump))
+
+    out = disasm("cache", kernel="gemm")
+    assert [(m["cache"], m["kernel"]) for m in [out["match"], *out["other_matches"]]] == [
+        ("cutile", "tile_gemm_I128"),
+        ("torch-extensions", "_Z8ext_gemmPf"),
+        ("tilelang", "tl_gemm_kernel"),
+        ("cute-dsl", "cutlass___call___my_gemm.sm_121a"),
+        ("triton", "gemm_kernel"),
+        ("triton", "gemm_kernel"),
+    ]
+    assert out["text"] == f"-sass kernel.cubin {len(blob)}"  # the BLOB, copied out of SQLite
+    assert out["sass_summary"]["note"].startswith("no tensor-core instructions")
+    assert out["match"]["path"] == f"{tmp_path / 'cutile' / 'cache.db'}#k1"
+    assert not list(Path(tempfile.gettempdir()).glob("hotkernel-cutile-*/kernel.cubin"))
+    newest, older = out["other_matches"][-2:]
+    assert (newest["num_warps"], older["num_warps"]) == (8, 4)
+    assert newest["tensordesc_blocks"] == [[128, 64], [1, 1, 2, 2, 256]]
+    assert "maxnreg" not in newest
+    assert newest["mtime"] > older["mtime"]
+
+    assert out["n_matches"] == 6
+    exact = disasm("cache", kernel="gemm_kernel")  # the exact name wins over tl_gemm_kernel
+    assert [m["cache"] for m in [exact["match"], *exact["other_matches"]]] == ["triton"] * 2
+    only = disasm("cache", kernel="tl_gemm_kernel")
+    assert only["match"]["cache"] == "tilelang"
+    assert "other_matches" not in only
+    assert "a_global_buffer" not in json.dumps(disasm("cache", kernel="a_global"))
+    picked = disasm(older["path"])  # one Triton config out of several with the same name
+    assert picked["text"].startswith("-sass gemm_kernel.cubin")
+    assert "match" not in picked
+    assert disasm(f"{tmp_path / 'cutile' / 'cache.db'}#nope")["error"].startswith("no such file")
+    ptx = disasm("cache", kernel="gemm", level="ptx")  # TileLang and cuTile keep no PTX
+    assert (ptx["match"]["cache"], ptx["text"]) == (
+        "torch-extensions",
+        f"-ptx myext.so {ext.stat().st_size}",
+    )
+    assert "other_matches" not in ptx
+    assert "sass_summary" not in ptx
+    missing = disasm("cache", kernel="no_such_kernel")
+    assert "no cached sass" in missing["error"]
+    assert missing["searched"]["cutile"] == str(tmp_path / "cutile")
+
+
+# Lines of cuobjdump -sass cut from real kernels. sm_121a (CUDA 13.0): a CUTLASS Function line
+# that names MMA_Atom, a Triton nvfp4 GEMM, a TIRx bf16 GEMM, a cuTile kernel that spills.
+# sm_89 (Triton 3.9's cuobjdump): Triton bf16 and fp8 GEMMs.
+_FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.mark.parametrize(
+    ("sass", "ops", "types", "spills"),
+    [
+        (
+            "sass_sm121a.txt",
+            {"OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X": 2, "HMMA.16816.F32.BF16": 2},
+            {"nvfp4": 2, "bf16": 2},
+            {"STL": 2, "LDL": 2},
+        ),
+        (
+            "sass_sm89.txt",
+            {"HMMA.16816.F32.BF16": 2, "QMMA.16832.F32.E4M3.E4M3": 2},
+            {"bf16": 2, "fp8": 2},
+            {"STL": 0, "LDL": 0},
+        ),
+    ],
+)
+def test_sass_summary_counts_tensor_core_ops_types_and_spills(
+    sass: str, ops: dict[str, int], types: dict[str, int], spills: dict[str, int]
+) -> None:
+    text = (_FIXTURES / sass).read_text()
+    assert sass_summary(text) == {
+        "tensor_core_ops": ops,
+        "tensor_core_types": types,
+        "spills": spills,
+    }
+    plain = sass_summary(text.replace("MMA", "FMUL"))
+    assert plain["tensor_core_ops"] == {}
+    assert (
+        plain["note"] == "no tensor-core instructions: the math runs on CUDA cores or is emulated"
+    )
+
+
+@pytest.mark.parametrize(
+    ("opcode", "dtype"),
+    [
+        ("OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X", "nvfp4"),
+        ("OMMA.SF.16864.F32.E2M1.E2M1.UE8M0.2X", "mxfp4"),
+        ("QMMA.SF.16832.F32.E4M3.E4M3.UE8M0", "mxfp8"),
+        ("QMMA.16832.F32.E4M3.E5M2", "fp8"),
+        ("HMMA.16816.F32.BF16", "bf16"),
+        ("HMMA.1688.F32.TF32", "tf32"),
+        ("HMMA.16816.F32", "fp16"),  # HMMA names only the accumulator for fp16 inputs
+        ("HGMMA.64x128x16.F32.BF16", "bf16"),
+        ("IMMA.16832.S8.S8", "int8"),
+        ("IMMA.16864.S4.S4", "int4"),
+        ("DMMA.884", "fp64"),
+        ("UTCQMMA", "unknown"),  # the types live in the instruction descriptor
+    ],
+)
+def test_mma_opcode_suffix_names_the_input_type(opcode: str, dtype: str) -> None:
+    assert disasm_module._mma_type(opcode) == dtype

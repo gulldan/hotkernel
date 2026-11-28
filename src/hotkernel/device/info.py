@@ -16,9 +16,11 @@ def gpu_info() -> dict[str, Any]:
     """Identify the GPU(s) in this machine via nvidia-smi and the CUDA driver.
 
     nvidia-smi gives name, driver, memory, power limit, compute capability (as an SM target)
-    and max SM clock. The driver adds the SM count, clocks, bus width and L2, and the bandwidth
-    and FP32 peaks that follow from them. tensor_types lists the types the SM's tensor cores
-    take, each with its accumulate types. Known cards also get their roofline table entry.
+    and max SM clock. The driver adds the SM count, clocks and bus width, the bandwidth and FP32
+    peaks that follow from them, and the limits a kernel's tile has to fit: opt-in shared memory
+    per block, shared memory and registers per SM, registers per block, threads per SM and L2.
+    tensor_types lists the types the SM's tensor cores take, each with its accumulate types.
+    Known cards also get their roofline table entry.
     """
     q = "name,driver_version,memory.total,power.limit,compute_cap,clocks.max.sm,uuid"
     r = process.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"])

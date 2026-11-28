@@ -1,0 +1,11 @@
+		Function : gemm_bf16_kernel
+		Function : gemm_fp8_kernel
+        /*0ac0*/                   HMMA.16816.F32.BF16 R4, R36.reuse, R2, R4 ;                    /* 0x000000022404723c */
+                                                                                                  /* 0x048fe20000041804 */
+        /*0b10*/                   HMMA.16816.F32.BF16 R8, R36.reuse, R40, R8 ;                   /* 0x000000282408723c */
+                                                                                                  /* 0x040fe60000041808 */
+        /*1330*/                   QMMA.16832.F32.E4M3.E4M3 R4, R36.reuse.ROW, R2.COL, R4 ;        /* 0x000000022404727a */
+                                                                                                   /* 0x040fe60000002c04 */
+        /*13d0*/                   QMMA.16832.F32.E4M3.E4M3 R8, R36.reuse.ROW, R40.COL, R8 ;       /* 0x000000282408727a */
+                                                                                                   /* 0x040fe60000002c08 */
+        /*0730*/              @!P0 BRA 0x21c0 ;                                                    /* 0x00001a8000008947 */

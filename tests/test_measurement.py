@@ -11,10 +11,12 @@ from typing import Any
 
 import pytest
 
+from hotkernel import __version__
+from hotkernel.device import info
 from hotkernel.measurement.leaderboard import record
 from hotkernel.measurement.timing import bench, verify
 from hotkernel.measurement.verdict import decide
-from hotkernel.runtime import process
+from hotkernel.runtime import parsing, process
 
 B = [0.330, 0.325, 0.328, 0.331, 0.327, 0.329, 0.326]  # baseline-like samples, ms
 
@@ -126,6 +128,108 @@ def test_gpu_runs_wait_for_the_shared_lock(tmp_path: Path, monkeypatch: pytest.M
     assert done[0]["all_ok"] is True
 
 
+def test_a_candidate_anywhere_imports_the_baseline_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    for d in ("target", "cands", "userlib"):
+        (tmp_path / d).mkdir()
+    line = {"ms": 1.0, "ok": True, "shape": [4], "dtype": "bf16", "iters": 5, "seed": 0}
+    (tmp_path / "target" / "gemm_baseline.py").write_text(
+        "import json\n"
+        "def run(extra):\n"
+        f"    print(json.dumps({{**{line!r}, **extra}}))\n"
+        "if __name__ == '__main__':\n"
+        "    run({})\n"
+    )
+    (tmp_path / "cands" / "gemm_triton.py").write_text(
+        "from gemm_baseline import run  # no sys.path insert\n"
+        "from tags import TAG\n"
+        "run({'tag': TAG})\n"
+    )
+    (tmp_path / "userlib" / "tags.py").write_text("TAG = 'from the user PYTHONPATH'\n")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "userlib"))
+    v = verify("cands/gemm_triton.py", "target/gemm_baseline.py", n=2, warmup=0, cwd=str(tmp_path))
+    assert "error" not in v, v
+    assert v["candidate_extra"] == {"tag": "from the user PYTHONPATH"}
+
+
+def test_tflops_follow_the_targets_flops_into_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    flops = 2 * 8192**3
+    base = _contract_script(tmp_path / "base.py", ms=3.1, flops=flops)
+    cand = _contract_script(tmp_path / "cand.py", ms=2.99, flops=flops)
+    v = verify(cand, base, n=2, warmup=0)
+    assert (v["baseline"]["tflops"], v["candidate"]["tflops"]) == (354.68, 367.73)
+    assert bench(base, n=2, warmup=0)["tflops"] == 354.68
+    assert "tflops" not in bench(_contract_script(tmp_path / "plain.py"), n=2, warmup=0)
+    r = record("nvfp4_gemm", v, who="tester", cwd=str(tmp_path))
+    assert json.loads(Path(r["log"]).read_text())["verify"]["candidate"]["tflops"] == 367.73
+    assert " | 3.1000 (2) | 2.9900 (2) | 354.7 / 367.7 | 1.04x | " in r["row"]
+
+
+def _lock_is_free(lock: Path) -> bool:
+    with lock.open("a") as probe:  # a second open file: its flock waits on any other holder
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+
+def test_verify_and_bench_hold_the_lock_between_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "gpu.lock"
+    monkeypatch.setenv("HOTKERNEL_LOCK", str(lock))
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    script = _contract_script(tmp_path / "t.py")
+    free_after_each_run: list[bool] = []
+    parse = parsing.last_json_line
+
+    def parse_and_probe(text: str) -> dict[str, Any] | None:
+        free_after_each_run.append(_lock_is_free(lock))
+        return parse(text)
+
+    monkeypatch.setattr(parsing, "last_json_line", parse_and_probe)
+    monkeypatch.setattr(info, "nvidia_smi_state", lambda *_: {"lock_free": _lock_is_free(lock)})
+    v = verify(script, script, n=2, warmup=1)
+    assert v["verdict"] == "inconclusive"
+    assert v["lock_free"] is False  # the card's clock and temperature are read under it too
+    bench(script, n=2, warmup=1)
+    assert free_after_each_run == [False] * 9
+    assert _lock_is_free(lock)
+
+
+def test_gpu_lock_nests_in_one_thread_and_excludes_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_LOCK", str(tmp_path / "gpu.lock"))
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    script = _contract_script(tmp_path / "t.py")
+    nested: list[dict[str, Any]] = []
+
+    def bench_inside_the_lock() -> None:
+        with process.gpu_lock():  # bench takes it again, and so does each of its runs
+            nested.append(bench(script, n=1, warmup=0))
+
+    first = threading.Thread(target=bench_inside_the_lock, daemon=True)
+    first.start()
+    first.join(60)
+    assert nested[0]["all_ok"] is True
+    done: list[dict[str, Any]] = []
+    with process.gpu_lock():
+        other = threading.Thread(target=lambda: done.append(bench(script, n=1)), daemon=True)
+        other.start()
+        other.join(1.0)
+        assert other.is_alive()  # another thread of the same server still waits its turn
+        assert not done
+    other.join(60)
+    assert done[0]["all_ok"] is True
+
+
 def _fake_verify(verdict: str, speedup: float | None = None) -> dict[str, Any]:
     return {
         "verdict": verdict,
@@ -154,7 +258,7 @@ def test_record_writes_log_and_regenerates_board(  # noqa: PLR0915 -- one scenar
     board = (tmp_path / "LEADERBOARD.md").read_text()
     assert board.startswith("# Leaderboard")
     assert (
-        "| rmsnorm | NVIDIA GeForce RTX 5090 | 575 W | 0.3281 (7) | 0.1097 (7) | 2.99x | "
+        "| rmsnorm | NVIDIA GeForce RTX 5090 | 575 W | 0.3281 (7) | 0.1097 (7) |  | 2.99x | "
         "fused / one pass ([log](results/rmsnorm/" in board
     )
     assert out["rows"] == 1
@@ -271,6 +375,17 @@ def test_record_rerun_of_best_that_does_not_reproduce(tmp_path: Path) -> None:
         False,
         "revert or fix the candidate; this row is not a win",
     )
+
+
+def test_record_states_what_the_board_and_log_cannot_know_otherwise(tmp_path: Path) -> None:
+    gb10 = _fake_verify("inconclusive", 1.0) | {"gpu": "NVIDIA GB10", "power_limit_w": None}
+    r = record("nvfp4_gemm", gb10, cwd=str(tmp_path))  # not a git checkout: no commit
+    assert "| NVIDIA GB10 | n/a | " in r["row"]
+    log = json.loads(Path(r["log"]).read_text())
+    assert (log["commit"], log["hotkernel"]) == ("", __version__)
+    board = (tmp_path / "LEADERBOARD.md").read_text()
+    assert "examples/" not in board
+    assert "same\n`verify()` call" in board
 
 
 def test_record_rejects_garbage() -> None:

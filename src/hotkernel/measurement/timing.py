@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import time
+from pathlib import Path
 from typing import Any
 
 from hotkernel.device import info
@@ -24,7 +26,8 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     Contract: the script prints one JSON line to stdout containing at least {"ms": <float>}
     and optionally {"ok": <bool>} for a correctness check. A run that prints ok=false counts as
     a sample (all_ok is then false); a run without the JSON line is an error. Returns mean/sample
-    std/min over the n timed runs plus every raw sample, so a LEADERBOARD row can cite n and seed.
+    std/min over the n timed runs plus every raw sample, so a LEADERBOARD row can cite n and seed,
+    and the achieved TFLOPS at the mean when the JSON line states its "flops".
     """
     if n < 1 or warmup < 0:
         return {"error": "Use n >= 1 and warmup >= 0"}
@@ -33,34 +36,40 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         return py
     cmd = [py, script, *(args or [])]
     runs = []
-    for i in range(warmup + n):
-        r = _run_target(cmd, cwd, timeout)
-        if "error" in r:
-            return {
-                "error": f"script failed on run {i}: {r['error']}",
-                "cmd": cmd,
-                "detail": {k: v for k, v in r.items() if k != "error"},
-            }
-        if i >= warmup:
-            runs.append(r)
+    with process.gpu_lock():
+        for i in range(warmup + n):
+            r = _run_target(cmd, cwd, timeout)
+            if "error" in r:
+                return {
+                    "error": f"script failed on run {i}: {r['error']}",
+                    "cmd": cmd,
+                    "detail": {k: v for k, v in r.items() if k != "error"},
+                }
+            if i >= warmup:
+                runs.append(r)
     raw = [r["json"] for r in runs]
+    summary = verdict.stats([r["ms"] for r in runs])
+    if raw[0].get("flops"):
+        summary["tflops"] = verdict.tflops(raw[0]["flops"], summary["mean_ms"])
     return {
         "cmd": cmd,
         "warmup": warmup,
-        **verdict.stats([r["ms"] for r in runs]),
+        **summary,
         "all_ok": all(r["ok"] for r in runs),
         "samples": raw,
         "roofline_inputs": {k: raw[0].get(k) for k in ("min_bytes", "flops") if k in raw[0]},
     }
 
 
-def _run_target(cmd: list[str], cwd: str | None, timeout: int) -> dict[str, Any]:
+def _run_target(
+    cmd: list[str], cwd: str | None, timeout: int, env: dict[str, str] | None = None
+) -> dict[str, Any]:
     """Run a contract script once.
 
     A JSON line with ok=false and a non-zero exit is a valid 'incorrect' result, not a crash;
     no JSON line at all is an error.
     """
-    r = process.run_gpu(cmd, cwd=cwd, timeout=timeout)
+    r = process.run_gpu(cmd, cwd=cwd, timeout=timeout, env=env)
     if "error" in r:
         return r
     j = parsing.last_json_line(r["stdout"])
@@ -93,8 +102,11 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     'inconclusive' otherwise, 'incorrect' if the candidate printed ok=false in any run (then no
     speedup is reported), 'invalid' if the two scripts disagree on target, shape(s), rotation,
     derive/inputs, dtype, iters, seed, rtol/atol, exact, cases, reference, protocol/timing or
-    GPU, or the baseline fails its own check. Needs n >= 2. Also records gpu, driver, power
-    limit, timestamp and the exact commands. Pass the result to record().
+    GPU, or the baseline fails its own check. Needs n >= 2. Both run with the baseline's
+    directory first on PYTHONPATH, so a candidate anywhere can import the baseline's module.
+    Also records gpu, driver, power limit, timestamp and the exact commands, and each side's
+    achieved TFLOPS at its mean when the baseline states its "flops". Pass the result to
+    record().
     """
     if n < verdict.MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {verdict.MIN_RUNS} and warmup >= 0"}
@@ -103,20 +115,25 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         return py
     b_cmd = [py, baseline, *(args or [])]
     c_cmd = [py, candidate, *(args or [])]
+    base_dir = str((Path(cwd or Path.cwd()) / baseline).resolve().parent)
+    user_path = os.environ.get("PYTHONPATH", "")
+    env = {"PYTHONPATH": os.pathsep.join([base_dir, user_path] if user_path else [base_dir])}
     t0 = time.perf_counter()
     runs: dict[str, list[dict[str, Any]]] = {"baseline": [], "candidate": []}
-    for i in range(warmup + n):
-        for label, cmd in (("baseline", b_cmd), ("candidate", c_cmd)):
-            r = _run_target(cmd, cwd, timeout)
-            if "error" in r:
-                return {
-                    "error": f"{label} failed on run {i}: {r['error']}",
-                    "cmd": cmd,
-                    "detail": {k: v for k, v in r.items() if k != "error"},
-                }
-            if i >= warmup:
-                runs[label].append(r)
-    b_json, c_json = runs["baseline"][0]["json"], runs["candidate"][0]["json"]
+    with process.gpu_lock():
+        for i in range(warmup + n):
+            for label, cmd in (("baseline", b_cmd), ("candidate", c_cmd)):
+                r = _run_target(cmd, cwd, timeout, env)
+                if "error" in r:
+                    return {
+                        "error": f"{label} failed on run {i}: {r['error']}",
+                        "cmd": cmd,
+                        "detail": {k: v for k, v in r.items() if k != "error"},
+                    }
+                if i >= warmup:
+                    runs[label].append(r)
+        b_json, c_json = runs["baseline"][0]["json"], runs["candidate"][0]["json"]
+        smi = info.nvidia_smi_state(b_json.get("gpu"), b_json.get("gpu_uuid"))
     # The candidate must measure the same thing the same way: same inputs, iteration count,
     # seed, correctness bar, and timing protocol (a candidate timed under an older protocol, or
     # checked with looser tolerances, is not comparable, whatever its number says).
@@ -154,6 +171,9 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         [r["ok"] for r in runs["candidate"]],
         mismatch,
     )
+    if b_json.get("flops"):  # the target's flops per call, the same for both scripts
+        for side in ("baseline", "candidate"):
+            out[side]["tflops"] = verdict.tflops(b_json["flops"], out[side]["mean_ms"])
     out.update(
         {
             "n": n,
@@ -187,7 +207,7 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
             "note": "speedup = this call's baseline mean / candidate mean and moves with the "
             "baseline's run-to-run noise (a few %); to rank hypotheses against each other "
             "compare candidate mean_ms, which is what record() uses for keep",
-            **info.nvidia_smi_state(b_json.get("gpu"), b_json.get("gpu_uuid")),
+            **smi,
             **{k: b_json[k] for k in ("sm", "gpu_uuid") if k in b_json},
         }
     )

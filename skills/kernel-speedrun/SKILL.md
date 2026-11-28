@@ -29,7 +29,8 @@ target, then rerun the full workload with the candidate in place.
   (`examples/_hotkernel_contract.py`, protocol 3: K input buffers cycled so every call reads a cold input
   and pays the previous call's output write-back, no cache flush). A candidate defines one
   function with the baseline's signature and calls `run(candidate, impl="...")`; it never owns
-  a timing loop. `verify()` returns `invalid` if the two JSON lines disagree on shape, dtype,
+  a timing loop. It can live in any folder: `verify()` puts the baseline's folder first on
+  `PYTHONPATH`, so `from <target>_baseline import run` needs no `sys.path` insert. `verify()` returns `invalid` if the two JSON lines disagree on shape, dtype,
   iters, seed, protocol or timing, so changing them is not a shortcut. Some targets derive
   the call's inputs from the random tensors (a quantized weight, for instance): the JSON
   line then lists them under `inputs`, the baseline's docstring says what each one holds,
@@ -76,9 +77,14 @@ target, then rerun the full workload with the candidate in place.
    cores take (`gpu_info()` lists them as `tensor_types`): `bits` with block scales counted,
    `peak_tflops` and its `source`, and `attainable_ms` for the same work in that type. Compare
    the fp8, int8 or nvfp4 row with the baseline dtype's row to see what lowering it could win.
-5. After the candidate's first compile, `disasm("triton-cache", kernel=<kernel name>)`. Look
-   for register spills (`STL`/`LDL`), uncoalesced or narrow loads (`LDG.E` without `.128`),
-   long dependency chains, and compare occupancy limits from `ncu`.
+5. After the candidate's first compile, `disasm("cache", kernel=<kernel name>)`. It searches
+   the Triton (also Gluon and Helion), CuTe DSL (needs `CUTE_DSL_KEEP=cubin` and
+   `CUTE_DSL_DUMP_DIR`), TileLang, cuTile and torch-extension caches and says which cache the
+   match came from. All configs of one Triton kernel share its name: `other_matches` lists them
+   with `num_warps`, `num_stages` and block sizes; pass the one you mean as the target. Its
+   `sass_summary` lists the tensor-core opcodes and the types they take, and the spills. In the
+   text look for uncoalesced or narrow loads (`LDG.E` without `.128`) and long dependency
+   chains, and compare occupancy limits from `ncu`.
 6. State one hypothesis in one sentence. Make one change in the candidate. Then
    `verify(candidate, baseline, n=7, warmup=2)`. It runs the two scripts interleaved, back to
    back, and returns a verdict:
@@ -105,6 +111,20 @@ target, then rerun the full workload with the candidate in place.
    `"config": "BLOCK_M=2,BLOCK_N=1024,warps=4"`): the tools cannot see it otherwise, and a
    row whose config is unknown cannot be reproduced. Leave a short `results/<target>/log.md` (or the notes file you were given) with what
    you tried and why; if you cannot write files, your final message is that log.
+
+## Adapting a published kernel
+
+- A published kernel is tuned for its authors' chip. Before writing new code, adapt it to this
+  device: the tile traversal order for L2 reuse (`GROUP_M` or a swizzle), and tile sizes that
+  fit `gpu_info()`'s `shared_per_block_optin_bytes`, `registers_per_block` and
+  `registers_per_sm` (`threads_per_sm` and `shared_per_sm_bytes` bound how many blocks share
+  an SM).
+- Then check that `disasm()`'s `sass_summary.tensor_core_types` shows the type you intended.
+  If it does not, or the summary says there are no tensor-core instructions, the kernel is
+  emulated or runs on CUDA cores. `sass_summary.spills` counts local-memory stores and loads
+  (`STL`/`LDL`); non-zero usually means the tile does not fit the registers.
+- With Triton `dot_scaled`, the scale tensor's dtype selects the format: uint8 scales are read
+  as e8m0, so nvfp4 needs `float8_e4m3fn` (e4m3) scales.
 
 ## Things that look like speedups and are not
 
