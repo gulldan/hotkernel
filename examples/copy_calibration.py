@@ -57,8 +57,9 @@ def main() -> None:
     elem = torch.finfo(DTYPE).bits // 8
     in_bytes = ROWS * COLS * elem
     k = rotation_k(2 * in_bytes)
+    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
     results = {"protocol": PROTOCOL, "timing": TIMING, "rotation_k": k, "l2_bytes": l2_bytes(),
-               "gpu": torch.cuda.get_device_name(0), "torch": torch.__version__,
+               "gpu": properties.name, "sm": f"sm_{properties.major}{properties.minor}", "torch": torch.__version__,
                "triton": triton.__version__, "kernels": {}}
     for kk in (k, 2 * k):
         xs = [torch.randn(ROWS, COLS, device="cuda", dtype=DTYPE) for _ in range(kk)]

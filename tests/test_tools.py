@@ -160,6 +160,52 @@ def test_lookup_aliases_and_unknown() -> None:
         gpus.roofline(gpus.lookup("3090"), dtype="fp8")
 
 
+def test_unlisted_device_uses_driver_architecture(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    row = "NVIDIA GB10, 580.178.04, [N/A], [N/A], 12.1, 3003"
+    monkeypatch.setattr(server, "_run", lambda *a, **k: {"returncode": 0, "stdout": row})
+    gpu = server.gpu_info()["gpus"][0]
+    assert (gpu["sm"], gpu["memory_mib"], gpu["power_limit_w"]) == ("sm_121", None, None)
+    report = server.roofline(bytes=2_000_000, measured_mem_gbs=200)
+    assert report["gpu"] == gpu["name"] and report["sm"] == gpu["sm"]
+    assert report["missing_peaks"] == ["peak_tflops", "mem_gbs"]
+    assert report["memory_floor_ms_measured"] == pytest.approx(0.01)
+    assert "attainable_ms" not in report and "attainable_ms_measured" not in report
+
+
+def test_offline_architecture_does_not_borrow_another_models_peaks(monkeypatch):
+    monkeypatch.setattr(server, "_workload_device", lambda: pytest.fail("offline target probed hardware"))
+    assert server.roofline(arch="8.9")["peak_tflops"] is None
+    report = server.roofline(arch="sm_89", peak_tflops=100, mem_gbs=500,
+                             flops=1_000_000_000, bytes=1_000_000)
+    assert report["gpu"] is None and report["sm"] == "sm_89"
+    assert report["bound"] == "compute" and report["attainable_ms"] == pytest.approx(0.01)
+    assert server.roofline(gpu="sm_100a")["sm"] == "sm_100a"
+    assert "error" in server.roofline(gpu="rtx4090", arch="sm_121")
+    assert "error" in server.roofline(arch="sm_89", measured_mem_gbs=-1)
+
+
+def test_default_architecture_follows_visible_cuda_device(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setattr(server, "gpu_info", lambda: {"gpus": [{"name": "first"}, {"name": "second"}]})
+    monkeypatch.setattr(server, "_python_or_error", lambda: ("workload-python", None))
+    monkeypatch.setattr(server, "_run", lambda *a, **k: {
+        "returncode": 0, "stdout": json.dumps({"name": "second", "sm": "sm_100"})})
+    assert server.roofline()["gpu"] == "second"
+    monkeypatch.setattr(server, "_run", lambda *a, **k: {"returncode": 1})
+    assert "error" in server.roofline()
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    monkeypatch.setattr(server, "_python_or_error", lambda: (None, {"error": "no torch"}))
+    assert "error" in server.roofline()
+
+
+def test_telemetry_matches_target_device_even_with_identical_names(monkeypatch):
+    rows = "GPU, 1, 250, 1200, 40, GPU-first, 8.9\nGPU, 2, 150, 1100, 35, GPU-second, 8.9"
+    monkeypatch.setattr(server, "_run", lambda *a, **k: {"returncode": 0, "stdout": rows})
+    assert server._nvidia_smi_state("GPU", "second")["power_limit_w"] == 150
+    assert server._nvidia_smi_state("GPU")["power_limit_w"] is None
+
+
 # ----------------------------------------------------------------------------- verify / record
 
 B = [0.330, 0.325, 0.328, 0.331, 0.327, 0.329, 0.326]  # baseline-like samples, ms
@@ -286,6 +332,16 @@ def test_record_lists_superseded_logs_separately(tmp_path: Path) -> None:
     main, sup = text.split("## Superseded, not counted")
     assert "3.90x" not in main and "| no-l2-flush | rmsnorm |" in sup and "3.90x" in sup
     assert "2026-01-01" in sup
+
+
+def test_record_separates_models_with_the_same_architecture(tmp_path):
+    first = _fake_verify("faster", 2) | {"gpu": "GPU A", "sm": "sm_89"}
+    second = first | {"gpu": "GPU B"}
+    for sample in (first, second):
+        result = record("target", sample, who="runner", cwd=str(tmp_path))
+        assert result["keep"] and result["all_time_best_candidate_ms"] is None
+    rerun = record("target", first, who="runner", cwd=str(tmp_path))
+    assert not rerun["keep"] and rerun["previous_best_candidate_ms"] == first["candidate"]["mean_ms"]
 
 
 def test_record_rejects_garbage() -> None:

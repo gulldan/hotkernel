@@ -119,10 +119,11 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 
 ## 平台
 
-- **需要 NVIDIA 显卡。** 参考卡 RTX 5090（sm_120）。roofline 表覆盖 5090、4090、3090 和 H100，每行附来源；在 `src/hotkernel/gpus.py` 里加你的卡。
+- **CUDA 架构。** PyTorch 和 Triton 使用当前 CUDA 设备。`gpu_info()` 会报告 `sm_89`、`sm_121` 等架构。只要运行环境支持该架构，未收录在规格表里的型号也可以计时和分析。
+- **Roofline 估算。** `roofline()` 默认检测设备，离线估算可传 `arch="sm_121"`。可选的 `peak_tflops` 和 `mem_gbs` 来自具体型号。用本机实测的 `measured_mem_gbs` 和字节数即可计算访存时间下限。
 - **WSL2 是参考平台。** 九个工具全部在 RTX 5090、WSL2 Ubuntu 24.04、驱动 617.42 上验证过：`nsys` 2026.1.3 和 `ncu` 2026.2.1 从 NVIDIA 的 apt 源解包到用户目录（不需要 sudo），`cuobjdump` 和 `nvdisasm` 直接来自 Triton 的 wheel（不需要装 CUDA toolkit）。`ncu` 需要一次性开放 GPU 性能计数器权限（NVIDIA 控制面板，开发者设置）。版本、命令和原始输出见 [`docs/platform-matrix.md`](./docs/platform-matrix.md)。
 - **原生 Windows：** server 能跑（纯 Python）。如果你的 torch 在 WSL2 里，通过 `wsl.exe` 启动 server；平台矩阵里有完整的 `claude mcp add` 命令。
-- **RTX 50 系上的 Triton：** FlashAttention 2/3/4 在 sm_120 上都跑不了，这正是手调 Triton kernel 在这些卡上重要的原因。
+- **Kernel 后端。** decode attention 和 int4 GEMV 的基线选择脚本会在所选设备上，按输入形状和已安装的库，检测可用实现并计时。
 
 ## 许可证
 

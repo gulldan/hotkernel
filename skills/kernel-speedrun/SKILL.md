@@ -32,10 +32,9 @@ target, then rerun the full workload with the candidate in place.
   the call's inputs from the random tensors (a quantized weight, for instance): the JSON
   line then lists them under `inputs`, the baseline's docstring says what each one holds,
   and `min_bytes` is the traffic one call must read.
-- The roofline floor to aim for is `roofline(..., measured_mem_gbs=<calibrated>)` ->
-  `attainable_ms_measured` (1501 GB/s on the reference RTX 5090, see
-  docs/platform-matrix.md); the spec-sheet `attainable_ms` is a bound no streaming kernel
-  reaches on GDDR cards.
+- Use `measured_mem_gbs` from a streaming copy calibration on the device being tested.
+  `roofline` reports `attainable_ms_measured` when the compute peak is known. For a known
+  memory-bound kernel use `memory_floor_ms_measured` if only bandwidth is available.
 - `verify()` decides, you do not. `record()` writes the row, you do not. Never edit
   `LEADERBOARD.md`, the baseline, the reference or the timing code by hand.
 - Speedup is only ever relative to the baseline in this repo, never to cuBLAS, FlashAttention
@@ -43,7 +42,8 @@ target, then rerun the full workload with the candidate in place.
 
 ## The loop
 
-1. `gpu_info()` once. Note card, driver, power limit. `roofline()` for the ridge point.
+1. `gpu_info()` once. Note the CUDA architecture (`sm`), device, driver and available power limit.
+   `roofline()` uses the active CUDA device. Look for the ridge point when both peaks are known.
 2. `bench(baseline, n=5)` to see the number to beat and its noise. Write it in your notes.
    When `compare_hub` is available for a `silu_and_mul` or `rmsnorm` target, call `compare_hub(baseline)` before
    writing a candidate. Use the paired timings to choose a ready implementation and the warm
@@ -69,14 +69,15 @@ target, then rerun the full workload with the candidate in place.
 7. `record(target, verify_result, note="<what changed, one line>", who="agent:<model> + <handle>")`
    after every `verify()`, win or lose. It writes `results/<target>/<timestamp>.json`,
    regenerates the board, and answers `keep: true/false`: true only when the verdict was
-   `faster` AND the candidate mean beat every earlier `faster` row for this target
+   `faster` AND the candidate mean beat the same author's earlier `faster` rows for this target,
+   GPU model and power limit
    (`improved_on_best`). The verdict alone is relative to the baseline, so a slower variant of
    a good kernel is still `faster`; `keep` is the signal. Keep the change only on `keep: true`;
    otherwise restore the previous best in the candidate file before the next hypothesis.
 8. Go back to 6. Stop when three consecutive hypotheses come back `keep: false` (rows before
    your first `keep: true`, such as the unchanged-candidate control, do not count), when the
-   best candidate mean is within 10% of `roofline(...).attainable_ms`, or when the time budget
-   is up. If your candidate autotunes, print the chosen config in its JSON line (for example
+   best candidate mean is within 10% of an available measured floor for this device, or when the
+   time budget is up. If your candidate autotunes, print the chosen config in its JSON line (for example
    `"config": "BLOCK_M=2,BLOCK_N=1024,warps=4"`): the tools cannot see it otherwise, and a
    row whose config is unknown cannot be reproduced. Leave a short `results/<target>/log.md` (or the notes file you were given) with what
    you tried and why; if you cannot write files, your final message is that log.

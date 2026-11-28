@@ -49,3 +49,12 @@ def test_model_roofline_requires_explicit_traffic():
     report = server._model_roofline("rtx4090", 0, {"dtype": "bf16", "flops": 0, "bytes": 1_008_000})
     assert report["declared_workload"]["attainable_ms"] == pytest.approx(0.001)
     assert "compute_floor_for_profiled_ops_ms" not in report
+
+
+def test_unlisted_model_device_accepts_its_own_rates():
+    assumptions = {"dtype": "bf16", "flops": 1_000_000_000, "bytes": 2_000_000,
+                   "peak_tflops": 50, "measured_mem_gbs": 200}
+    report = server._model_roofline("unlisted GPU", 1_000_000_000, assumptions, sm="sm_121")
+    assert report["sm"] == "sm_121" and report["device_peaks"] is None
+    assert report["compute_floor_for_profiled_ops_ms"] == pytest.approx(0.02)
+    assert report["declared_workload"]["attainable_ms_measured"] == pytest.approx(0.02)

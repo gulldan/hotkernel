@@ -186,7 +186,8 @@ def _analyze(script, top, n, try_compile):
     trace = _collect_trace(call, top, steps=3, model=True)
     report = {
         "device": {"name": properties.name, "index": device, "memory_mib": properties.total_memory // 2**20,
-                   "capability": [properties.major, properties.minor]},
+                   "capability": [properties.major, properties.minor],
+                   "sm": f"sm_{properties.major}{properties.minor}"},
         "torch": torch.__version__, "cuda": torch.version.cuda, "setup_s": setup_s,
         "samples_ms": timing, "peak_allocated_mib": peak,
         "profile": trace, "profile_s": round(time.perf_counter() - start, 4),
