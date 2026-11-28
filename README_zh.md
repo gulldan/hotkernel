@@ -48,7 +48,8 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 | 工具 | 做什么 | 依赖 |
 |---|---|---|
 | `gpu_info` | 显卡、驱动、显存、功耗墙、计算能力 | `nvidia-smi` |
-| `roofline` | 这张卡的拐点；给定 flops 和 bytes，判断带宽瓶颈还是算力瓶颈并给出可达时间，可对照规格或实测带宽 | 无 |
+| `roofline` | 这张卡的拐点；给定 flops 和 bytes，判断带宽瓶颈还是算力瓶颈并给出可达时间，可对照规格或实测带宽；`precisions` 对这张卡 tensor core 支持的每种类型给出同样的地板 | 无 |
+| `calibrate` | 用同一个计时器实测这张卡的流式拷贝带宽，以及 torch 在这张卡上能跑的每种类型的 GEMM TFLOPS/TOPS（fp64、fp32、tf32、fp16、bf16、int8、fp8、mxfp8、nvfp4、mxfp4），每种都对照 fp32 参考检查，结果缓存给 `roofline` 用 | 你的 torch |
 | `torch_trace` | 用 `torch.profiler` 列出脚本里按设备时间排序的 CUDA kernel | 你的 torch |
 | `profile` | 在 Nsight Systems 或 Nsight Compute 下跑命令，返回解析后的报告 | `nsys` / `ncu` |
 | `top_kernels` | 从已保存的报告里取最重的 n 个 kernel，附 ncu 吞吐和占用率 | 无 |
@@ -76,13 +77,17 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 1. 每台设备先跑一次 `calibrate`：用同一个计时器测流式带宽和 GEMM 峰值，按 GPU、驱动、torch 和功耗上限缓存。
 2. `bench` 基线，这是要打败的数字。如果 `roofline` 显示它已在实测地板的 10% 以内，就停：没有可赢的空间。
 3. `torch_trace` 或 `profile` 找到真正占大头的 kernel。
-4. 用 kernel 的 flops 和 bytes 调 `roofline`：带宽瓶颈的要融合，算力瓶颈的要上 tensor core、加大分块。
+4. 用 kernel 的 flops 和 bytes 调 `roofline`：带宽瓶颈的要融合，算力瓶颈的要上 tensor core、加大分块。它的 `precisions` 行给出同样的工作换成 fp8、int8、nvfp4 或这张卡支持的其他类型需要多久。
 5. Triton kernel 第一次编译后 `disasm`：寄存器溢出、访存不合并、长依赖链在 SASS 里都看得见。
 6. 一个假设、一处改动，然后 `verify(candidate, baseline, n=7)`。只有差距超过 `2 * sqrt(std_b²/n + std_c²/n)` 且候选每次都通过正确性检查，才返回 `faster`。
 7. 无论输赢都 `record()`。它写日志和排行榜，agent 从不改排行榜。只有 `record()` 说这次超过了本轮最好成绩，并且再跑两次 `verify()` 仍是 `faster`，才保留，否则回滚。
 8. 连续三次改动都没超过最好成绩，或 kernel 已在实测地板（`attainable_ms_measured`）的 10% 以内，就停。
 
 它就是把 [autoresearch](https://github.com/karpathy/autoresearch) 的指标从训练 loss 换成 kernel 墙钟时间。
+
+### 更低精度
+
+目标是极限速度时，用更少的位数计算和其他假设一样合理。`gpu_info` 列出这张卡 tensor core 支持的类型（`tensor_types`，按架构取自 PTX ISA：nvfp4 和 mxfp4 从 Blackwell 开始，fp8 从 Ada 开始，int4 只到 Ada），`roofline(flops=..., bytes=..., dtype="bf16")["precisions"]` 给出每种类型的峰值、来源（`spec`、`measured` 或 `manual`）和 `attainable_ms`，流量按元素位宽缩放并计入块缩放（nvfp4 为 4.5 位，mx 格式为 4.25/6.25/8.25 位）。裁决仍由基线的容差决定：改了 rtol/atol 的候选，`verify` 会返回 `invalid`；所以要按结果必须满足的容差生成目标（`hotkernel new ... --rtol 0.05 --atol 0.05`），或者用量化后的输入和参考（`--derive`、`--reference`）。
 
 ## 实测，不是宣称
 

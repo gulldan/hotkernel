@@ -122,8 +122,8 @@ pipeline before tracing. Use `verify()` for the standalone timings.
 | Tool | What it does | Needs |
 |---|---|---|
 | `gpu_info` | card, driver, memory, power limit, compute capability | `nvidia-smi` |
-| `roofline` | ridge point for this card; memory- or compute-bound verdict and attainable time for a kernel given flops and bytes, against the spec sheet or the measured bandwidth | nothing |
-| `calibrate` | measure this card's streaming copy bandwidth and GEMM TFLOPS (bf16, fp16, fp32, fp8) under the repo's timer and cache them for `roofline` | your torch |
+| `roofline` | ridge point for this card; memory- or compute-bound verdict and attainable time for a kernel given flops and bytes, against the spec sheet or the measured bandwidth; `precisions` gives the same floors for every type the card's tensor cores take | nothing |
+| `calibrate` | measure this card's streaming copy bandwidth and GEMM TFLOPS/TOPS for every type torch runs on it (fp64, fp32, tf32, fp16, bf16, int8, fp8, mxfp8, nvfp4, mxfp4), each checked against an fp32 reference, under the repo's timer, and cache them for `roofline` | your torch |
 | `torch_trace` | top CUDA kernels of a script by device time, via `torch.profiler` | your torch |
 | `profile` | run a command under Nsight Systems or Nsight Compute, parsed | `nsys` / `ncu` |
 | `memory_transfers` | read CUDA copy volumes and durations from an Nsight Systems SQLite export | nothing |
@@ -146,13 +146,17 @@ The skill in [`skills/kernel-speedrun/SKILL.md`](./skills/kernel-speedrun/SKILL.
 1. `calibrate` once per device: streaming bandwidth and GEMM peaks under the same timer, cached per GPU, driver, torch and power limit.
 2. `bench` the baseline. That is the number to beat. If `roofline` already puts it within 10% of the measured floor, stop: there is nothing to win.
 3. `torch_trace` or `profile` to find the kernel that actually dominates.
-4. `roofline` with the kernel's flops and bytes: memory-bound kernels want fusion, compute-bound kernels want tensor cores and bigger tiles.
+4. `roofline` with the kernel's flops and bytes: memory-bound kernels want fusion, compute-bound kernels want tensor cores and bigger tiles. Its `precisions` rows show what the same work would take in fp8, int8, nvfp4 or any other type the card runs.
 5. `disasm` the Triton kernel after its first compile: register spills, uncoalesced loads, long dependency chains are all visible in SASS.
 6. One hypothesis, one change, then `verify(candidate, baseline, n=7)`. It returns `faster` only when the gap beats `2 * sqrt(std_b²/n + std_c²/n)` and every candidate run passed the correctness check.
 7. `record()` the result, win or lose. It writes the log and the leaderboard; the agent never edits the board. Keep the change only if `record()` says it beats the run's best so far and two more `verify()` runs of it also come back `faster`; otherwise revert.
 8. Stop after three changes in a row that do not beat the best, or when the kernel is within 10% of the measured floor (`attainable_ms_measured`).
 
 It is [autoresearch](https://github.com/karpathy/autoresearch) with kernel wall-clock as the metric instead of training loss.
+
+### Lower precision
+
+When maximum speed is the goal, computing in fewer bits is a hypothesis like any other. `gpu_info` lists the types the card's tensor cores take (`tensor_types`, from the PTX ISA per architecture: nvfp4 and mxfp4 from Blackwell, fp8 from Ada, int4 only up to Ada), and `roofline(flops=..., bytes=..., dtype="bf16")["precisions"]` gives each one's peak, its source (`spec`, `measured` or `manual`) and `attainable_ms`, with all traffic scaled by element width and block scales counted (nvfp4 is 4.5 bits, mx formats 4.25/6.25/8.25). The baseline's tolerances still decide: `verify` returns `invalid` for a candidate that changes rtol/atol, so scaffold the target with the tolerances the result must meet (`hotkernel new ... --rtol 0.05 --atol 0.05`) or with quantized inputs and reference (`--derive`, `--reference`).
 
 ## Measured, not claimed
 
