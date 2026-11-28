@@ -12,6 +12,10 @@ can reproduce. If the user's kernel has no target yet, start with
 `new_target(target, from_="module:function", shape="4096x8192", dtype="bf16")` and bench the
 baseline it writes; the generated candidate is the file you edit.
 
+For a complete model with `prepare_profile()`, call `analyze_model(script)` first. Pick an
+operation that affects the measured workload latency. Use the kernel loop below for that
+target, then rerun the full workload with the candidate in place.
+
 ## The contract
 
 - A target is a pair of scripts: `<target>_baseline.py` (fixed; never edited) and
