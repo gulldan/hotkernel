@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 
 from hotkernel import server
+from hotkernel.models import analyze
 from hotkernel.runtime import interpreter, process
 
 
@@ -55,7 +56,9 @@ def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_model_roofline_requires_explicit_traffic() -> None:
-    report = server._model_roofline("rtx4090", 0, {"dtype": "bf16", "flops": 0, "bytes": 1_008_000})
+    report = analyze._model_roofline(
+        "rtx4090", 0, {"dtype": "bf16", "flops": 0, "bytes": 1_008_000}
+    )
     assert report["declared_workload"]["attainable_ms"] == pytest.approx(0.001)
     assert "compute_floor_for_profiled_ops_ms" not in report
 
@@ -68,7 +71,7 @@ def test_unlisted_model_device_accepts_its_own_rates() -> None:
         "peak_tflops": 50,
         "measured_mem_gbs": 200,
     }
-    report = server._model_roofline("unlisted GPU", 1_000_000_000, assumptions, sm="sm_121")
+    report = analyze._model_roofline("unlisted GPU", 1_000_000_000, assumptions, sm="sm_121")
     assert report["sm"] == "sm_121"
     assert report["device_peaks"] is None
     assert report["compute_floor_for_profiled_ops_ms"] == pytest.approx(0.02)

@@ -131,8 +131,8 @@ def candidate_script(baseline: Path, operation: str, name: str) -> str:
     spec = HUB_KERNELS[operation][name]
     return (
         "import sys\n"
-        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n"
-        "from hotkernel.hub import prepare_candidate\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+        "from hotkernel.hub.adapters import prepare_candidate\n"
         f"TARGET, profile_fn, run = prepare_candidate({str(baseline)!r}, {operation!r}, {name!r})\n"
         "if __name__ == '__main__':\n"
         f"    run(profile_fn, impl={spec.repo_id + ':' + spec.entry!r}, "
