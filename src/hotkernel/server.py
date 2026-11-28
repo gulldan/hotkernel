@@ -31,18 +31,14 @@ from __future__ import annotations
 
 import argparse
 import csv
-import fcntl
 import functools
-import glob
 import io
 import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import statistics
-import subprocess
 import sys
 import tempfile
 import time
@@ -51,7 +47,9 @@ from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from . import __version__, gpus, newtarget
+from hotkernel import __version__, gpus, newtarget
+from hotkernel.runtime import interpreter, parsing, process, toolchain
+
 from .hub import HUB_KERNELS, candidate_script, compare_traces
 from .trt_profile import summarize
 
@@ -96,208 +94,7 @@ def __getattr__(name: str) -> MCPServer:
     raise AttributeError(name)
 
 
-_DEFAULT_TIMEOUT = 600
 _MIN_RUNS = 2  # timed runs a sample std needs
-
-
-# --------------------------------------------------------------------------- helpers
-
-_PYTHON_HELP = (
-    "Set HOTKERNEL_PYTHON to the interpreter that has your PyTorch (and Triton), for example "
-    "~/venvs/mytorch/bin/python. Start the MCP server with "
-    "`uv run --project /path/to/hotkernel hotkernel` from a checkout, "
-    "or for the Claude Code plugin the 'Python with your PyTorch' option "
-    "(`claude plugin configure hotkernel@hotkernel`), or an env entry in any other MCP client's "
-    "config. hotkernel itself stays torch-free."
-)
-
-
-@functools.lru_cache(maxsize=1)
-def _probe_torch_python() -> str | None:
-    """Return the first python/python3 on PATH that imports torch, or None (probed once)."""
-    for name in ("python3", "python"):
-        exe = shutil.which(name)
-        if exe is None:
-            continue
-        r = _run([exe, "-c", "import torch, sys; print(sys.executable)"], timeout=120)
-        if "error" not in r and r["returncode"] == 0:
-            out = str(r["stdout"]).strip()
-            return out.splitlines()[-1] if out else exe
-    return None
-
-
-def _python_or_error() -> str | dict[str, Any]:
-    """Return HOTKERNEL_PYTHON, else the first python on PATH that imports torch, else an error.
-
-    An empty value or an unexpanded ${...} placeholder counts as unset.
-    """
-    env = (os.environ.get("HOTKERNEL_PYTHON") or "").strip()
-    if env and not env.startswith("${"):
-        return env
-    found = _probe_torch_python()
-    if found is not None:
-        return found
-    return {
-        "error": "HOTKERNEL_PYTHON is not set and no python/python3 on PATH can import "
-        "torch, so this tool cannot run the target. " + _PYTHON_HELP
-    }
-
-
-def _python() -> str:
-    """Return a best-guess interpreter path, for finding Triton's bundled cuobjdump.
-
-    Tools that run a target use _python_or_error() and fail loudly.
-    """
-    py = _python_or_error()
-    return py if isinstance(py, str) else sys.executable
-
-
-def _run(
-    cmd: list[str],
-    cwd: str | None = None,
-    timeout: int = _DEFAULT_TIMEOUT,
-    env: dict[str, Any] | None = None,
-    max_out: int = 20000,
-) -> dict[str, Any]:
-    """Run a command and return the tail of its stdout and stderr.
-
-    Each keeps max_out chars, so a chatty script cannot blow up the MCP response; tools that need
-    whole files write them to disk.
-    """
-    t0 = time.perf_counter()
-    try:
-        p = subprocess.run(  # noqa: S603 -- argv list, no shell; running it is the tool's job
-            cmd,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env={**os.environ, **(env or {})},
-            check=False,
-        )
-    except FileNotFoundError:
-        return {"error": f"executable not found: {cmd[0]}", "cmd": cmd}
-    except subprocess.TimeoutExpired:
-        return {"error": f"timed out after {timeout}s", "cmd": cmd}
-    return {
-        "cmd": cmd,
-        "returncode": p.returncode,
-        "stdout": p.stdout[-max_out:],
-        "stderr": p.stderr[-max_out:],
-        "wall_s": round(time.perf_counter() - t0, 3),
-    }
-
-
-def _run_gpu(
-    cmd: list[str], cwd: str | None = None, timeout: int = _DEFAULT_TIMEOUT, max_out: int = 20000
-) -> dict[str, Any]:
-    """Run a command that times or profiles the GPU, as _run does.
-
-    With HOTKERNEL_LOCK set it first takes an exclusive flock on that file, so everyone who
-    points it at the same file runs one at a time (`flock <file> <cmd>` takes the same lock).
-    """
-    lock = os.environ.get("HOTKERNEL_LOCK", "").strip()
-    if not lock:
-        return _run(cmd, cwd=cwd, timeout=timeout, max_out=max_out)
-    with Path(lock).expanduser().open("a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        return _run(cmd, cwd=cwd, timeout=timeout, max_out=max_out)
-
-
-def _last_json_line(text: str) -> dict[str, Any] | None:
-    for raw in reversed(text.splitlines()):
-        line = raw.strip()
-        if line.startswith("{") and line.endswith("}"):
-            try:
-                return json.loads(line)
-            except json.JSONDecodeError:
-                continue
-    return None
-
-
-@functools.lru_cache(maxsize=4)
-def _triton_bin_dir(py: str) -> Path | None:
-    """Return the Triton wheel's bundled ptxas/cuobjdump/nvdisasm directory, or None.
-
-    With it a machine with torch+Triton can read SASS without a CUDA toolkit. The package is
-    located where that interpreter imports it from (venv, --user, dist-packages or .pth link).
-    """
-    r = _run([py, "-c", "import triton; print(triton.__file__)"], timeout=120)
-    if "error" in r or r["returncode"] != 0 or not r["stdout"].strip():
-        return None
-    d = Path(r["stdout"].strip().splitlines()[-1]).parent / "backends" / "nvidia" / "bin"
-    return d if d.is_dir() else None
-
-
-_TOOL_GLOBS: dict[str, list[str]] = {
-    # apt installs under /opt/nvidia; `dpkg-deb -x` into ~/opt/nvidia keeps the same layout
-    # one level down.
-    "nsys": [
-        "/opt/nvidia/nsight-systems/*/bin",
-        "/opt/nvidia/nsight-systems-cli/*/bin",
-        "~/opt/nvidia/opt/nvidia/nsight-systems/*/bin",
-        "~/opt/nvidia/opt/nvidia/nsight-systems-cli/*/bin",
-        "/usr/local/cuda/bin",
-        "/usr/local/cuda-*/bin",
-    ],
-    "ncu": [
-        "/opt/nvidia/nsight-compute/*",
-        "~/opt/nvidia/opt/nvidia/nsight-compute/*",
-        "/usr/local/cuda/bin",
-        "/usr/local/cuda-*/bin",
-    ],
-    "cuobjdump": ["/usr/local/cuda/bin", "/usr/local/cuda-*/bin"],
-}
-_TOOL_GLOBS["nvdisasm"] = _TOOL_GLOBS["cuobjdump"]
-_TOOL_GLOBS["trtexec"] = ["/opt/tensorrt/bin", "/usr/src/tensorrt/bin"]
-
-
-def _find_tool(name: str) -> str | None:
-    """Find an NVIDIA tool; the newest version wins when several exist.
-
-    PATH first, then HOTKERNEL_TOOL_DIRS, then the Triton wheel (for cuobjdump/nvdisasm),
-    then the usual Nsight/CUDA install locations.
-    """
-    path = shutil.which(name)
-    if path is not None:
-        return path
-    dirs: list[Path] = [
-        Path(d) for d in os.environ.get("HOTKERNEL_TOOL_DIRS", "").split(os.pathsep) if d
-    ]
-    if name in ("cuobjdump", "nvdisasm", "ptxas"):
-        tb = _triton_bin_dir(_python())
-        if tb:
-            dirs.append(tb)
-    for pattern in _TOOL_GLOBS.get(name, []):
-        # Path.glob takes only relative patterns; these are absolute.
-        found = glob.glob(str(Path(pattern).expanduser()))  # noqa: PTH207
-        dirs += [Path(p) for p in sorted(found, reverse=True)]
-    for d in dirs:
-        p = d / name
-        if p.is_file():
-            return str(p)
-    return None
-
-
-def _which_or_error(name: str) -> str | dict[str, Any]:
-    path = _find_tool(name)
-    if path is not None:
-        return path
-    hint = {
-        "nsys": "Nsight Systems: `apt install nsight-systems-<ver>` from NVIDIA's "
-        "CUDA apt repo (or `dpkg-deb -x` the .deb under ~/opt/nvidia).",
-        "ncu": "Nsight Compute: `apt install nsight-compute-<ver>` from NVIDIA's "
-        "CUDA apt repo (or `dpkg-deb -x` the .deb under ~/opt/nvidia).",
-    }.get(
-        name,
-        "It ships with the CUDA toolkit; Triton wheels also bundle cuobjdump/nvdisasm "
-        "(set HOTKERNEL_PYTHON to the interpreter that has Triton).",
-    )
-    return {
-        "error": f"{name} not found on PATH, HOTKERNEL_TOOL_DIRS, or the usual install dirs. "
-        f"{hint} Or set HOTKERNEL_TOOL_DIRS to the directory that holds {name}.",
-        "fallback": "torch_trace works without Nsight" if name in ("nsys", "ncu") else None,
-    }
 
 
 # --------------------------------------------------------------------------- tools
@@ -313,7 +110,7 @@ def gpu_info() -> dict[str, Any]:
     take, each with its accumulate types. Known cards also get their roofline table entry.
     """
     q = "name,driver_version,memory.total,power.limit,compute_cap,clocks.max.sm,uuid"
-    r = _run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"])
+    r = process.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"])
     if "error" in r or r["returncode"] != 0:
         return {"error": "nvidia-smi failed", "detail": r}
     facts = {f["uuid"]: f for f in gpus.device_facts()}
@@ -329,11 +126,11 @@ def gpu_info() -> dict[str, Any]:
             {
                 "name": name,
                 "driver": row[1].strip(),
-                "memory_mib": _num(row[2]),
-                "power_limit_w": _num(row[3]),
+                "memory_mib": parsing.num(row[2]),
+                "power_limit_w": parsing.num(row[3]),
                 "compute_cap": row[4].strip(),
                 "sm": sm,
-                "max_sm_clock_mhz": _num(row[5]),
+                "max_sm_clock_mhz": parsing.num(row[5]),
                 "uuid": uuid,
                 **{k: v for k, v in fact.items() if k != "uuid"},
                 "derived_peaks": gpus.derived_peaks({**fact, "sm": sm}) if fact else None,
@@ -350,7 +147,7 @@ def _workload_device() -> dict[str, Any]:
     if len(cards) == 1 and cards[0].get("sm") and not masked:
         return cards[0]
     # CUDA ordinals can be reordered by the driver and by CUDA_VISIBLE_DEVICES.
-    py = _python_or_error()
+    py = interpreter.python_or_error()
     if isinstance(py, str):
         probe = (
             "import json, torch; "
@@ -358,9 +155,9 @@ def _workload_device() -> dict[str, Any]:
             "print(json.dumps({'name': p.name, 'sm': f'sm_{p.major}{p.minor}', "
             "'uuid': f'GPU-{p.uuid}'}))"
         )
-        run = _run([py, "-c", probe], timeout=30)
+        run = process.run([py, "-c", probe], timeout=30)
         if run.get("returncode") == 0:
-            device = _last_json_line(run["stdout"])
+            device = parsing.last_json_line(run["stdout"])
             if device is not None and device.get("name") and device.get("sm"):
                 uuid = device.get("uuid")
                 return next((c for c in cards if uuid and c.get("uuid") == uuid), device)
@@ -387,7 +184,7 @@ def _calibration_file(row: dict[str, Any], py: str) -> Path | None:
     One file per GPU UUID, driver, torch version and power limit, under XDG_CACHE_HOME or
     ~/.cache.
     """
-    r = _run([py, "-c", _TORCH_VERSION], timeout=60)
+    r = process.run([py, "-c", _TORCH_VERSION], timeout=60)
     if "error" in r or r["returncode"] != 0 or not r["stdout"].strip():
         return None
     key = f"{row['uuid']}_{row['driver']}_torch{r['stdout'].strip()}_{row['power_limit_w']}W"
@@ -399,7 +196,7 @@ def _cached_calibration(row: dict[str, Any] | None) -> tuple[dict[str, Any] | No
     """Return calibrate()'s cached result for this GPU and its file, or (None, None)."""
     if row is None or not row.get("uuid") or "driver" not in row:
         return None, None
-    py = _python_or_error()
+    py = interpreter.python_or_error()
     path = _calibration_file(row, py) if isinstance(py, str) else None
     if path is None or not path.is_file():
         return None, None
@@ -480,7 +277,7 @@ def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- eac
     reported as unsupported with the reason. A cached result for the same GPU, driver, torch
     version and power limit is returned unless force=True or it predates these types.
     """
-    py = _python_or_error()
+    py = interpreter.python_or_error()
     if isinstance(py, dict):
         return py
     row = _workload_device()
@@ -490,12 +287,12 @@ def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- eac
         return {"error": "nvidia-smi does not list the active CUDA device", "device": row}
     path = _calibration_file(row, py)
     if path is None:
-        return {"error": f"{py} cannot report its torch version. " + _PYTHON_HELP}
+        return {"error": f"{py} cannot report its torch version. " + interpreter.PYTHON_HELP}
     cached = json.loads(path.read_text()) if path.is_file() and not force else {}
     if cached.get("format") == _CALIBRATION_FORMAT:
         return {**cached, "cached": True, "calibration_file": str(path)}
-    result = _run_torch_worker(
-        "calibrate", str(_CONTRACT), 0, args=None, cwd=None, timeout=_DEFAULT_TIMEOUT
+    result = interpreter.run_torch_worker(
+        "calibrate", str(_CONTRACT), 0, args=None, cwd=None, timeout=process.DEFAULT_TIMEOUT
     )
     if "error" in result:
         return result
@@ -517,7 +314,7 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     n: int = 5,
     args: list[str] | None = None,
     cwd: str | None = None,
-    timeout: int = _DEFAULT_TIMEOUT,
+    timeout: int = process.DEFAULT_TIMEOUT,
     warmup: int = 1,
 ) -> dict[str, Any]:
     """Run a Python script n times in the user's interpreter and aggregate its timing.
@@ -529,7 +326,7 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     """
     if n < 1 or warmup < 0:
         return {"error": "Use n >= 1 and warmup >= 0"}
-    py = _python_or_error()
+    py = interpreter.python_or_error()
     if isinstance(py, dict):
         return py
     cmd = [py, script, *(args or [])]
@@ -555,49 +352,7 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     }
 
 
-_TORCH_RUNNER = Path(__file__).resolve().with_name("torch_runner.py")
-_SCRIPT_RUNNER = Path(__file__).resolve().with_name("script_runner.py")
 _CONTRACT = Path(__file__).resolve().with_name("templates") / "contract.py"
-
-
-def _run_torch_worker(  # noqa: PLR0913 -- forwards the tool's arguments
-    mode: str,
-    script: str,
-    top: int,
-    *,
-    args: list[str] | None,
-    cwd: str | None,
-    timeout: int,
-    n: int = 0,
-    try_compile: bool = False,
-) -> dict[str, Any]:
-    py = _python_or_error()
-    if isinstance(py, dict):
-        return py
-    cmd = [
-        py,
-        str(_TORCH_RUNNER),
-        mode,
-        script,
-        str(top),
-        str(n),
-        str(int(try_compile)),
-        *(args or []),
-    ]
-    run = _run_gpu(cmd, cwd=cwd, timeout=timeout, max_out=1_000_000)
-    if "error" in run:
-        return run
-    if run["returncode"] != 0:
-        label = {"analyze": "model analysis failed", "calibrate": "calibration failed"}.get(
-            mode, "script failed under torch.profiler"
-        )
-        detail = {**run, "stdout": run["stdout"][-2000:], "stderr": run["stderr"][-4000:]}
-        return {"error": label, "detail": detail}
-    marker = "HOTKERNEL_JSON "
-    for line in reversed(run["stdout"].splitlines()):
-        if line.startswith(marker):
-            return {**json.loads(line[len(marker) :]), "cmd": run["cmd"], "worker_s": run["wall_s"]}
-    return {"error": "no profiler output found", "stdout_tail": run["stdout"][-2000:]}
 
 
 def _shorten_profile_names(trace: dict[str, Any]) -> None:
@@ -613,7 +368,7 @@ def torch_trace(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     top: int = 15,
     args: list[str] | None = None,
     cwd: str | None = None,
-    timeout: int = _DEFAULT_TIMEOUT,
+    timeout: int = process.DEFAULT_TIMEOUT,
     warm: bool = False,
 ) -> dict[str, Any]:
     """Report CUDA kernels and PyTorch ops by device time in the user's interpreter.
@@ -622,7 +377,7 @@ def torch_trace(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     prepare_profile() returning a no-arg callable, or TARGET and baseline_fn, profile_fn,
     or a function named after the file. The default profiles the full script.
     """
-    out = _run_torch_worker(
+    out = interpreter.run_torch_worker(
         "warm" if warm else "full", script, top, args=args, cwd=cwd, timeout=timeout
     )
     if "error" in out:
@@ -644,7 +399,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
     tool: str = "nsys",
     out_dir: str = "results/profiles",
     cwd: str | None = None,
-    timeout: int = _DEFAULT_TIMEOUT,
+    timeout: int = process.DEFAULT_TIMEOUT,
     ncu_kernel_regex: str = "",
     ncu_launch_count: int = 20,
     ncu_cache_control: str = "all",
@@ -664,10 +419,10 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
     # out_dir is relative to cwd (the directory the command runs in); report paths come back
     # absolute so the agent can pass them straight to top_kernels() or read them.
     if cmd and cmd[0] in ("python", "python3"):
-        py = _python_or_error()  # the interpreter that has the user's torch, not PATH's
+        py = interpreter.python_or_error()  # the interpreter that has the user's torch, not PATH's
         if isinstance(py, dict):
             return py
-        runner = [str(_SCRIPT_RUNNER)] if cmd[1:2] and cmd[1].endswith(".py") else []
+        runner = [str(interpreter.SCRIPT_RUNNER)] if cmd[1:2] and cmd[1].endswith(".py") else []
         cmd = [py, *runner, *cmd[1:]]  # see script_runner.py for why a script goes through it
     base = Path(cwd) if cwd is not None and cwd != "" else Path.cwd()
     out = Path(out_dir) if Path(out_dir).is_absolute() else base / out_dir
@@ -675,11 +430,11 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
     out.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(6).hex()
     if tool == "nsys":
-        exe = _which_or_error("nsys")
+        exe = toolchain.which_or_error("nsys")
         if isinstance(exe, dict):
             return exe
         rep = str(out / f"nsys-{stamp}")
-        r = _run_gpu(
+        r = process.run_gpu(
             [
                 exe,
                 "profile",
@@ -699,7 +454,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             return {"error": "nsys profile failed", "detail": r}
         # --output <base> makes nsys write <base>_cuda_gpu_kern_sum.csv itself, so a long kernel
         # list is never cut by the stdout tail we keep.
-        stats = _run(
+        stats = process.run(
             [
                 exe,
                 "stats",
@@ -742,7 +497,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             "that count",
         }
     if tool == "ncu":
-        exe = _which_or_error("ncu")
+        exe = toolchain.which_or_error("ncu")
         if isinstance(exe, dict):
             return exe
         rep = str(out / f"ncu-{stamp}")
@@ -760,7 +515,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
         ]
         if ncu_kernel_regex:
             ncu_cmd += ["--kernel-name", f"regex:{ncu_kernel_regex}"]
-        r = _run_gpu([*ncu_cmd, *cmd], cwd=cwd, timeout=timeout)
+        r = process.run_gpu([*ncu_cmd, *cmd], cwd=cwd, timeout=timeout)
         if "error" in r:
             return r
         if "ERR_NVGPUCTRPERM" in (r["stdout"] + r["stderr"]):
@@ -781,7 +536,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
         # --log-file makes ncu write the CSV itself; a details page is one row per metric per
         # launch (hundreds of KB for a few launches) and would not survive the stdout tail.
         csv_path = rep + ".details.csv"
-        imp = _run(
+        imp = process.run(
             [
                 exe,
                 "--import",
@@ -815,18 +570,6 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
 def _ncu_report(rep: str) -> str | None:
     """Return the report `ncu -o rep` wrote: .ncu-rep, or .ncu-repz (Nsight Compute 2026.3)."""
     return next((rep + ext for ext in (".ncu-rep", ".ncu-repz") if Path(rep + ext).exists()), None)
-
-
-def _num(s: str | None) -> float | None:
-    if s is None:
-        return None
-    s = s.strip().replace(",", "")
-    if s in ("", "n/a", "N/A", "-"):
-        return None
-    try:
-        return float(s)
-    except ValueError:
-        return None
 
 
 def _short_kernel_name(name: str) -> str:
@@ -866,10 +609,10 @@ def _top_kernels_nsys(p: Path, n: int) -> dict[str, Any]:
         row = {
             "name": full[:160],
             "short_name": _short_kernel_name(full),
-            "time_pct": _num(r.get("Time (%)")) or 0.0,
-            "total_ns": _num(r.get("Total Time (ns)")) or 0.0,
-            "calls": int(_num(r.get("Instances")) or 0),
-            "avg_ns": _num(r.get("Avg (ns)")) or 0.0,
+            "time_pct": parsing.num(r.get("Time (%)")) or 0.0,
+            "total_ns": parsing.num(r.get("Total Time (ns)")) or 0.0,
+            "calls": int(parsing.num(r.get("Instances")) or 0),
+            "avg_ns": parsing.num(r.get("Avg (ns)")) or 0.0,
         }
         for key, col in (
             ("med_ns", "Med (ns)"),
@@ -877,11 +620,11 @@ def _top_kernels_nsys(p: Path, n: int) -> dict[str, Any]:
             ("max_ns", "Max (ns)"),
             ("std_ns", "StdDev (ns)"),
         ):
-            v = _num(r.get(col))
+            v = parsing.num(r.get(col))
             if v is not None:
                 row[key] = v
         out.append(row)
-    total_ns = sum(_num(r.get("Total Time (ns)")) or 0.0 for r in rows)
+    total_ns = sum(parsing.num(r.get("Total Time (ns)")) or 0.0 for r in rows)
     return {
         "tool": "nsys",
         "source": str(p),
@@ -977,14 +720,14 @@ def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
         )
         mname = (r.get("Metric Name") or "").strip()
         unit = (r.get("Metric Unit") or "").strip()
-        val = _num(r.get("Metric Value"))
+        val = parsing.num(r.get("Metric Value"))
         rule = (r.get("Rule Name") or "").strip()
         if rule and not mname:  # ncu's own advice rows: keep them, agents find them useful
             k.setdefault("hints", []).append(
                 {
                     "rule": rule,
                     "type": r.get("Rule Type"),
-                    "estimated_speedup_pct": _num(r.get("Estimated Speedup")),
+                    "estimated_speedup_pct": parsing.num(r.get("Estimated Speedup")),
                     "text": (r.get("Rule Description") or "").strip()[:400],
                 }
             )
@@ -1096,7 +839,7 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
     times_file: str = "",
     layers_file: str = "",
     out_dir: str = "results/profiles",
-    timeout: int = _DEFAULT_TIMEOUT,
+    timeout: int = process.DEFAULT_TIMEOUT,
 ) -> dict[str, Any]:
     """Measure a serialized engine with trtexec, or re-read a pair of saved exports.
 
@@ -1116,7 +859,7 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
             plan = Path(engine).expanduser().resolve()
             if not plan.is_file():
                 return {"error": f"engine file not found: {plan}"}
-            exe = _find_tool("trtexec")
+            exe = toolchain.find_tool("trtexec")
             if exe is None:
                 return {
                     "error": "Install TensorRT's trtexec or set HOTKERNEL_TOOL_DIRS to its bin "
@@ -1140,7 +883,7 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
                 cmd.append(f"--shapes={shapes}")
             if load_inputs:
                 cmd.append(f"--loadInputs={load_inputs}")
-            run = _run_gpu(cmd, timeout=timeout)
+            run = process.run_gpu(cmd, timeout=timeout)
             if run.get("returncode") != 0:
                 return {"error": "trtexec failed", "detail": run}
             capture = {"engine": str(plan), "cmd": cmd, "profile_wall_s": run["wall_s"]}
@@ -1190,12 +933,12 @@ def disasm(
     if level == "ptx" and path.suffix == ".ptx":
         text = path.read_text()
     else:
-        exe = _which_or_error("cuobjdump")
+        exe = toolchain.which_or_error("cuobjdump")
         if isinstance(exe, dict):
             return exe
         flag = "-sass" if level == "sass" else "-ptx"
         # SASS for a real kernel is hundreds of KB; keep all of it, max_lines trims below.
-        r = _run([exe, flag, str(path)], max_out=50_000_000)
+        r = process.run([exe, flag, str(path)], max_out=50_000_000)
         if "error" in r or r["returncode"] != 0:
             return {"error": "cuobjdump failed", "detail": r}
         text = r["stdout"]
@@ -1233,7 +976,7 @@ def _nvidia_smi_state(gpu: str | None = None, gpu_uuid: str | None = None) -> di
     Card, driver, power limit, and the clock/temperature at the moment of the measurement.
     """
     q = "name,driver_version,power.limit,clocks.sm,temperature.gpu,uuid,compute_cap"
-    r = _run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], timeout=30)
+    r = process.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], timeout=30)
     unknown = {"gpu": gpu, "driver": None, "power_limit_w": None}
     if "error" in r or r["returncode"] != 0:
         return unknown
@@ -1254,9 +997,9 @@ def _nvidia_smi_state(gpu: str | None = None, gpu_uuid: str | None = None) -> di
         "gpu": row[0],
         "sm": gpus.cuda_arch(row[6]),
         "driver": row[1],
-        "power_limit_w": _num(row[2]),
-        "sm_clock_mhz": _num(row[3]),
-        "temperature_c": _num(row[4]),
+        "power_limit_w": parsing.num(row[2]),
+        "sm_clock_mhz": parsing.num(row[3]),
+        "temperature_c": parsing.num(row[4]),
     }
 
 
@@ -1266,10 +1009,10 @@ def _run_target(cmd: list[str], cwd: str | None, timeout: int) -> dict[str, Any]
     A JSON line with ok=false and a non-zero exit is a valid 'incorrect' result, not a crash;
     no JSON line at all is an error.
     """
-    r = _run_gpu(cmd, cwd=cwd, timeout=timeout)
+    r = process.run_gpu(cmd, cwd=cwd, timeout=timeout)
     if "error" in r:
         return r
-    j = _last_json_line(r["stdout"])
+    j = parsing.last_json_line(r["stdout"])
     if j is None or "ms" not in j:
         return {
             "error": f"script exited {r['returncode']} without a JSON line carrying 'ms'",
@@ -1365,7 +1108,7 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     warmup: int = 2,
     args: list[str] | None = None,
     cwd: str | None = None,
-    timeout: int = _DEFAULT_TIMEOUT,
+    timeout: int = process.DEFAULT_TIMEOUT,
 ) -> dict[str, Any]:
     """Decide whether a candidate script beats the baseline script.
 
@@ -1382,7 +1125,7 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     """
     if n < _MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {_MIN_RUNS} and warmup >= 0"}
-    py = _python_or_error()
+    py = interpreter.python_or_error()
     if isinstance(py, dict):
         return py
     b_cmd = [py, baseline, *(args or [])]
@@ -1487,7 +1230,7 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
     warmup: int = 1,
     args: list[str] | None = None,
     cwd: str | None = None,
-    timeout: int = _DEFAULT_TIMEOUT,
+    timeout: int = process.DEFAULT_TIMEOUT,
 ) -> dict[str, Any]:
     """Try the pinned Hub kernels for silu_and_mul or rmsnorm using the baseline's contract.
 
@@ -1509,13 +1252,13 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
     if n < _MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {_MIN_RUNS} and warmup >= 0"}
 
-    py = _python_or_error()
+    py = interpreter.python_or_error()
     if isinstance(py, dict):
         return py
     check_import = (
         "from importlib.util import find_spec\nraise SystemExit(find_spec('kernels') is None)"
     )
-    probe = _run([py, "-c", check_import], cwd=cwd, timeout=timeout)
+    probe = process.run([py, "-c", check_import], cwd=cwd, timeout=timeout)
     if "error" in probe:
         return probe
     if probe["returncode"]:
@@ -1650,7 +1393,7 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     try_compile: bool = False,
     args: list[str] | None = None,
     cwd: str | None = None,
-    timeout: int = _DEFAULT_TIMEOUT,
+    timeout: int = process.DEFAULT_TIMEOUT,
 ) -> dict[str, Any]:
     """Run a repeatable single-GPU PyTorch inference workload in one interpreter.
 
@@ -1662,7 +1405,7 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     if n < _MIN_RUNS or top < 1:
         return {"error": f"Use n >= {_MIN_RUNS} and top >= 1"}
     start = time.perf_counter()
-    report = _run_torch_worker(
+    report = interpreter.run_torch_worker(
         "analyze", script, top, args=args, cwd=cwd, timeout=timeout, n=n, try_compile=try_compile
     )
     if "error" in report:
@@ -1857,7 +1600,7 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
         if not log_path.exists():
             break
         log_path = log_dir / f"{stamp}-{i}.json"
-    git = _run(["git", "rev-parse", "--short", "HEAD"], cwd=str(base), timeout=30)
+    git = process.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(base), timeout=30)
     commit = git["stdout"].strip() if git.get("returncode") == 0 else ""
     # The verdict is relative to the baseline, so once a good candidate exists every later
     # variant is still 'faster'. `keep` therefore compares the candidate mean with the best

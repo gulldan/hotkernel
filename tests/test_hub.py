@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 
 from hotkernel import server
+from hotkernel.runtime import interpreter, process
 
 
 @pytest.mark.parametrize(
@@ -25,8 +26,8 @@ def test_compare_hub_candidates(
     baseline.touch()
     checked = []
     profiles = []
-    monkeypatch.setattr(server, "_python_or_error", lambda: "python")
-    monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 0})
+    monkeypatch.setattr(interpreter, "python_or_error", lambda: "python")
+    monkeypatch.setattr(process, "run", lambda *_args, **_kwargs: {"returncode": 0})
 
     def verify(
         candidate: str, reference: str, *, n: int, warmup: int, **_kwargs: object
@@ -77,6 +78,6 @@ def test_compare_hub_missing_optional_dependency(
 ) -> None:
     baseline = tmp_path / "rmsnorm_baseline.py"
     baseline.touch()
-    monkeypatch.setattr(server, "_python_or_error", lambda: "python")
-    monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 1})
+    monkeypatch.setattr(interpreter, "python_or_error", lambda: "python")
+    monkeypatch.setattr(process, "run", lambda *_args, **_kwargs: {"returncode": 1})
     assert "HOTKERNEL_PYTHON" in server.compare_hub(str(baseline))["error"]

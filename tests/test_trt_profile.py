@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from hotkernel import server
+from hotkernel.runtime import process, toolchain
 
 
 def test_cli_import_defers_mcp_but_public_server_still_loads() -> None:
@@ -29,7 +30,7 @@ assert "mcp" in sys.modules and mcp is server.mcp
 def test_capture_then_reopen_on_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     plan = tmp_path / "model.plan"
     plan.touch()
-    monkeypatch.setattr(server, "_find_tool", lambda _name: "/opt/tensorrt/bin/trtexec")
+    monkeypatch.setattr(toolchain, "find_tool", lambda _name: "/opt/tensorrt/bin/trtexec")
 
     def capture(cmd: list[str], **_kwargs: object) -> dict[str, Any]:
         options = dict(arg[2:].split("=", 1) for arg in cmd[1:] if "=" in arg)
@@ -56,7 +57,7 @@ def test_capture_then_reopen_on_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         )
         return {"returncode": 0, "wall_s": 1}
 
-    monkeypatch.setattr(server, "_run", capture)
+    monkeypatch.setattr(process, "run", capture)
     report = server.profile_tensorrt(
         str(plan), "data:1x8", "data:sample.bin", out_dir=str(tmp_path)
     )
@@ -64,7 +65,7 @@ def test_capture_then_reopen_on_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert report["timings"]["inference_latency"]["p50_ms"] == 6
     assert report["samples"] == 2
     assert report["layer_iterations"] == 8
-    monkeypatch.setattr(server, "_find_tool", lambda _: None)
+    monkeypatch.setattr(toolchain, "find_tool", lambda _: None)
     replay = server.profile_tensorrt(
         times_file=report["times_file"], layers_file=report["layers_file"], top=1
     )

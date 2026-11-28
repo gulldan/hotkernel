@@ -4,10 +4,11 @@ from typing import Any
 import pytest
 
 from hotkernel import server
+from hotkernel.runtime import interpreter, process
 
 
 def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(server, "_python_or_error", lambda: "workload-python")
+    monkeypatch.setattr(interpreter, "python_or_error", lambda: "workload-python")
     calls = []
     shapes = {"name": "aten::rms_norm", "input_shapes": "[[32, 512]]"}
     trace = {
@@ -40,7 +41,7 @@ def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> N
             "cmd": cmd,
         }
 
-    monkeypatch.setattr(server, "_run", run)
+    monkeypatch.setattr(process, "run", run)
     report = server.analyze_model("target.py", n=3, try_compile=True, args=["--fixture"])
 
     assert len(calls) == 1

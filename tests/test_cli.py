@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from hotkernel import gpus, server
+from hotkernel.runtime import interpreter, process
 
 GB10_UUID = "GPU-e744c973-81fc-8b8f-7baf-2c0c4d8fceb2"
 GB10_ROW = f"NVIDIA GB10, 580.178.04, [N/A], [N/A], 12.1, 3003, {GB10_UUID}\n"
@@ -50,9 +51,9 @@ def gb10(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         return {"returncode": 0, "stdout": GB10_ROW if cmd[0] == "nvidia-smi" else "2.15.0+cu132\n"}
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr(server, "_run", run)
+    monkeypatch.setattr(process, "run", run)
     monkeypatch.setattr(server.gpus, "device_facts", lambda: [GB10_FACTS])
-    monkeypatch.setattr(server, "_python_or_error", lambda: "workload-python")
+    monkeypatch.setattr(interpreter, "python_or_error", lambda: "workload-python")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
 
 
@@ -96,7 +97,7 @@ def test_calibrate_caches_and_feeds_roofline(monkeypatch: pytest.MonkeyPatch) ->
         runs.append((mode, Path(script).name))
         return {"uuid": GB10_UUID, "mem_gbs": 240.0, "bf16_tflops": 90.0, "fp32_tflops": 28.0}
 
-    monkeypatch.setattr(server, "_run_torch_worker", worker)
+    monkeypatch.setattr(interpreter, "run_torch_worker", worker)
     first = server.calibrate()
     assert (first["cached"], runs) == (False, [("calibrate", "contract.py")])
     path = Path(first["calibration_file"])
@@ -128,7 +129,7 @@ def test_calibrated_types_feed_roofline_precisions(monkeypatch: pytest.MonkeyPat
         runs.append(1)
         return dict(GB10_CALIBRATION)
 
-    monkeypatch.setattr(server, "_run_torch_worker", worker)
+    monkeypatch.setattr(interpreter, "run_torch_worker", worker)
     path = Path(server.calibrate()["calibration_file"])
     precisions = server.roofline(**RMSNORM)["precisions"]
     assert (precisions["mem_gbs"], precisions["mem_source"]) == (217.4, "measured")
@@ -171,7 +172,7 @@ def test_analyze_model_resolves_gb10_peaks(monkeypatch: pytest.MonkeyPatch) -> N
             "profile": trace,
         }
 
-    monkeypatch.setattr(server, "_run_torch_worker", worker)
+    monkeypatch.setattr(interpreter, "run_torch_worker", worker)
     before = server.analyze_model("model.py", n=3)["roofline"]
     assert "error" not in before
     assert "Run calibrate()" in before["note"]

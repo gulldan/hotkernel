@@ -25,9 +25,9 @@ import pytest
 
 from hotkernel import gpus, server
 from hotkernel.newtarget import build_parser, contract_protocol, contract_source, new_target
+from hotkernel.runtime import interpreter, parsing, process, toolchain
 from hotkernel.server import (
     _decide,
-    _last_json_line,
     _short_kernel_name,
     memory_transfers,
     record,
@@ -209,7 +209,7 @@ def _fake_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     exe = tmp_path / "ncu"
     exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
     exe.chmod(0o700)
-    monkeypatch.setattr(server, "_find_tool", lambda _name: str(exe))
+    monkeypatch.setattr(toolchain, "find_tool", lambda _name: str(exe))
     return log
 
 
@@ -254,7 +254,7 @@ def test_profiled_scripts_run_without_calling_file(
         "print(json.dumps([__name__, sys.argv, platform.architecture()[0], NAME]))\n"
         "sys.exit(3)\n"
     )
-    r = server._run([sys.executable, str(server._SCRIPT_RUNNER), str(script), "--n", "5"])
+    r = process.run([sys.executable, str(interpreter.SCRIPT_RUNNER), str(script), "--n", "5"])
     assert r["returncode"] == 3, r["stderr"]  # the target's exit code survives
     name, argv, bits, helper = json.loads(r["stdout"])
     assert (name, argv, helper) == (
@@ -269,7 +269,7 @@ def test_profiled_scripts_run_without_calling_file(
     for python_cmd in (["python", "t.py", "--n", "5"], ["python", "-c", "pass"]):
         server.profile(python_cmd, tool="ncu", out_dir=str(tmp_path / "profiles"))
         argv = json.loads(log.read_text().splitlines()[-2])
-        runner = [str(server._SCRIPT_RUNNER)] if python_cmd[1] == "t.py" else []
+        runner = [str(interpreter.SCRIPT_RUNNER)] if python_cmd[1] == "t.py" else []
         assert argv[-len(python_cmd) - len(runner) :] == [sys.executable, *runner, *python_cmd[1:]]
 
 
@@ -286,7 +286,7 @@ def test_gpu_runs_wait_for_the_shared_lock(tmp_path: Path, monkeypatch: pytest.M
         bench.join(1.0)
         assert bench.is_alive()
         assert not done
-        assert server._run([sys.executable, "-c", "pass"])["returncode"] == 0  # not a GPU run
+        assert process.run([sys.executable, "-c", "pass"])["returncode"] == 0  # not a GPU run
     bench.join(60)
     assert done[0]["all_ok"] is True
 
@@ -351,9 +351,9 @@ def test_short_kernel_name() -> None:
 
 def test_last_json_line() -> None:
     text = 'warning: something\n{"ms": 0.3, "ok": true}\n'
-    assert _last_json_line(text) == {"ms": 0.3, "ok": True}
-    assert _last_json_line("no json here") is None
-    assert _last_json_line('{"ms": 1}\n{broken\n') == {"ms": 1}
+    assert parsing.last_json_line(text) == {"ms": 0.3, "ok": True}
+    assert parsing.last_json_line("no json here") is None
+    assert parsing.last_json_line('{"ms": 1}\n{broken\n') == {"ms": 1}
 
 
 def test_roofline_rtx5090_rmsnorm_is_memory_bound() -> None:
@@ -496,7 +496,7 @@ def test_precisions_take_manual_then_measured_then_spec() -> None:
 def test_unlisted_device_uses_driver_architecture(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     row = "NVIDIA GB10, 580.178.04, [N/A], [N/A], 12.1, 3003"
-    monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 0, "stdout": row})
+    monkeypatch.setattr(process, "run", lambda *_args, **_kwargs: {"returncode": 0, "stdout": row})
     gpu = server.gpu_info()["gpus"][0]
     assert (gpu["sm"], gpu["memory_mib"], gpu["power_limit_w"]) == ("sm_121", None, None)
     report = server.roofline(bytes=2_000_000, measured_mem_gbs=200)
@@ -534,20 +534,20 @@ def test_default_architecture_follows_visible_cuda_device(
     monkeypatch.setattr(
         server, "gpu_info", lambda: {"gpus": [{"name": "first"}, {"name": "second"}]}
     )
-    monkeypatch.setattr(server, "_python_or_error", lambda: "workload-python")
+    monkeypatch.setattr(interpreter, "python_or_error", lambda: "workload-python")
     monkeypatch.setattr(
-        server,
-        "_run",
+        process,
+        "run",
         lambda *_args, **_kwargs: {
             "returncode": 0,
             "stdout": json.dumps({"name": "second", "sm": "sm_100"}),
         },
     )
     assert server.roofline()["gpu"] == "second"
-    monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 1})
+    monkeypatch.setattr(process, "run", lambda *_args, **_kwargs: {"returncode": 1})
     assert "error" in server.roofline()
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
-    monkeypatch.setattr(server, "_python_or_error", lambda: {"error": "no torch"})
+    monkeypatch.setattr(interpreter, "python_or_error", lambda: {"error": "no torch"})
     assert "error" in server.roofline()
 
 
@@ -555,7 +555,7 @@ def test_telemetry_matches_target_device_even_with_identical_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rows = "GPU, 1, 250, 1200, 40, GPU-first, 8.9\nGPU, 2, 150, 1100, 35, GPU-second, 8.9"
-    monkeypatch.setattr(server, "_run", lambda *_args, **_kwargs: {"returncode": 0, "stdout": rows})
+    monkeypatch.setattr(process, "run", lambda *_args, **_kwargs: {"returncode": 0, "stdout": rows})
     assert server._nvidia_smi_state("GPU", "second")["power_limit_w"] == 150
     assert server._nvidia_smi_state("GPU")["power_limit_w"] is None
 
@@ -1110,12 +1110,12 @@ def test_python_or_error_treats_placeholder_as_unset(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("HOTKERNEL_PYTHON", "/some/venv/bin/python")
-    assert server._python_or_error() == "/some/venv/bin/python"
-    monkeypatch.setattr(server, "_probe_torch_python", lambda: None)  # pretend PATH has no torch
+    assert interpreter.python_or_error() == "/some/venv/bin/python"
+    monkeypatch.setattr(interpreter, "_probe_torch_python", lambda: None)  # PATH has no torch
     err: str | dict[str, Any] = {}
     for unset in ("", "   ", "${user_config.hotkernel_python}"):
         monkeypatch.setenv("HOTKERNEL_PYTHON", unset)
-        err = server._python_or_error()
+        err = interpreter.python_or_error()
         assert isinstance(err, dict)
         assert "HOTKERNEL_PYTHON is not set" in err["error"]
         assert "claude plugin configure" in err["error"]
