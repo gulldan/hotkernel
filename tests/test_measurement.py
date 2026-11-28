@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from hotkernel import __version__
 from hotkernel.device import info
 from hotkernel.measurement.leaderboard import record
 from hotkernel.measurement.timing import bench, verify
@@ -348,6 +349,17 @@ def test_record_rerun_of_best_that_does_not_reproduce(tmp_path: Path) -> None:
         False,
         "revert or fix the candidate; this row is not a win",
     )
+
+
+def test_record_states_what_the_board_and_log_cannot_know_otherwise(tmp_path: Path) -> None:
+    gb10 = _fake_verify("inconclusive", 1.0) | {"gpu": "NVIDIA GB10", "power_limit_w": None}
+    r = record("nvfp4_gemm", gb10, cwd=str(tmp_path))  # not a git checkout: no commit
+    assert "| NVIDIA GB10 | n/a | " in r["row"]
+    log = json.loads(Path(r["log"]).read_text())
+    assert (log["commit"], log["hotkernel"]) == ("", __version__)
+    board = (tmp_path / "LEADERBOARD.md").read_text()
+    assert "examples/" not in board
+    assert "same\n`verify()` call" in board
 
 
 def test_record_rejects_garbage() -> None:

@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from hotkernel import __version__
 from hotkernel.runtime import process
 
 _LEADERBOARD_INTRO = """# Leaderboard
@@ -20,9 +21,10 @@ power limit, timed by the target's baseline (protocol 3: inputs rotate over buff
 twice the L2, no flush; the `timing` field in each log says so). The Speedup cell is filled
 only when the verdict was `faster` (the gap beat 2 * sqrt(std_b^2/n + std_c^2/n) and every
 candidate run passed the correctness check); otherwise it says `no gain`, `incorrect` or
-`invalid`. Speedup is relative to the baseline script in `examples/`, never to a vendor
-library. TFLOPS is the target's stated flops per call over each mean. The log link holds every
-sample, the exact commands, driver, clock and temperature.
+`invalid`. Speedup is relative to the target's own baseline script, timed in the same
+`verify()` call (the log's `cmds` name it), never to a number quoted from elsewhere. TFLOPS is
+the target's stated flops per call over each mean. The log link holds every sample, the exact
+commands, driver, clock and temperature.
 
 """
 
@@ -56,7 +58,7 @@ def _speedup_cell(v: dict[str, Any]) -> str:
 def _leaderboard_row(payload: dict[str, Any], log_path: Path, base: Path) -> str:
     v = payload["verify"]
     b, c = v["baseline"], v["candidate"]
-    power = f"{v['power_limit_w']:.0f} W" if v.get("power_limit_w") else ""
+    power = f"{v['power_limit_w']:.0f} W" if v.get("power_limit_w") else "n/a"
     rate = f"{b['tflops']:.1f} / {c['tflops']:.1f}" if b.get("tflops") and c.get("tflops") else ""
     rel_log = log_path.relative_to(base).as_posix()
     what = " ".join((payload.get("note") or "").replace("|", "/").split())
@@ -196,6 +198,7 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
         "note": note,
         "who": who,
         "commit": commit,
+        "hotkernel": __version__,
         "recorded_at": stamp,
         "verify": v,
     }
