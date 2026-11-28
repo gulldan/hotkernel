@@ -15,12 +15,12 @@ classifiers = [
   "Topic :: Software Development :: Debuggers",
 ]
 dependencies = [
-  "mcp>=1.2",
+  "mcp>=2.3.0",
 ]
 
 [project.optional-dependencies]
-hub = ["kernels>=0.18.3"]
-dev = ["pytest>=8", "ruff>=0.6"]
+hub = ["kernels>=0.19.1"]
+dev = ["pytest>=9.2.0", "ruff>=0.17.6", "ty>=0.0.112"]
 
 [project.scripts]
 hotkernel = "hotkernel.server:main"
@@ -30,7 +30,7 @@ Homepage = "https://github.com/gulldan/hotkernel"
 Issues = "https://github.com/gulldan/hotkernel/issues"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

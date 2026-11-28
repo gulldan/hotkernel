@@ -70,14 +70,9 @@ def _tool(func):
 @functools.cache
 def _mcp_server():
     # The CLI reads profiles without starting the MCP runtime.
-    try:
-        from mcp.server.mcpserver import MCPServer as Server
-    except ImportError:
-        from mcp.server.fastmcp import FastMCP as Server
-    try:
-        server = Server("hotkernel", version=__version__, instructions=_INSTRUCTIONS)
-    except TypeError:
-        server = Server("hotkernel", instructions=_INSTRUCTIONS)
+    from mcp.server.mcpserver import MCPServer
+
+    server = MCPServer("hotkernel", version=__version__, instructions=_INSTRUCTIONS)
     for func in _TOOLS:
         server.tool()(func)
     return server
@@ -1070,7 +1065,7 @@ def compare_hub(baseline: str, operation: str | None = None, n: int = 5, warmup:
     if "error" in probe:
         return probe
     if probe["returncode"]:
-        return {"error": f"Install kernels>=0.18.3 in {py}, the HOTKERNEL_PYTHON interpreter."}
+        return {"error": f"Install kernels>=0.19.1 in {py}, the HOTKERNEL_PYTHON interpreter."}
 
     attempts = []
     with tempfile.TemporaryDirectory(prefix="hotkernel-hub-") as directory:

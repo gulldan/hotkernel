@@ -107,7 +107,7 @@ Install `kernels` in the interpreter that runs your PyTorch targets.
 
 ```bash
 export HOTKERNEL_PYTHON=/path/to/torch/bin/python
-uv pip install --python "$HOTKERNEL_PYTHON" 'kernels>=0.18.3'
+uv pip install --python "$HOTKERNEL_PYTHON" 'kernels>=0.19.1'
 uv run hotkernel hub examples/silu_and_mul_baseline.py -n 7
 ```
 

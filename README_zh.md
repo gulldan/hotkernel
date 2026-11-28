@@ -90,7 +90,7 @@ hotkernel new gelu --from torch.nn.functional:gelu --shape 4096x8192 --dtype bf1
 
 ## 对比 Hugging Face Hub 的 kernel
 
-在运行 PyTorch 样例的 Python 环境里安装 `kernels>=0.18.3`，再运行
+在运行 PyTorch 样例的 Python 环境里安装 `kernels>=0.19.1`，再运行
 `uv run hotkernel hub examples/silu_and_mul_baseline.py -n 7`。也可以调用 MCP 工具
 `compare_hub`。当前支持 `silu_and_mul` 与 `rmsnorm`。工具使用固定的 Hub revision，
 按基准的规则检查正确性并交错计时，再比较预热后的 CUDA trace。
