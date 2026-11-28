@@ -1,9 +1,11 @@
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from hotkernel import server
+from hotkernel.hub.compare import compare_hub
 from hotkernel.measurement import timing
 from hotkernel.profiling import torch_profiler
 from hotkernel.runtime import interpreter, process
@@ -56,7 +58,7 @@ def test_compare_hub_candidates(
 
     monkeypatch.setattr(timing, "verify", verify)
     monkeypatch.setattr(torch_profiler, "torch_trace", trace)
-    result = server.compare_hub(baseline.name, cwd=str(tmp_path))
+    result = compare_hub(baseline.name, cwd=str(tmp_path))
 
     assert result["operation"] == "silu_and_mul"
     assert result["recommended"] == recommended
@@ -70,7 +72,7 @@ def test_compare_hub_candidates(
 
 
 def test_compare_hub_unknown_operation_reports_catalog() -> None:
-    result = server.compare_hub("not_in_catalog_baseline.py")
+    result = compare_hub("not_in_catalog_baseline.py")
     assert "error" in result
     assert result["supported_operations"] == ["rmsnorm", "silu_and_mul"]
 
@@ -82,4 +84,4 @@ def test_compare_hub_missing_optional_dependency(
     baseline.touch()
     monkeypatch.setattr(interpreter, "python_or_error", lambda: "python")
     monkeypatch.setattr(process, "run", lambda *_args, **_kwargs: {"returncode": 1})
-    assert "HOTKERNEL_PYTHON" in server.compare_hub(str(baseline))["error"]
+    assert "HOTKERNEL_PYTHON" in compare_hub(str(baseline))["error"]

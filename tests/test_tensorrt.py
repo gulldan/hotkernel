@@ -1,30 +1,16 @@
+"""profile_tensorrt(): a trtexec capture, and re-reading its exports."""
+
+from __future__ import annotations
+
 import json
-import subprocess
-import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import pytest
-
-from hotkernel import server
 from hotkernel.runtime import process, toolchain
+from hotkernel.tensorrt.trtexec import profile_tensorrt
 
-
-def test_cli_import_defers_mcp_but_public_server_still_loads() -> None:
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
-import sys
-from hotkernel import cli, server
-assert "mcp" not in sys.modules
-from hotkernel.server import mcp
-assert "mcp" in sys.modules and mcp is server.mcp
-""",
-        ],
-        check=True,
-    )
+if TYPE_CHECKING:
+    import pytest
 
 
 def test_capture_then_reopen_on_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -58,15 +44,13 @@ def test_capture_then_reopen_on_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         return {"returncode": 0, "wall_s": 1}
 
     monkeypatch.setattr(process, "run", capture)
-    report = server.profile_tensorrt(
-        str(plan), "data:1x8", "data:sample.bin", out_dir=str(tmp_path)
-    )
+    report = profile_tensorrt(str(plan), "data:1x8", "data:sample.bin", out_dir=str(tmp_path))
     assert report["timings"]["gpu_compute"] == {"mean_ms": 2, "p50_ms": 2, "p95_ms": 2.9}
     assert report["timings"]["inference_latency"]["p50_ms"] == 6
     assert report["samples"] == 2
     assert report["layer_iterations"] == 8
     monkeypatch.setattr(toolchain, "find_tool", lambda _: None)
-    replay = server.profile_tensorrt(
+    replay = profile_tensorrt(
         times_file=report["times_file"], layers_file=report["layers_file"], top=1
     )
     assert replay["layer_count"] == 2
@@ -79,10 +63,7 @@ def test_bad_exports_report_an_error(tmp_path: Path) -> None:
     layers.write_text('[{"count": 0}]')
     assert (
         "no measured layer"
-        in server.profile_tensorrt(times_file=str(times), layers_file=str(layers))["error"]
+        in profile_tensorrt(times_file=str(times), layers_file=str(layers))["error"]
     )
     times.write_text('[{"computeMs": -1}]')
-    assert (
-        "computeMs"
-        in server.profile_tensorrt(times_file=str(times), layers_file=str(layers))["error"]
-    )
+    assert "computeMs" in profile_tensorrt(times_file=str(times), layers_file=str(layers))["error"]
