@@ -10,6 +10,7 @@ verify end to end) is checked by hand on a machine with a GPU.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import os
 import sqlite3
@@ -732,6 +733,85 @@ def test_examples_vendor_the_same_contract() -> None:
     ) == contract_source()
     assert contract_protocol() == 3
     assert "import hotkernel" not in contract_source()  # runs where hotkernel is not installed
+
+
+def _contract_target(**kw: object) -> Any:  # noqa: ANN401 -- the contract's Target, torch-typed
+    """Build a Target from the shipped contract; checking an output needs torch, not a GPU."""
+    pytest.importorskip("torch")
+    spec = importlib.util.spec_from_file_location("_hk_contract", server._CONTRACT)
+    assert spec is not None
+    assert spec.loader is not None
+    contract = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(contract)
+    return contract.Target(
+        name="t", dtype="fp32", shapes={"x": (4,)}, rotate=("x",), reference=lambda x: x, **kw
+    )
+
+
+def test_contract_exact_mode_compares_bits() -> None:
+    torch = pytest.importorskip("torch")
+    loose, exact = _contract_target(), _contract_target(exact=True)
+    b = torch.tensor([1.0, 2.0, 3.0])
+    nudged = b.clone()
+    nudged[2] = torch.nextafter(nudged[2], torch.tensor(4.0))
+    assert loose._matches(nudged, (b,))
+    assert not exact._matches(nudged, (b,))  # one ulp
+    a = torch.tensor([1.0, -0.0, float("nan"), 3.0])
+    assert not loose._matches(a.clone(), (a,))  # allclose: NaN is not close to NaN
+    assert exact._matches(a.clone(), (a,))  # same NaN payload, same signed zero
+    zero = a.clone()
+    zero[1] = 0.0
+    assert not exact._matches(zero, (a,))  # -0.0 is not 0.0 bit for bit
+    assert not exact._matches(a.double(), (a,))  # nor is the same value in another dtype
+    assert not exact._matches(a[:2], (a,))  # nor a different shape
+    u8 = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
+    assert exact._matches(u8.t().contiguous().t(), (u8,))  # layout does not matter, values do
+
+
+def test_contract_cases_name_the_first_failure() -> None:
+    torch = pytest.importorskip("torch")
+
+    def edge_cases() -> list[tuple[Any, ...]]:
+        return [(torch.ones(3),), (torch.arange(5.0)[::2],), (-torch.zeros(7),)]
+
+    t = _contract_target(exact=True, cases=edge_cases)
+    assert t.first_failing_case(lambda x: x.clone()) is None
+    assert t.first_failing_case(lambda x: x.contiguous() + 0.0) == 2  # -0.0 + 0.0 is +0.0
+    assert t.first_failing_case(lambda x: x.as_strided(x.shape, (1,)) * 1) == 1  # stride ignored
+    assert _contract_target().first_failing_case(lambda _x: None) is None  # no cases given
+
+
+def test_verify_holds_exact_mode_and_cases_to_the_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    base = _contract_script(
+        tmp_path / "base.py", exact=True, cases="edge_cases", cases_failed_at=None
+    )
+    loose = _contract_script(tmp_path / "loose.py", cases="edge_cases", cases_failed_at=None)
+    fewer = _contract_script(tmp_path / "fewer.py", exact=True)
+    for candidate, dropped in ((loose, "exact"), (fewer, "cases")):
+        v = server.verify(candidate, base, n=2, warmup=0)
+        assert v["contract_mismatch"] == [dropped], v
+    wrong = _contract_script(
+        tmp_path / "wrong.py", ok=False, exact=True, cases="edge_cases", cases_failed_at=1
+    )
+    assert server.verify(wrong, base, n=2, warmup=0)["verdict"] == "incorrect"
+
+
+def test_new_target_exact_flag(tmp_path: Path) -> None:
+    r = new_target("cvt", "torch:relu", "16", dtype="fp32", out_dir=str(tmp_path), exact=True)
+    assert "error" not in r, r
+    baseline = Path(r["files"]["baseline"]).read_text(encoding="utf-8")
+    ast.parse(baseline)
+    assert "EXACT = True" in baseline
+    assert "exact=EXACT" in baseline
+    plain = new_target("cvt2", "torch:relu", "16", out_dir=str(tmp_path))
+    assert "EXACT = False" in Path(plain["files"]["baseline"]).read_text(encoding="utf-8")
+    args = build_parser().parse_args(["cvt", "--from", "torch:relu", "--shape", "16", "--exact"])
+    assert args.exact is True
+    tool = server.new_target("cvt3", "torch:relu", "16", out_dir=str(tmp_path), exact=True)
+    assert "EXACT = True" in Path(tool["files"]["baseline"]).read_text(encoding="utf-8")
 
 
 def test_new_target_scaffolds_three_files(  # noqa: PLR0915 -- one scenario, end to end

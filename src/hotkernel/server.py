@@ -1289,7 +1289,7 @@ def _decide(
             + ", ".join(mismatch)
             + "; a candidate must hand its function to the baseline's run() and keep "
             "its target, shapes, rotation, derived inputs, dtype, iters, seed, "
-            "tolerances, reference and timing, on the same GPU",
+            "tolerances or exact mode, edge cases, reference and timing, on the same GPU",
         )
         return out
     if not all(b_ok):
@@ -1349,9 +1349,9 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     'faster' or 'slower' when |mean_b - mean_c| > 2*sqrt(std_b^2/n + std_c^2/n),
     'inconclusive' otherwise, 'incorrect' if the candidate printed ok=false in any run (then no
     speedup is reported), 'invalid' if the two scripts disagree on target, shape(s), rotation,
-    derive/inputs, dtype, iters, seed, rtol/atol, reference, protocol/timing or GPU, or the
-    baseline fails its own check. Needs n >= 2. Also records gpu, driver, power limit, timestamp
-    and the exact commands. Pass the result to record().
+    derive/inputs, dtype, iters, seed, rtol/atol, exact, cases, reference, protocol/timing or
+    GPU, or the baseline fails its own check. Needs n >= 2. Also records gpu, driver, power
+    limit, timestamp and the exact commands. Pass the result to record().
     """
     if n < _MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {_MIN_RUNS} and warmup >= 0"}
@@ -1394,6 +1394,8 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
             "reference",
             "derive",
             "inputs",
+            "exact",
+            "cases",
         )
         if k in b_json and b_json.get(k) != c_json.get(k)
     ]
@@ -1937,6 +1939,7 @@ def new_target(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     derive: str | None = None,
     inputs: list[str] | str | None = None,
     min_bytes: int | None = None,
+    exact: bool = False,
 ) -> dict[str, Any]:
     """Scaffold a target from the user's own PyTorch function so the loop can run on it.
 
@@ -1955,6 +1958,7 @@ def new_target(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     ['x', 'w_q', 'scales'] or 'x,w_q,scales', which become the candidate's signature; reference
     is then required and gets the derived inputs as they are (it must do its own fp32 math);
     min_bytes: the bytes one call must read (one weight layout), which sizes the rotation K.
+    exact: require bit-for-bit equality with the reference instead of tolerances.
     Same as the CLI `hotkernel new`. Then bench() the baseline and verify() the blank candidate
     (expect 'inconclusive') before changing anything.
     """
@@ -1976,6 +1980,7 @@ def new_target(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         derive=derive,
         inputs=inputs,
         min_bytes=min_bytes,
+        exact=exact,
     )
 
 

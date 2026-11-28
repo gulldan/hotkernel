@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
 PROTOCOL = 3
 TIMING = "per-call CUDA events, steady-state rotation over K buffer pairs > 2x L2, no flush"
@@ -118,6 +118,10 @@ def _nbytes(t: object) -> int:
     return int(t.numel() * t.element_size()) if isinstance(t, torch.Tensor) else 0
 
 
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    return t.contiguous().reshape(-1).view(torch.uint8)
+
+
 class Target:
     """One kernel target: its inputs, reference, tolerances and timing, all in one place.
 
@@ -133,6 +137,15 @@ class Target:
     outside the timed region. With derive, min_bytes should state the bytes one call must read
     (one weight layout, not every layout derive returns); the rotation K is sized from it so
     that every implementation streams more than 2 x L2 per cycle.
+
+    exact (optional): the output must equal the reference bit for bit: same dtype, same shape and
+    every byte, so NaN payloads and -0.0 count; rtol and atol are then unused. For kernels that
+    must reproduce a library or a CPU path exactly.
+
+    cases (optional): a function returning more input tuples in call order (after derive, if
+    any) that fn must also get right before it is timed: odd sizes, tails, strided views, the
+    edge cases one random input set does not reach. They are checked with the same rule as the
+    main input, and the JSON line gives the index of the first failing one as cases_failed_at.
     """
 
     def __init__(  # noqa: PLR0913, PLR0917 -- one parameter per field a target declares
@@ -151,6 +164,9 @@ class Target:
         reference_name: str = "reference",
         derive: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None,
         derive_name: str | None = None,
+        *,
+        exact: bool = False,
+        cases: Callable[[], Iterable[tuple[torch.Tensor, ...]]] | None = None,
     ) -> None:
         """Store the target's fields; dtype and tolerances are resolved to their defaults."""
         self.name = name
@@ -175,6 +191,8 @@ class Target:
             getattr(derive, "__name__", "derive") if derive else None
         )
         self.input_names: list[str] = list(self.shapes)  # replaced by derive's keys on first use
+        self.exact = bool(exact)
+        self.cases = cases
 
     @property
     def primary(self) -> str:
@@ -218,15 +236,27 @@ class Target:
 
     def _matches(self, out: torch.Tensor, args: tuple[torch.Tensor, ...]) -> bool:
         ref = self.reference(*args)
+        if self.exact:
+            return bool(
+                out.dtype == ref.dtype
+                and out.shape == ref.shape
+                and torch.equal(_bits(out), _bits(ref))
+            )
         return bool(torch.allclose(out.float(), ref.float(), rtol=self.rtol, atol=self.atol))
+
+    def first_failing_case(self, fn: Callable[..., torch.Tensor]) -> int | None:
+        """Return the index of the first input tuple from cases() that fn gets wrong, or None."""
+        cases = () if self.cases is None else self.cases()
+        return next((i for i, args in enumerate(cases) if not self._matches(fn(*args), args)), None)
 
     def run(
         self, fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None
     ) -> None:
         """Check fn, time it under protocol 3, print the JSON line and exit 0 if it matched.
 
-        fn is checked against the reference on its first call and on every timed call still
-        held at the end (one per input set); the exit code is 1 if any of them does not match.
+        fn is checked against the reference on its first call, on every input tuple from cases(),
+        and on every timed call still held at the end (one per input set); the exit code is 1 if
+        any of them does not match.
         The candidate's only job is to pass fn.
         """
         rotated_bytes = sum(
@@ -242,7 +272,8 @@ class Target:
         inputs = self.make_inputs(k)
 
         out = fn(*inputs[0])
-        ok = self._matches(out, inputs[0])
+        failed_case = self.first_failing_case(fn)
+        ok = self._matches(out, inputs[0]) and failed_case is None
         if self.derive is not None:  # what actually differs between sets after derive()
             rotated_bytes = sum(
                 _nbytes(a) for a, b in zip(inputs[0], inputs[1], strict=True) if a is not b
@@ -294,6 +325,11 @@ class Target:
             line["inputs"] = list(self.input_names)
         if self.flops is not None:
             line["flops"] = self.flops
+        if self.exact:
+            line["exact"] = True
+        if self.cases is not None:
+            line["cases"] = getattr(self.cases, "__name__", "cases")
+            line["cases_failed_at"] = failed_case
         line.update(extra or {})
         print(json.dumps(line))  # noqa: T201 -- the target's result is this JSON line
         sys.exit(0 if ok else 1)
