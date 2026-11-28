@@ -111,6 +111,17 @@ target, then rerun the full workload with the candidate in place.
    row whose config is unknown cannot be reproduced. Leave a short `results/<target>/log.md` (or the notes file you were given) with what
    you tried and why; if you cannot write files, your final message is that log.
 
+## On sm_12x (GB10, RTX 50)
+
+- Published GEMM examples are usually tuned for sm_100. Check the tile traversal order
+  (`GROUP_M` / swizzle) and the tile size against 99 KB of shared memory and the register file
+  first: on an nvfp4 GEMM 8192³ one such change took every tool from 5-48% to 93-105% of cuBLAS.
+- Check in SASS that the intended tensor-core instruction is used: `OMMA.SF…E2M1…UE4M3` for
+  nvfp4 and `QMMA` for fp8 on sm_12x, `UTCOMMA`/`UTCQMMA` on sm_100, `HGMMA` on sm_90. Without
+  it the kernel is emulated.
+- With Triton `dot_scaled`, the scale tensor's dtype selects the format: uint8 is read as e8m0,
+  so nvfp4 needs `float8_e4m3fn` scales.
+
 ## Things that look like speedups and are not
 
 - Timing without `torch.cuda.synchronize()` or without warmup.
