@@ -20,6 +20,7 @@ L2 held part of the working set.
 from __future__ import annotations
 
 import collections
+import itertools
 import json
 import math
 import sys
@@ -28,7 +29,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
 PROTOCOL = 3
 TIMING = "per-call CUDA events, steady-state rotation over K buffer pairs > 2x L2, no flush"
@@ -199,43 +200,38 @@ class Target:
         """Return the first rotated input, the one the JSON line reports as `shape`."""
         return self.rotate[0]
 
-    def make_inputs(self, k: int) -> list[tuple[torch.Tensor, ...]]:
-        """Return K input tuples in call order.
+    def input_sets(self) -> Iterator[tuple[torch.Tensor, ...]]:
+        """Yield input tuples in call order, one per set, for as many sets as are drawn.
 
-        Rotated inputs are fresh per set, the others shared. With derive, each set is passed
-        through derive() and the raw tensors are dropped.
+        Rotated inputs are fresh per set, the others shared. The sets come from their own
+        generator, so the first K are the same however many follow and whatever runs between
+        draws. With derive, each set is passed through derive() and the raw tensors are dropped.
         """
-        torch.manual_seed(self.seed)
-        rotated = {
-            n: [torch.randn(*self.shapes[n], device="cuda", dtype=self.dtype) for _ in range(k)]
-            for n in self.rotate
-        }
-        shared = {
-            n: torch.randn(*self.shapes[n], device="cuda", dtype=self.dtype)
-            for n in self.shapes
-            if n not in self.rotate
-        }
-        sets = [
-            tuple(rotated[n][i] if n in rotated else shared[n] for n in self.shapes)
-            for i in range(k)
-        ]
-        if self.derive is None:
-            return sets
-        derived = []
-        for i, s in enumerate(sets):
-            d = self.derive(dict(zip(self.shapes, s, strict=True)))
+        torch.manual_seed(self.seed)  # derive() and cases() may draw from the global generator
+        gen = torch.Generator(device="cuda").manual_seed(self.seed)
+
+        def randn(name: str) -> torch.Tensor:
+            return torch.randn(*self.shapes[name], device="cuda", dtype=self.dtype, generator=gen)
+
+        shared = {n: randn(n) for n in self.shapes if n not in self.rotate}
+        while True:
+            raw = {n: shared[n] if n in shared else randn(n) for n in self.shapes}
+            if self.derive is None:
+                yield tuple(raw.values())
+                continue
+            d = self.derive(raw)
+            del raw  # the raw rotated tensors can go once their derived forms exist
             if not isinstance(d, dict) or not d:
                 msg = "derive() must return a non-empty dict of tensors in call order"
                 raise TypeError(msg)
             self.input_names = list(d)
-            derived.append(tuple(d.values()))
-            sets[i] = ()  # the raw rotated tensor can go once its derived forms exist
-            for n in self.rotate:
-                rotated[n][i] = None
-        return derived
+            yield tuple(d.values())
 
-    def _matches(self, out: torch.Tensor, args: tuple[torch.Tensor, ...]) -> bool:
-        ref = self.reference(*args)
+    def make_inputs(self, k: int) -> list[tuple[torch.Tensor, ...]]:
+        """Return the first K input tuples of input_sets()."""
+        return list(itertools.islice(self.input_sets(), k))
+
+    def _matches(self, out: torch.Tensor, ref: torch.Tensor) -> bool:
         if self.exact:
             return bool(
                 out.dtype == ref.dtype
@@ -247,7 +243,14 @@ class Target:
     def first_failing_case(self, fn: Callable[..., torch.Tensor]) -> int | None:
         """Return the index of the first input tuple from cases() that fn gets wrong, or None."""
         cases = () if self.cases is None else self.cases()
-        return next((i for i, args in enumerate(cases) if not self._matches(fn(*args), args)), None)
+        return next(
+            (
+                i
+                for i, args in enumerate(cases)
+                if not self._matches(fn(*args), self.reference(*args))
+            ),
+            None,
+        )
 
     def run(
         self, fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None
@@ -269,27 +272,29 @@ class Target:
             2 * rotated_bytes if self.min_bytes is None else min(2 * rotated_bytes, self.min_bytes)
         )
         k = rotation_k(sizing)  # assume output ~ input until the first call tells
-        inputs = self.make_inputs(k)
+        sets = self.input_sets()
+        inputs = [next(sets), next(sets)]
 
         out = fn(*inputs[0])
         failed_case = self.first_failing_case(fn)
-        ok = self._matches(out, inputs[0]) and failed_case is None
+        ref0 = self.reference(*inputs[0])  # set 0's timed output is checked against it again
+        ok = self._matches(out, ref0) and failed_case is None
         if self.derive is not None:  # what actually differs between sets after derive()
             rotated_bytes = sum(
                 _nbytes(a) for a, b in zip(inputs[0], inputs[1], strict=True) if a is not b
             )
         pair_bytes = rotated_bytes + _nbytes(out)
         sizing = pair_bytes if self.min_bytes is None else min(pair_bytes, self.min_bytes)
-        k_needed = rotation_k(sizing)
-        if k_needed > k:
-            inputs = self.make_inputs(k_needed)
-            k = k_needed
+        k = max(k, rotation_k(sizing))
+        inputs += itertools.islice(sets, k - len(inputs))
         del out
 
         timed: list[torch.Tensor] = []
         ms = time_kernel(fn, inputs, iters=self.iters, outputs=timed)
         first = self.iters - len(timed)
-        ok = ok and all(self._matches(o, inputs[(first + j) % k]) for j, o in enumerate(timed))
+        for j, o in enumerate(timed):
+            i = (first + j) % k
+            ok = ok and self._matches(o, ref0 if i == 0 else self.reference(*inputs[i]))
         min_bytes = pair_bytes if self.min_bytes is None else self.min_bytes
         properties = torch.cuda.get_device_properties(torch.cuda.current_device())
         line = {
