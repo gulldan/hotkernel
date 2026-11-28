@@ -409,3 +409,29 @@ def test_python_or_error_treats_placeholder_as_unset(monkeypatch) -> None:
         py, err = srv._python_or_error()
         assert py is None and "HOTKERNEL_PYTHON is not set" in err["error"]
         assert "claude plugin configure" in err["error"]
+
+
+def test_nsys_memory_transfers(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from hotkernel.server import memory_transfers
+
+    path = tmp_path / "copy #1.sqlite"
+    assert "error" in memory_transfers(str(path)) and not path.exists()
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE TARGET_INFO_SESSION_START_TIME(start INTEGER);
+            CREATE TABLE ENUM_CUDA_MEMCPY_OPER(id INTEGER, label TEXT);
+            INSERT INTO ENUM_CUDA_MEMCPY_OPER VALUES(2, 'Device-to-Host');
+        """)
+        assert memory_transfers(str(path))["copies"] == []
+        db.executescript("""
+            CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(deviceId, copyKind, bytes, start, end);
+            INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES
+                (0, 2, 128, 0, 800000), (0, 2, 256, 100000, 400000), (1, 2, 128, 0, 100000);
+        """)
+    copies = memory_transfers(str(path))["copies"]
+    assert copies[0] == {"device_id": 0, "kind": 2, "direction": "Device-to-Host",
+                         "events": 2, "bytes": 384, "sum_duration_ms": 1.1}
+    assert copies[1]["device_id"] == 1 and copies[1]["events"] == 1

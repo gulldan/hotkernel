@@ -92,6 +92,10 @@ The report gives p50 and p95 inference and GPU compute times. Layer shares use t
 the profiled layer times. You can reopen both exports from `results/profiles` on a CPU
 machine. The MCP tool is `profile_tensorrt`.
 
+An Nsight Systems capture from `profile` also reports CUDA memory copies by GPU and
+direction, with event counts, bytes and summed durations. Read the same measurements
+from an existing export with `hotkernel transfers capture.sqlite`.
+
 ## Compare kernels from Hugging Face
 
 `compare_hub` tries the supported kernels from Hugging Face in the same benchmark as your
@@ -147,6 +151,7 @@ Every row on [LEADERBOARD.md](./LEADERBOARD.md) was written by `record()`, inclu
 | `roofline` | ridge point for this card; memory- or compute-bound verdict and attainable time for a kernel given flops and bytes, against the spec sheet or the measured bandwidth | nothing |
 | `torch_trace` | top CUDA kernels of a script by device time, via `torch.profiler` | your torch |
 | `profile` | run a command under Nsight Systems or Nsight Compute, parsed | `nsys` / `ncu` |
+| `memory_transfers` | read CUDA copy volumes and durations from an Nsight Systems SQLite export | nothing |
 | `top_kernels` | the n heaviest kernels from a saved report, with ncu throughput and occupancy | nothing |
 | `disasm` | PTX or SASS of a cubin, or of the latest Triton-cache kernel by name | `cuobjdump` |
 | `bench` | run a script n times, collect its `{"ms": …, "ok": …}` line, return mean/std/min | your torch |

@@ -10,6 +10,7 @@ can read them instead of crashing):
   analyze_model measure a prepared model, profile hotspots, and optionally try torch.compile
   profile_tensorrt measure an engine with trtexec or read its timing and layer exports
   profile       run a command under Nsight Systems or Nsight Compute, return a parsed report
+  memory_transfers read CUDA copy volumes and times from a saved Nsight Systems SQLite export
   top_kernels   read a saved profile report and return the n heaviest kernels
   disasm        PTX/SASS for a cubin/ptx file or a Triton-cache kernel via cuobjdump/nvdisasm
   verify        baseline vs candidate, interleaved, n runs each: speedup + verdict
@@ -401,8 +402,9 @@ def profile(cmd: list[str], tool: str = "nsys", out_dir: str = "results/profiles
         cmd = [_python(), *cmd[1:]]  # the interpreter that has the user's torch, not PATH's
     base = Path(cwd) if cwd else Path.cwd()
     out = Path(out_dir) if Path(out_dir).is_absolute() else base / out_dir
+    out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(6).hex()
     if tool == "nsys":
         exe = _which_or_error("nsys")
         if isinstance(exe, dict):
@@ -431,6 +433,7 @@ def profile(cmd: list[str], tool: str = "nsys", out_dir: str = "results/profiles
                 "profile_wall_s": r["wall_s"], "top": parsed.get("kernels"),
                 "n_kernels_total": parsed.get("n_kernels_total"),
                 "total_gpu_time_ns": parsed.get("total_gpu_time_ns"),
+                "memory_transfers": memory_transfers(rep + ".sqlite"),
                 "note": "kernel times include the whole script (setup, reference, correctness "
                         "check, warmup) and the target ran with HOTKERNEL_NO_FLUSH=1, so per-call "
                         "durations are warm-L2 numbers, shorter than bench()/verify() which flush "
@@ -636,6 +639,39 @@ def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict:
     if tool == "ncu":
         return _top_kernels_ncu(p, n)
     return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}
+
+
+@_tool
+def memory_transfers(sqlite_file: str) -> dict:
+    """Group CUDA memcpy events in an Nsight Systems SQLite export by GPU and direction.
+
+    Total copy time sums individual event durations, including any overlap.
+    """
+    import sqlite3
+    from contextlib import closing
+
+    path = Path(_local_path(sqlite_file)).expanduser().resolve()
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "CUPTI_ACTIVITY_KIND_MEMCPY" not in tables:
+                if "TARGET_INFO_SESSION_START_TIME" in tables:
+                    return {"sqlite_file": str(path), "copies": []}
+                return {"error": "Expected an Nsight Systems SQLite export", "sqlite_file": str(path)}
+            labels = {}
+            if "ENUM_CUDA_MEMCPY_OPER" in tables:
+                labels = dict(db.execute("SELECT id, label FROM ENUM_CUDA_MEMCPY_OPER"))
+            rows = db.execute("""
+                SELECT deviceId, copyKind, count(*), sum(bytes), sum(end - start)
+                FROM CUPTI_ACTIVITY_KIND_MEMCPY
+                GROUP BY deviceId, copyKind ORDER BY sum(bytes) DESC, deviceId, copyKind
+            """)
+            copies = [{"device_id": dev, "kind": kind, "direction": labels.get(kind),
+                       "events": count, "bytes": size, "sum_duration_ms": round(ns / 1e6, 6)}
+                      for dev, kind, count, size, ns in rows]
+    except (OSError, sqlite3.Error) as error:
+        return {"error": str(error), "sqlite_file": str(path)}
+    return {"sqlite_file": str(path), "copies": copies}
 
 
 @_tool
@@ -1290,6 +1326,15 @@ def main() -> None:
         result = profile_tensorrt(**vars(parser.parse_args(argv[1:])))
         print(json.dumps(result, indent=2))
         sys.exit(int("error" in result))
+    if argv and argv[0] == "transfers":
+        import argparse
+
+        parser = argparse.ArgumentParser(prog="hotkernel transfers",
+                                         description="Read CUDA copy volumes and times by direction.")
+        parser.add_argument("sqlite_file", help="Nsight Systems SQLite export")
+        result = memory_transfers(parser.parse_args(argv[1:]).sqlite_file)
+        print(json.dumps(result, indent=2))
+        sys.exit(int("error" in result))
     if argv and argv[0] in ("--version", "-V"):
         print(f"hotkernel {__version__}")
         return
@@ -1299,6 +1344,7 @@ def main() -> None:
               "       hotkernel hub ...    compare ready Hub kernels (see hotkernel hub -h)\n"
               "       hotkernel analyze ... profile a PyTorch model (see hotkernel analyze -h)\n"
               "       hotkernel tensorrt ... profile a TensorRT engine or read saved timings\n"
+              "       hotkernel transfers ... read CUDA memory transfers from an Nsight SQLite export\n"
               "       hotkernel --version")
         return
     _mcp_server().run()
