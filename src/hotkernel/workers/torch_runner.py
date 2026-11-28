@@ -37,7 +37,8 @@ _RUNTIME_ROWS = (
     "cudaFree",
     "Activity Buffer Request",
 )
-_COPY_SHAPE = (4096, 8192)
+# 256 MiB of bf16 per tensor: at 64 MiB the per-call timer overhead hid 7% of a 4090's read rate.
+_STREAM_SHAPE = (16384, 8192)
 _GEMM_N = 8192
 _FP64_N = 2048  # FP64 is a small fraction of FP32 on most parts; 8192^3 can take minutes
 _CALIBRATION_ITERS = 50
@@ -389,23 +390,58 @@ def _gemm(time_kernel: Callable[..., float], name: str) -> dict[str, Any]:
     return result
 
 
+def _stream(
+    timer: dict[str, Any], kernel: str, fn: Callable[..., torch.Tensor], reads: int, writes: int
+) -> dict[str, Any]:
+    """Time one streaming kernel on K sets of its bf16 inputs, K > 2 x L2 / bytes per call."""
+    per_call = (reads + writes) * 2 * math.prod(_STREAM_SHAPE)
+    k = timer["rotation_k"](per_call)
+    inputs = [
+        tuple(
+            torch.randn(*_STREAM_SHAPE, device="cuda", dtype=torch.bfloat16) for _ in range(reads)
+        )
+        for _ in range(k)
+    ]
+    # The fastest of three: another process on the GPU can only slow a call down.
+    ms = min(timer["time_kernel"](fn, inputs, iters=_CALIBRATION_ITERS) for _ in range(3))
+    return {
+        "kernel": kernel,
+        "bytes": per_call,
+        "rotation_k": k,
+        "ms": round(ms, 5),
+        "gbs": round(per_call / ms / 1e6, 1),
+    }
+
+
+# Access type: the kernel's name, the kernel, and how many bf16 tensors it reads and writes.
+_STREAMS: dict[str, tuple[str, Callable[..., torch.Tensor], int, int]] = {
+    "read": ("torch.sum", torch.sum, 1, 0),
+    "write": (
+        "torch.full",
+        lambda: torch.full(_STREAM_SHAPE, 1.0, device="cuda", dtype=torch.bfloat16),
+        0,
+        1,
+    ),
+    "copy": ("bitwise_not of the int16 view", lambda x: x.view(torch.int16).bitwise_not(), 1, 1),
+}
+
+
 def _calibrate(contract: str) -> dict[str, Any]:
     """Measure what this card reaches under the contract's timer.
 
-    Bandwidth: a device memcpy rotated over buffers larger than twice the L2. Throughput: one
-    square GEMM per type torch can run here, FP32 with TF32 off, block-scaled formats through
-    F.scaled_mm; every type with a lower precision than fp32 is checked against the fp32
-    product of its exact input values.
+    Bandwidth: a read-only, a write-only and a copy kernel on the SMs, each rotated like a
+    target's call over K sets larger than twice the L2 (the write's K + 1 output blocks rotate).
+    The copy engine (torch.clone) is not timed: a kernel under test runs on the SMs, and at this
+    size the two copies agree within 1% on a 4090 and a GB10. Throughput: one square GEMM per
+    type torch can run here, FP32 with TF32 off, block-scaled formats through F.scaled_mm; every
+    type with a lower precision than fp32 is checked against the fp32 product of its exact
+    input values.
     """
     timer = runpy.run_path(contract)
     time_kernel = timer["time_kernel"]
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
-    copy_bytes = 2 * math.prod(_COPY_SHAPE) * 2
-    k = timer["rotation_k"](copy_bytes)
     torch.manual_seed(0)
-    xs = [(torch.randn(*_COPY_SHAPE, device="cuda", dtype=torch.bfloat16),) for _ in range(k)]
-    copy_ms = time_kernel(torch.clone, xs, iters=_CALIBRATION_ITERS)
-    del xs
+    bandwidth = {access: _stream(timer, *row) for access, row in _STREAMS.items()}
     gemm: dict[str, object] = {"shape": [_GEMM_N] * 3, "iters": _CALIBRATION_ITERS}
     report = {
         "gpu": properties.name,
@@ -413,15 +449,8 @@ def _calibrate(contract: str) -> dict[str, Any]:
         "capability": [properties.major, properties.minor],
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
-        "mem_gbs": round(copy_bytes / copy_ms / 1e6, 1),
-        "copy": {
-            "kernel": "torch.clone (device memcpy)",
-            "shape": list(_COPY_SHAPE),
-            "dtype": "bf16",
-            "bytes": copy_bytes,
-            "rotation_k": k,
-            "ms": round(copy_ms, 5),
-        },
+        **{f"{name}_gbs": row["gbs"] for name, row in bandwidth.items()},
+        "bandwidth": {"shape": list(_STREAM_SHAPE), "dtype": "bf16", **bandwidth},
         "gemm": gemm,
     }
     for name in _GEMMS:

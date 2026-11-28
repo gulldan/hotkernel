@@ -5,7 +5,7 @@ can read them instead of crashing):
 
   gpu_info      card, driver, memory, power limit, SM count, derived peaks, tile limits (smem/regs)
   roofline      ridge point for this card; optionally where a kernel sits given flops/bytes
-  calibrate     measure copy bandwidth and GEMM TFLOPS on this card and cache them for roofline
+  calibrate     measure read/write/copy bandwidth and GEMM TFLOPS on this card, cache for roofline
   bench         run a script n times, collect the JSON timing line it prints, return mean/std/min
   torch_trace   run a script under torch.profiler, return the top CUDA kernels by GPU time
   analyze_model measure a prepared model, profile hotspots, and optionally try torch.compile

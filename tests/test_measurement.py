@@ -12,10 +12,10 @@ from typing import Any
 import pytest
 
 from hotkernel import __version__
-from hotkernel.device import info
+from hotkernel.device import calibration, info
 from hotkernel.measurement.leaderboard import record
 from hotkernel.measurement.timing import bench, verify
-from hotkernel.measurement.verdict import decide
+from hotkernel.measurement.verdict import bandwidth, decide
 from hotkernel.runtime import parsing, process
 
 B = [0.330, 0.325, 0.328, 0.331, 0.327, 0.329, 0.326]  # baseline-like samples, ms
@@ -167,7 +167,75 @@ def test_tflops_follow_the_targets_flops_into_the_record(
     assert "tflops" not in bench(_contract_script(tmp_path / "plain.py"), n=2, warmup=0)
     r = record("nvfp4_gemm", v, who="tester", cwd=str(tmp_path))
     assert json.loads(Path(r["log"]).read_text())["verify"]["candidate"]["tflops"] == 367.73
-    assert " | 3.1000 (2) | 2.9900 (2) | 354.7 / 367.7 | 1.04x | " in r["row"]
+    assert " | 3.1000 (2) | 2.9900 (2) | 354.7 / 367.7 |  | 1.04x | " in r["row"]
+
+
+def test_effective_bandwidth_and_its_share_of_the_measured_rate() -> None:
+    assert bandwidth(3e6, 0.005, 750.0) == {"effective_gbs": 600.0, "share_of_measured_gbs": 0.8}
+    assert bandwidth(3e6, 0.005, None) == {"effective_gbs": 600.0}
+    assert bandwidth(None, 0.005, 750.0) == {}
+
+
+def _reading(sw_power_cap: float) -> dict[str, Any]:
+    return {
+        "uuid": "GPU-1",
+        "gpu": "GPU",
+        "driver": "1",
+        "power_limit_w": 100.0,
+        "sm_clock_mhz": 2000.0,
+        "power_w": 100.0,
+        "temperature_c": 50.0,
+        "persistence_mode": "Enabled",
+        "reasons": [],
+        "counters_us": dict.fromkeys(info._COUNTERS, 0.0) | {"sw_power_cap": sw_power_cap},
+        "processes": [],
+    }
+
+
+def test_bench_and_verify_report_bandwidth_and_gpu_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    calls: list[int] = []
+
+    def readings() -> list[dict[str, Any]]:
+        calls.append(1)
+        return [_reading(0.0 if len(calls) % 2 else 5e5)]  # before, then after, each tool call
+
+    rates = {"read_gbs": 1000.0, "write_gbs": 500.0, "copy_gbs": 800.0}
+    monkeypatch.setattr(info, "gpu_readings", readings)
+    monkeypatch.setattr(
+        calibration, "cached_calibration", lambda row: (rates, tmp_path) if row else (None, None)
+    )
+    split = {"min_bytes": 3_000_000, "read_bytes": 2_000_000, "write_bytes": 1_000_000}
+    base, cand = (
+        _contract_script(
+            tmp_path / f"{name}.py",
+            ms=ms,
+            gpu_uuid="1",
+            min_bytes=3_000_000,
+            read_bytes=2_000_000,
+            write_bytes=1_000_000,
+        )
+        for name, ms in (("base", 0.01), ("cand", 0.005))
+    )
+    b = bench(base, n=2, warmup=0)
+    assert (b["effective_gbs"], b["measured_gbs"], b["share_of_measured_gbs"]) == (
+        300.0,
+        750.0,
+        0.4,
+    )
+    assert b["roofline_inputs"] == split
+    assert b["gpu_state"]["counter_growth_us"] == {"sw_power_cap": 500000}
+    v = verify(cand, base, n=2, warmup=0)
+    assert v["candidate"]["effective_gbs"] == 600.0
+    assert v["candidate"]["share_of_measured_gbs"] == 0.8
+    assert v["gpu_state"]["throttled"] is False
+    r = record("copy", v, who="tester", cwd=str(tmp_path))
+    assert " | 0.0100 (2) | 0.0050 (2) |  | 300 / 600 (80%) | 2.00x | " in r["row"]
+    assert json.loads(Path(r["log"]).read_text())["verify"]["gpu_state"] == v["gpu_state"]
+    copy_only = _contract_script(tmp_path / "copy.py", ms=0.01, gpu_uuid="1", min_bytes=3_000_000)
+    assert bench(copy_only, n=2, warmup=0)["measured_gbs"] == 800.0
 
 
 def _lock_is_free(lock: Path) -> bool:
@@ -258,7 +326,7 @@ def test_record_writes_log_and_regenerates_board(  # noqa: PLR0915 -- one scenar
     board = (tmp_path / "LEADERBOARD.md").read_text()
     assert board.startswith("# Leaderboard")
     assert (
-        "| rmsnorm | NVIDIA GeForce RTX 5090 | 575 W | 0.3281 (7) | 0.1097 (7) |  | 2.99x | "
+        "| rmsnorm | NVIDIA GeForce RTX 5090 | 575 W | 0.3281 (7) | 0.1097 (7) |  |  | 2.99x | "
         "fused / one pass ([log](results/rmsnorm/" in board
     )
     assert out["rows"] == 1

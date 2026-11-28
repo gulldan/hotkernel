@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any
 
-from hotkernel.device import arch, driver
+from hotkernel.device import arch, calibration, driver
 
 if TYPE_CHECKING:
     from hotkernel.device.specs import GpuSpec
@@ -42,8 +42,14 @@ def _floors(
     return out
 
 
-def _check(
-    spec: GpuSpec | None, sm: str | None, dtype: str, flops: float | None, bytes_: float | None
+def _check(  # noqa: PLR0913 -- estimate() hands over the work and its traffic split
+    spec: GpuSpec | None,
+    sm: str | None,
+    dtype: str,
+    flops: float | None,
+    bytes_: float | None,
+    *,
+    split: tuple[float | None, float | None],
 ) -> None:
     if dtype not in arch.BITS:
         msg = f"unknown roofline dtype: {dtype}; use one of {', '.join(arch.BITS)}"
@@ -56,6 +62,20 @@ def _check(
         raise ValueError(msg)
     if bytes_ is not None and (not math.isfinite(bytes_) or bytes_ <= 0):
         msg = "bytes must be finite and positive"
+        raise ValueError(msg)
+    if split == (None, None):
+        return
+    read, write = split
+    if (
+        read is None
+        or write is None
+        or not all(math.isfinite(b) and b >= 0 for b in (read, write))
+        or read + write <= 0
+    ):
+        msg = "pass both read_bytes and write_bytes: finite, nonnegative, not both zero"
+        raise ValueError(msg)
+    if bytes_ is not None and not math.isclose(read + write, bytes_):
+        msg = f"read_bytes + write_bytes = {read + write:g}, but bytes = {bytes_:g}"
         raise ValueError(msg)
 
 
@@ -110,6 +130,8 @@ def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name ea
     mem_gbs: float | None = None,
     derived: dict[str, Any] | None = None,
     measured: dict[str, Any] | None = None,
+    read_bytes: float | None = None,
+    write_bytes: float | None = None,
 ) -> dict[str, Any]:
     """Return the ridge point and, if flops/bytes are given, where a kernel sits.
 
@@ -117,18 +139,22 @@ def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name ea
     above it compute bound. attainable = min(peak_compute, AI * bandwidth). Each rate comes
     from the first source that has it, and `sources` names it: peak_tflops / mem_gbs passed
     by hand (manual), the spec sheet when the card is in SPECS (spec), then derived_peaks()
-    (derived: bandwidth and FP32 only). measured is a calibrate() result, what a streaming
-    copy and a large library (cuBLAS) GEMM reach on this device under the repo's timer;
-    measured_mem_gbs (manual) overrides its bandwidth. GDDR parts stream at 80-90% of the spec
-    sheet, so the *_measured times are the realistic reference to get within 10% of. They are
-    measured reference ceilings, not hard floors: a read-heavy kernel can stream faster than a
-    copy, and a tuned kernel can beat the library GEMM.
+    (derived: bandwidth and FP32 only). measured is a calibrate() result, what read-only,
+    write-only and copy kernels on the SMs and a large library (cuBLAS) GEMM reach on this
+    device under the repo's timer. With read_bytes and write_bytes (they sum to bytes, which
+    may then be left out) the measured traffic time is read_bytes / read_gbs + write_bytes /
+    write_gbs, else bytes / copy_gbs; measured_mem_gbs (manual) overrides both. GDDR parts
+    stream at 80-90% of the spec sheet, so the *_measured times are the realistic reference to
+    get within 10% of. They are measured references, not hard floors: a tuned kernel can beat
+    the library GEMM, and with bytes alone a read-heavy kernel can stream faster than a copy.
 
     When the SM is in TENSOR_TYPES, `precisions` repeats the floors for fp32 and every type
     its tensor cores take, as if the same work ran in that type: what a lower precision could
     win, before anyone checks whether the result still passes.
     """
-    _check(spec, sm, dtype, flops, bytes_)
+    _check(spec, sm, dtype, flops, bytes_, split=(read_bytes, write_bytes))
+    if bytes_ is None and read_bytes is not None and write_bytes is not None:
+        bytes_ = read_bytes + write_bytes
     derived, measured = derived or {}, measured or {}
     options = {
         "peak_tflops": (
@@ -142,7 +168,10 @@ def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name ea
             ("derived", derived.get("mem_gbs")),
         ),
         "peak_tflops_measured": (("measured", measured.get(f"{dtype}_tflops")),),
-        "mem_gbs_measured": (("manual", measured_mem_gbs), ("measured", measured.get("mem_gbs"))),
+        "mem_gbs_measured": (
+            ("manual", measured_mem_gbs),
+            ("measured", calibration.reference_gbs(measured, read_bytes, write_bytes)),
+        ),
     }
     rates: dict[str, float | None] = {}
     sources: dict[str, str | None] = {}
@@ -175,7 +204,13 @@ def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name ea
     if driver.nonzero(peak_m) or driver.nonzero(mem_m):
         sources["peak_tflops_measured"] = sources["peak_tflops_measured"] or sources["peak_tflops"]
         sources["mem_gbs_measured"] = sources["mem_gbs_measured"] or sources["mem_gbs"]
-        out.update({"peak_tflops_measured": peak_m or peak, "mem_gbs_measured": mem_m or mem})
+        shown = mem_m or mem
+        out.update(
+            {
+                "peak_tflops_measured": peak_m or peak,
+                "mem_gbs_measured": None if shown is None else round(shown, 1),
+            }
+        )
         out.update(
             {
                 f"{k}_measured": v
@@ -183,10 +218,12 @@ def estimate(  # noqa: PLR0913 -- every rate has its own source; callers name ea
             }
         )
         out["measured_note"] = (
-            "*_measured: the time at the rates a streaming copy and a large library GEMM "
-            "reach under the repo's timer. A measured reference to get within 10% of, not a "
-            "hard floor: a read-heavy kernel can stream faster than a copy, and a tuned kernel "
-            "can beat the library GEMM"
+            "*_measured: the time at the rates calibrate() measured under the repo's timer: "
+            "read_bytes at the read rate plus write_bytes at the write rate when both are "
+            "given, else all bytes at the copy rate (or measured_mem_gbs), and a large library "
+            "GEMM. A measured reference to get within 10% of, not a hard floor: a tuned kernel "
+            "can beat the library GEMM, and with bytes alone a read-heavy kernel can stream "
+            "faster than a copy"
         )
     else:
         del sources["peak_tflops_measured"], sources["mem_gbs_measured"]

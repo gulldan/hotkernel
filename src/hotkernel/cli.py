@@ -167,7 +167,7 @@ def main() -> None:
     cal = command(
         "calibrate",
         calibrate,
-        "Measure copy bandwidth and GEMM TFLOPS on this GPU and cache them for roofline.",
+        "Measure read, write and copy bandwidth and GEMM TFLOPS on this GPU and cache them.",
     )
     cal.add_argument("--force", action="store_true", help="Measure again despite a cached result.")
     options = vars(parser.parse_args(argv))

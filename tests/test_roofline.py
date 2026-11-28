@@ -19,7 +19,9 @@ RMSNORM: dict[str, Any] = {"flops": 134217728, "bytes": 134217728}
 # What calibrate()'s worker measured on a GB10, torch 2.15.0+cu132, without the detail rows
 # and the UUID.
 GB10_CALIBRATION: dict[str, Any] = {
-    "mem_gbs": 217.4,
+    "read_gbs": 235.9,
+    "write_gbs": 198.1,
+    "copy_gbs": 222.8,
     "gemm": {
         "nvfp4": {"ms": 3.11787, "tflops": 352.6, "rel_err": 0.0017},
         "mxfp4": {
@@ -93,7 +95,7 @@ def test_precisions_scale_traffic_by_bits_and_block_scales() -> None:
 
 
 def test_precisions_take_manual_then_measured_then_spec() -> None:
-    measured = {"mem_gbs": 900.0, "bf16_tflops": 160.0, "fp8_tflops": 320.0}
+    measured = {"copy_gbs": 900.0, "bf16_tflops": 160.0, "fp8_tflops": 320.0}
     r = floors.estimate(
         specs.lookup("rtx4090"), 1e12, 1e8, "fp8", peak_tflops=300, measured=measured
     )
@@ -148,7 +150,7 @@ def test_calibrate_caches_and_feeds_roofline(monkeypatch: pytest.MonkeyPatch, gb
 
     def worker(mode: str, script: str, *_: object, **__: object) -> dict[str, Any]:
         runs.append((mode, Path(script).name))
-        return {"uuid": gb10, "mem_gbs": 240.0, "bf16_tflops": 90.0, "fp32_tflops": 28.0}
+        return {"uuid": gb10, "copy_gbs": 240.0, "bf16_tflops": 90.0, "fp32_tflops": 28.0}
 
     monkeypatch.setattr(interpreter, "run_torch_worker", worker)
     first = calibration.calibrate()
@@ -186,14 +188,14 @@ def test_calibrated_types_feed_roofline_precisions(
     monkeypatch.setattr(interpreter, "run_torch_worker", worker)
     path = Path(calibration.calibrate()["calibration_file"])
     precisions = roofline(**RMSNORM)["precisions"]
-    assert (precisions["mem_gbs"], precisions["mem_source"]) == (217.4, "measured")
+    assert (precisions["mem_gbs"], precisions["mem_source"]) == (222.8, "measured")
     rows = precisions["types"]
     assert "fp64" not in rows
     assert (rows["nvfp4"]["peak_tflops"], rows["nvfp4"]["source"]) == (352.6, "measured")
     assert (rows["fp32"]["peak_tflops"], rows["fp32"]["source"]) == (19.2, "measured")
     assert (rows["mxfp4"]["peak_tflops"], rows["mxfp4"]["source"]) == (None, None)
     assert rows["mxfp4"]["memory_floor_ms"] == pytest.approx(
-        134217728 * 4.25 / 16 / 217.4e6, abs=1e-5
+        134217728 * 4.25 / 16 / 222.8e6, abs=1e-5
     )
     assert (
         rows["nvfp4"]["attainable_ms"]
@@ -204,5 +206,42 @@ def test_calibrated_types_feed_roofline_precisions(
     old = json.loads(path.read_text())
     del old["format"], old["nvfp4_tflops"]
     path.write_text(json.dumps(old))
+    assert "mem_gbs_measured" not in roofline(**RMSNORM)  # an older format is no calibration
     assert (calibration.calibrate()["cached"], len(runs)) == (False, 2)
     assert (calibration.calibrate()["cached"], len(runs)) == (True, 2)
+
+
+def test_measured_reference_takes_reads_and_writes_at_their_own_rates(
+    monkeypatch: pytest.MonkeyPatch, gb10: str
+) -> None:
+    monkeypatch.setattr(
+        interpreter, "run_torch_worker", lambda *_, **__: {**GB10_CALIBRATION, "uuid": gb10}
+    )
+    calibration.calibrate()
+    reads, writes = 100_663_296, 33_554_432  # a call that reads three times what it writes
+    reference_ms = (reads / 235.9 + writes / 198.1) / 1e6
+    split = roofline(flops=RMSNORM["flops"], read_bytes=reads, write_bytes=writes)
+    assert split["memory_floor_ms_measured"] == pytest.approx(reference_ms, abs=1e-5)
+    assert split["mem_gbs_measured"] == round((reads + writes) / reference_ms / 1e6, 1)
+    both = roofline(**RMSNORM, read_bytes=reads, write_bytes=writes)
+    assert both["attainable_ms_measured"] == split["attainable_ms_measured"]
+    copy = roofline(**RMSNORM)
+    assert copy["memory_floor_ms_measured"] == pytest.approx(RMSNORM["bytes"] / 222.8e6, abs=1e-5)
+    for wrong in ({"read_bytes": reads}, {"read_bytes": reads, "write_bytes": -1}):
+        assert "error" in roofline(**RMSNORM, **wrong)
+    assert "error" in roofline(**RMSNORM, read_bytes=reads, write_bytes=0)  # sums to 3/4 of bytes
+    assert (
+        roofline(**RMSNORM, measured_mem_gbs=200, read_bytes=reads, write_bytes=writes)[
+            "mem_gbs_measured"
+        ]
+        == 200
+    )
+
+
+def test_reference_rate_falls_back_to_the_copy() -> None:
+    rates = {"read_gbs": 1000.0, "write_gbs": 500.0, "copy_gbs": 800.0}
+    assert calibration.reference_gbs(rates, 2e6, 1e6) == 750.0
+    assert calibration.reference_gbs(rates, 2e6, 0) == 1000.0
+    assert calibration.reference_gbs(rates) == 800.0
+    assert calibration.reference_gbs({"copy_gbs": 800.0}, 2e6, 1e6) == 800.0
+    assert calibration.reference_gbs({}, 2e6, 1e6) is None
