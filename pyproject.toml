@@ -66,7 +66,7 @@ ignore = [
 ]
 # Triton reads JIT kernel argument annotations, so kernel arguments stay bare.
 "examples/rmsnorm_candidate.py" = ["ANN001", "ANN201", "ANN202"]
-"src/hotkernel/templates/**" = ["INP001"]  # data copied next to targets, never imported
+"src/hotkernel/targets/templates/**" = ["INP001"]  # data copied next to targets, never imported
 "src/hotkernel/workers/**" = ["INP001"]  # run by path in the user's interpreter, never imported
 "scripts/**" = [
   "INP001",        # standalone scripts run from their own directory, not a package

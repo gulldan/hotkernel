@@ -42,18 +42,21 @@ import statistics
 import sys
 import tempfile
 import time
-from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
-from hotkernel import __version__, gpus, newtarget
+from hotkernel import __version__, gpus
 from hotkernel.runtime import interpreter, parsing, process, toolchain
+from hotkernel.targets import scaffold
+from hotkernel.targets.scaffold import new_target
 
 from .hub import HUB_KERNELS, candidate_script, compare_traces
 from .trt_profile import summarize
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mcp.server.mcpserver import MCPServer
 
 _INSTRUCTIONS = (
@@ -68,13 +71,6 @@ _INSTRUCTIONS = (
     "For a TensorRT engine, use profile_tensorrt for latency and layer timings. "
     "For supported operations, compare_hub tries ready Hugging Face kernels first."
 )
-_ToolFunc = TypeVar("_ToolFunc", bound=Callable[..., dict[str, Any]])
-_TOOLS: list[Callable[..., dict[str, Any]]] = []
-
-
-def _tool(func: _ToolFunc) -> _ToolFunc:
-    _TOOLS.append(func)
-    return func
 
 
 @functools.cache
@@ -100,7 +96,6 @@ _MIN_RUNS = 2  # timed runs a sample std needs
 # --------------------------------------------------------------------------- tools
 
 
-@_tool
 def gpu_info() -> dict[str, Any]:
     """Identify the GPU(s) in this machine via nvidia-smi and the CUDA driver.
 
@@ -203,7 +198,6 @@ def _cached_calibration(row: dict[str, Any] | None) -> tuple[dict[str, Any] | No
     return json.loads(path.read_text()), path
 
 
-@_tool
 def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     gpu: str = "",
     flops: float | None = None,
@@ -266,7 +260,6 @@ def roofline(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     return out
 
 
-@_tool
 def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- each early return is an error
     """Measure what this card reaches under the repo's timer and cache it for roofline().
 
@@ -292,7 +285,12 @@ def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- eac
     if cached.get("format") == _CALIBRATION_FORMAT:
         return {**cached, "cached": True, "calibration_file": str(path)}
     result = interpreter.run_torch_worker(
-        "calibrate", str(_CONTRACT), 0, args=None, cwd=None, timeout=process.DEFAULT_TIMEOUT
+        "calibrate",
+        str(scaffold.CONTRACT_TEMPLATE),
+        0,
+        args=None,
+        cwd=None,
+        timeout=process.DEFAULT_TIMEOUT,
     )
     if "error" in result:
         return result
@@ -307,7 +305,6 @@ def calibrate(*, force: bool = False) -> dict[str, Any]:  # noqa: PLR0911 -- eac
     return {**result, "cached": False, "calibration_file": str(path)}
 
 
-@_tool
 def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     script: str,
     *,
@@ -352,16 +349,12 @@ def bench(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     }
 
 
-_CONTRACT = Path(__file__).resolve().with_name("templates") / "contract.py"
-
-
 def _shorten_profile_names(trace: dict[str, Any]) -> None:
     for entry in trace.get("kernels", []):
         entry["short_name"] = _short_kernel_name(entry["name"])
         entry["name"] = entry["name"][:160]
 
 
-@_tool
 def torch_trace(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     script: str,
     *,
@@ -392,7 +385,6 @@ def torch_trace(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     return out
 
 
-@_tool
 def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, one per profiler
     cmd: list[str],
     *,
@@ -767,7 +759,6 @@ def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
     }
 
 
-@_tool
 def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict[str, Any]:
     """Read a saved profile CSV (from profile()) and return the n heaviest kernels.
 
@@ -785,7 +776,6 @@ def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict[str, 
     return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}
 
 
-@_tool
 def memory_transfers(sqlite_file: str) -> dict[str, Any]:
     """Group CUDA memcpy events in an Nsight Systems SQLite export by GPU and direction.
 
@@ -828,7 +818,6 @@ def memory_transfers(sqlite_file: str) -> dict[str, Any]:
     return {"sqlite_file": str(path), "copies": copies}
 
 
-@_tool
 def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns are its errors
     engine: str = "",
     shapes: str = "",
@@ -897,7 +886,6 @@ def profile_tensorrt(  # noqa: C901, PLR0911, PLR0913 -- one tool flow; returns 
         return {**capture, "error": str(error)}
 
 
-@_tool
 def disasm(
     target: str, level: str = "sass", kernel: str = "", max_lines: int = 1500
 ) -> dict[str, Any]:
@@ -1099,7 +1087,6 @@ def _decide(
     return out
 
 
-@_tool
 def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     candidate: str,
     baseline: str,
@@ -1221,7 +1208,6 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     return out
 
 
-@_tool
 def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is an error
     baseline: str,
     *,
@@ -1384,7 +1370,6 @@ def _model_hub_candidates(aten_ops: set[str]) -> list[dict[str, Any]]:
     ]
 
 
-@_tool
 def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     script: str,
     *,
@@ -1562,7 +1547,6 @@ def _rebuild_leaderboard(base: Path) -> dict[str, Any]:
     return {"rows": len(current), "superseded_rows": len(superseded)}
 
 
-@_tool
 def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert advice
     target: str,
     verify_result: dict[str, Any] | str,
@@ -1689,76 +1673,30 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
     }
 
 
-@_tool
-def new_target(  # noqa: PLR0913 -- each parameter is an MCP tool argument
-    target: str,
-    from_: str,
-    shape: str,
-    *,
-    dtype: str = "bf16",
-    extra: list[str] | None = None,
-    rotate: list[str] | None = None,
-    out_dir: str = ".",
-    flops: int | None = None,
-    iters: int = 50,
-    seed: int = 0,
-    rtol: float | None = None,
-    atol: float | None = None,
-    force: bool = False,
-    reference: str | None = None,
-    derive: str | None = None,
-    inputs: list[str] | str | None = None,
-    min_bytes: int | None = None,
-    exact: bool = False,
-) -> dict[str, Any]:
-    """Scaffold a target from the user's own PyTorch function so the loop can run on it.
-
-    Writes <out_dir>/<target>_baseline.py (the function as the baseline plus the Target
-    definition: inputs, seed, fp32 reference, dtype-default tolerances, rotation, timer),
-    <out_dir>/<target>_candidate.py (the file to edit; starts as the baseline) and the vendored
-    _hotkernel_contract.py (protocol 3) they import, so they run in HOTKERNEL_PYTHON without
-    hotkernel installed there. from_: 'torch.nn.functional:gelu' or './mykernels.py:fused';
-    shape: the primary input x, e.g. '4096x8192'; extra: more inputs in call order like
-    ['w:8192', 'b:8192'] (random tensors of the same dtype); rotate: inputs that stream through
-    memory (default ['x']); flops: nominal flops per call for roofline(); reference: a different
-    'module:function' to run in fp32 as the reference when the baseline cannot run in fp32
-    (a backend-forced SDPA call, a bf16-only library kernel). For inputs randn cannot draw (a
-    quantized weight): derive: a 'module:function' from the dict of raw random tensors to the
-    dict of tensors the call takes, in call order; inputs: the names it returns, e.g.
-    ['x', 'w_q', 'scales'] or 'x,w_q,scales', which become the candidate's signature; reference
-    is then required and gets the derived inputs as they are (it must do its own fp32 math);
-    min_bytes: the bytes one call must read (one weight layout), which sizes the rotation K.
-    exact: require bit-for-bit equality with the reference instead of tolerances.
-    Same as the CLI `hotkernel new`. Then bench() the baseline and verify() the blank candidate
-    (expect 'inconclusive') before changing anything.
-    """
-    return newtarget.new_target(
-        target,
-        from_,
-        shape,
-        dtype=dtype,
-        extra=extra,
-        rotate=rotate,
-        out_dir=out_dir,
-        flops=flops,
-        iters=iters,
-        seed=seed,
-        rtol=rtol,
-        atol=atol,
-        force=force,
-        reference=reference,
-        derive=derive,
-        inputs=inputs,
-        min_bytes=min_bytes,
-        exact=exact,
-    )
+_TOOLS = (
+    gpu_info,
+    roofline,
+    calibrate,
+    bench,
+    torch_trace,
+    profile,
+    top_kernels,
+    memory_transfers,
+    profile_tensorrt,
+    disasm,
+    verify,
+    compare_hub,
+    analyze_model,
+    record,
+    new_target,
+)
 
 
 def main() -> None:
     """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
     argv = sys.argv[1:]
     if argv[:1] == ["new"]:
-        sys.exit(newtarget.main(argv[1:]))
+        sys.exit(scaffold.main(argv[1:]))
     parser = argparse.ArgumentParser(
         prog="hotkernel", description="With no command, start the MCP server (stdio)."
     )

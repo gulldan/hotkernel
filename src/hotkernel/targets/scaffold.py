@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 CONTRACT_FILE = "_hotkernel_contract.py"
+CONTRACT_TEMPLATE = Path(__file__).resolve().with_name("templates") / "contract.py"
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _INPUT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -30,7 +31,7 @@ _INPUT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 def contract_source() -> str:
     """Return the contract file as shipped in this hotkernel version."""
     return (
-        importlib.resources.files("hotkernel")
+        importlib.resources.files("hotkernel.targets")
         .joinpath("templates/contract.py")
         .read_text(encoding="utf-8")
     )
@@ -245,22 +246,30 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
     force: bool = False,
     reference: str | None = None,
     derive: str | None = None,
-    inputs: str | list[str] | None = None,
+    inputs: list[str] | str | None = None,
     min_bytes: int | None = None,
     exact: bool = False,
 ) -> dict[str, Any]:
-    """Write the three files and return what was written plus the next commands.
+    """Scaffold a target from the user's own PyTorch function so the loop can run on it.
 
-    Errors come back as {"error": ...} so an agent can read them. `reference` names a different
-    function (module:function or file.py:function) to run in fp32 as the reference, for
-    baselines that cannot run in fp32 themselves (a backend-forced SDPA call, a bf16-only
-    library kernel). `derive` names a function from the dict of raw random tensors (named by the
-    shapes) to the dict of tensors the call takes, in call order (a quantizer, a packed layout);
-    `inputs` lists the names it returns and becomes the signature of reference and candidate,
-    and `reference` is then required and gets the derived inputs as they are (integer codes
-    cannot be cast to fp32, so it must do its own fp32 math). `min_bytes` is what one call must
-    read; the contract sizes the rotation K from it (with derive, one weight layout, not every
-    layout). `exact` requires bit-for-bit equality with the reference instead of tolerances.
+    Writes <out_dir>/<target>_baseline.py (the function as the baseline plus the Target
+    definition: inputs, seed, fp32 reference, dtype-default tolerances, rotation, timer),
+    <out_dir>/<target>_candidate.py (the file to edit; starts as the baseline) and the vendored
+    _hotkernel_contract.py (protocol 3) they import, so they run in HOTKERNEL_PYTHON without
+    hotkernel installed there. from_: 'torch.nn.functional:gelu' or './mykernels.py:fused';
+    shape: the primary input x, e.g. '4096x8192'; extra: more inputs in call order like
+    ['w:8192', 'b:8192'] (random tensors of the same dtype); rotate: inputs that stream through
+    memory (default ['x']); flops: nominal flops per call for roofline(); reference: a different
+    'module:function' to run in fp32 as the reference when the baseline cannot run in fp32
+    (a backend-forced SDPA call, a bf16-only library kernel). For inputs randn cannot draw (a
+    quantized weight): derive: a 'module:function' from the dict of raw random tensors to the
+    dict of tensors the call takes, in call order; inputs: the names it returns, e.g.
+    ['x', 'w_q', 'scales'] or 'x,w_q,scales', which become the candidate's signature; reference
+    is then required and gets the derived inputs as they are (it must do its own fp32 math);
+    min_bytes: the bytes one call must read (one weight layout), which sizes the rotation K.
+    exact: require bit-for-bit equality with the reference instead of tolerances.
+    Same as the CLI `hotkernel new`. Then bench() the baseline and verify() the blank candidate
+    (expect 'inconclusive') before changing anything.
     """
     # An empty string or list from a client means the option was not given.
     reference, derive, inputs, rotate = (

@@ -24,7 +24,6 @@ from typing import Any
 import pytest
 
 from hotkernel import gpus, server
-from hotkernel.newtarget import build_parser, contract_protocol, contract_source, new_target
 from hotkernel.runtime import interpreter, parsing, process, toolchain
 from hotkernel.server import (
     _decide,
@@ -33,6 +32,8 @@ from hotkernel.server import (
     record,
     top_kernels,
 )
+from hotkernel.targets import scaffold
+from hotkernel.targets.scaffold import build_parser, contract_protocol, contract_source, new_target
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -803,7 +804,7 @@ def test_examples_vendor_the_same_contract() -> None:
 def _contract_target(**kw: object) -> Any:  # noqa: ANN401 -- the contract's Target, torch-typed
     """Build a Target from the shipped contract; checking an output needs torch, not a GPU."""
     pytest.importorskip("torch")
-    spec = importlib.util.spec_from_file_location("_hk_contract", server._CONTRACT)
+    spec = importlib.util.spec_from_file_location("_hk_contract", scaffold.CONTRACT_TEMPLATE)
     assert spec is not None
     assert spec.loader is not None
     contract = importlib.util.module_from_spec(spec)
