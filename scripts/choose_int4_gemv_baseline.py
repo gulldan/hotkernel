@@ -147,7 +147,7 @@ def main(argv=None) -> int:
         r = server.bench(script, n=a.n, args=["--path", name], timeout=1800)
         if "error" in r:
             d = r.get("detail")
-            tail = (d.get("stderr", "") if isinstance(d, dict) else str(d or ""))[-400:]
+            tail = (d.get("stderr_tail", "") if isinstance(d, dict) else str(d or ""))[-400:]
             rows[name] = {"runs": False, "all_ok": False, "error": r["error"], "stderr_tail": tail}
             print(f"{name:13s} ERROR {r['error'][:100]}")
             continue
