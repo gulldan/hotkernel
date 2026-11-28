@@ -80,7 +80,8 @@ Your own model and kernels:
 - **Tolerances are locked.** `verify` returns `invalid` if the candidate differs from the baseline in shape, dtype, iterations, seed, rtol/atol, exact mode, reference, timing protocol or GPU. To try lower precision, set the tolerances you accept when you create the target (`--rtol`, `--atol`), or start from quantized inputs (`--derive`, `--reference`).
 - **Timed outputs are checked.** The first call, every extra test case, and every timed output still in memory at the end are compared with the reference. One failure makes the verdict `incorrect`, and no speedup is reported.
 - **Faster means beyond the noise.** Baseline and candidate run interleaved on the same GPU, n times each. `faster` needs the gap to exceed `2 * sqrt(std_b²/n + std_c²/n)`; a smaller gap is `inconclusive`.
-- **No warm cache.** The timer cycles through input and output buffers larger than twice the L2, so every call reads cold data and pays for its own memory traffic.
+- **No warm cache.** The timer cycles through input and output buffers larger than twice the L2 and at least 512 MiB, so every call reads cold data and pays for its own memory traffic.
+- **No hidden work.** The timed loops are also timed on the host clock. Work on a stream the timer does not see makes the host wait longer than the CUDA events measured; the target then prints `stream_escape` and `verify` returns `invalid`.
 
 ## Requirements
 

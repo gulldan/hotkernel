@@ -1,4 +1,4 @@
-"""hotkernel target contract, protocol 3.
+"""hotkernel target contract, protocol 4.
 
 This file is vendored next to every target by `hotkernel new` (as `_hotkernel_contract.py`),
 so a target runs in the interpreter that has your PyTorch whether or not hotkernel is
@@ -8,13 +8,18 @@ What it owns, so that a candidate cannot change it: the inputs (shapes, dtype, s
 reference and its tolerances, the input rotation, and the timer. A candidate is one function
 with the baseline's signature handed to the baseline's run().
 
-Timing (protocol 3, steady-state rotation, no flush): K distinct sets of the rotated inputs,
-K > 2 * L2 / bytes per call, cycled call after call; the last K outputs are held so the
-allocator gives every call a different output block (K + 1 blocks in a ring). Each call reads
-a cold input and evicts the previous call's dirty output: exactly its own bytes of DRAM
-traffic, the steady-state cost a real pipeline pays. Earlier protocols flushed L2 with a 256 MB
-zero fill (protocol 2) or did nothing (protocol 1); both reported wrong bandwidths once the
-L2 held part of the working set.
+Timing (protocol 4, steady-state rotation, no flush): K distinct sets of the rotated inputs,
+K * bytes per call > max(2 * L2, 512 MiB) and K <= 512, cycled call after call; the last K
+outputs are held so the allocator gives every call a different output block. Each call reads
+a cold input and evicts the previous call's dirty output: its own bytes of DRAM traffic, the
+steady-state cost a real pipeline pays. `ms` is the mean of per-call CUDA event pairs. A
+back-to-back loop with one event pair gives `batch_ms`; per-call pairs also count launch and
+event overhead, so `launch_bound` marks an `ms` more than 10% above it. Both loops are checked
+against the host clock: work the current stream's events do not see (another stream) shows up
+as host waiting, and the line says `stream_escape`, which verify() rejects.
+
+Protocol 3 had no batch or host-clock check and sized K from 2 * L2 alone; protocol 2 flushed
+L2 with a 256 MB zero fill; protocol 1 did nothing. Their numbers are not comparable.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ import itertools
 import json
 import math
 import sys
+import time
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -31,8 +37,19 @@ import torch
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
 
-PROTOCOL = 3
-TIMING = "per-call CUDA events, steady-state rotation over K buffer pairs > 2x L2, no flush"
+PROTOCOL = 4
+TIMING = (
+    "per-call CUDA events, checked against one back-to-back event pair and the host clock; "
+    "steady-state rotation over K sets > max(2x L2, 512 MiB), K <= 512, no flush"
+)
+# Read bandwidth can keep falling well past 2 x L2 (a further cache level, TLB reach), so the
+# rotation also covers 512 MiB. K stops at 512, which still covers 512 MiB down to 1 MiB per
+# call; smaller calls are launch-bound, so a warmer rotation moves them little, and a cap keeps
+# tiny and derived targets (one derive() per set) quick to set up.
+ROTATION_MIN_BYTES = 512 << 20
+ROTATION_MAX_K = 512
+LAUNCH_BOUND_RATIO = 1.1
+ESCAPE_RATIO, ESCAPE_SLACK_MS = 0.02, 0.1
 
 # Defaults for allclose(out.float(), ref.float(), rtol, atol) by output dtype: the bf16 and
 # fp16 values allow one rounding of the result, fp32 allows a different accumulation order.
@@ -78,30 +95,85 @@ def l2_bytes() -> int:
 
 
 def rotation_k(pair_bytes: int) -> int:
-    """Return the smallest K with K * pair_bytes > 2 * L2, and at least 2."""
-    return max(2, math.floor(2 * l2_bytes() / max(pair_bytes, 1)) + 1)
+    """Return the smallest K with K * pair_bytes > max(2 * L2, 512 MiB), from 2 to 512."""
+    floor = max(2 * l2_bytes(), ROTATION_MIN_BYTES)
+    return min(ROTATION_MAX_K, max(2, floor // max(pair_bytes, 1) + 1))
+
+
+def stream_escape(wall_ms: float, gpu_ms: float) -> bool:
+    """Return whether the host waited for a timed loop longer than its stream's events measured.
+
+    Both clocks start when the GPU reaches the loop's first event and stop when every stream is
+    idle, so the loop's own work, launch gaps included, is on both, and the host waiting beyond
+    the current stream's time is work on another stream. Honest loops show about 1 us of it and
+    at most 56 us in 2,300 loops on two GPUs: the 0.1 ms slack is twice that, and the 2% is
+    within the noise verify() already accepts, so an escape hides at most 2% + 0.1 ms per loop.
+    """
+    return wall_ms > gpu_ms * (1 + ESCAPE_RATIO) + ESCAPE_SLACK_MS
+
+
+def launch_bound(ms: float, batch_ms: float) -> bool:
+    """Return whether per-call pairs add more than 10% of launch and event overhead to batch_ms."""
+    return ms > LAUNCH_BOUND_RATIO * batch_ms
+
+
+def split_bytes(min_bytes: int, out_bytes: int) -> tuple[int, int]:
+    """Split min_bytes into (read, write): the output is written, everything else is read.
+
+    A hand-stated min_bytes is taken to include the output, as the computed one does.
+    """
+    write = min(out_bytes, min_bytes)
+    return min_bytes - write, write
+
+
+def _gpu_now() -> tuple[torch.cuda.Event, float]:
+    """Record an event on the current stream, wait until the GPU reaches it, read the host clock."""
+    event = torch.cuda.Event(enable_timing=True)
+    event.record()
+    event.synchronize()
+    return event, time.perf_counter()
+
+
+def _until_idle(start: torch.cuda.Event, t0: float) -> tuple[float, float]:
+    """Return the ms from _gpu_now() until every stream is idle: (current stream, host clock)."""
+    end = torch.cuda.Event(enable_timing=True)
+    end.record()
+    torch.cuda.synchronize()
+    return float(start.elapsed_time(end)), (time.perf_counter() - t0) * 1e3
 
 
 def time_kernel(
     fn: Callable[..., torch.Tensor],
     inputs: list[tuple[torch.Tensor, ...]],
     iters: int = 50,
-    warmup: int | None = None,
+    *,
     outputs: list[torch.Tensor] | None = None,
+    timing: dict[str, Any] | None = None,
 ) -> float:
     """Return the mean milliseconds per call of fn(*inputs[i % K]) over `iters` timed calls.
 
-    The calls cycle through the K input tuples. fn must return a freshly allocated tensor (its
-    output); the last K outputs are held so outputs rotate too. Warmup covers every input at
-    least twice. If `outputs` is a list, the outputs of the last min(iters, K) timed calls are
-    appended to it, oldest first.
+    The calls cycle through the K input tuples, warmup and both loops in one cycle, so every
+    call's input was last read K calls earlier. fn must return a freshly allocated tensor (its
+    output); the last K outputs are held so outputs rotate too. 2K + 3 warmup calls cover every
+    input at least twice. Then `iters` calls run back to back between one event pair, and
+    `iters` more between per-call event pairs inside the NVTX range "hotkernel:timed"; the
+    return value is the per-call mean. If `outputs` is a list, the outputs of the last
+    min(iters, K) per-call calls are appended to it, oldest first; the i-th per-call call used
+    inputs[i % K]. If `timing` is a dict, it gets batch_ms and wall_ms (the back-to-back loop
+    per call, events and host clock), launch_bound and stream_escape (either loop).
     """
     k = len(inputs)
     held: collections.deque[torch.Tensor] = collections.deque(maxlen=k)
-    for i in range(2 * k + 3 if warmup is None else warmup):
+    for i in range(-2 * k - 3 - iters, -iters):
         held.append(fn(*inputs[i % k]))
     torch.cuda.synchronize()
+    start, t0 = _gpu_now()
+    for i in range(-iters, 0):
+        held.append(fn(*inputs[i % k]))
+    batch, batch_wall = _until_idle(start, t0)
     events = []
+    torch.cuda.nvtx.range_push("hotkernel:timed")
+    first, t0 = _gpu_now()
     for i in range(iters):
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         start.record()
@@ -109,10 +181,19 @@ def time_kernel(
         end.record()
         held.append(out)  # frees the oldest output after the event; the ring keeps rotating
         events.append((start, end))
-    torch.cuda.synchronize()
+    span, wall = _until_idle(first, t0)
+    torch.cuda.nvtx.range_pop()
     if outputs is not None:
         outputs.extend(list(held)[-min(iters, k) :])
-    return float(sum(s.elapsed_time(e) for s, e in events) / iters)
+    ms = float(sum(s.elapsed_time(e) for s, e in events) / iters)
+    if timing is not None:
+        timing.update(
+            batch_ms=batch / iters,
+            wall_ms=batch_wall / iters,
+            launch_bound=launch_bound(ms, batch / iters),
+            stream_escape=stream_escape(batch_wall, batch) or stream_escape(wall, span),
+        )
+    return ms
 
 
 def _nbytes(t: object) -> int:
@@ -135,9 +216,9 @@ class Target:
     the dict of tensors the call actually takes, in call order. It is for inputs that cannot be
     drawn from randn, such as quantized weights: the raw tensor is drawn, derive() quantizes it,
     and the call receives the codes, scales and packed layouts. It runs once per rotated set,
-    outside the timed region. With derive, min_bytes should state the bytes one call must read
-    (one weight layout, not every layout derive returns); the rotation K is sized from it so
-    that every implementation streams more than 2 x L2 per cycle.
+    outside the timed region. With derive, min_bytes should state the bytes one call must move,
+    its reads plus its output (one weight layout, not every layout derive returns); the rotation
+    K is sized from it so that every implementation streams the whole rotation per cycle.
 
     exact (optional): the output must equal the reference bit for bit: same dtype, same shape and
     every byte, so NaN payloads and -0.0 count; rtol and atol are then unused. For kernels that
@@ -255,17 +336,18 @@ class Target:
     def run(
         self, fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None
     ) -> None:
-        """Check fn, time it under protocol 3, print the JSON line and exit 0 if it matched.
+        """Check fn, time it under protocol 4, print the JSON line and exit 0 if it matched.
 
         fn is checked against the reference on its first call, on every input tuple from cases(),
         and on every timed call still held at the end (one per input set); the exit code is 1 if
-        any of them does not match.
+        any of them does not match. read_bytes + write_bytes = min_bytes: the output is the write,
+        the rotated (or derived) inputs, or the rest of a stated min_bytes, are the reads.
         The candidate's only job is to pass fn.
         """
         rotated_bytes = sum(
             math.prod(self.shapes[n]) * torch.finfo(self.dtype).bits // 8 for n in self.rotate
         )
-        # K is sized from the bytes one call must read: the rotated inputs plus the output,
+        # K is sized from the bytes one call must move: the rotated inputs plus the output,
         # or min_bytes when the target states a smaller figure (derived inputs may hold the
         # same weight in several layouts, of which a call reads one).
         sizing = (
@@ -283,22 +365,29 @@ class Target:
             rotated_bytes = sum(
                 _nbytes(a) for a, b in zip(inputs[0], inputs[1], strict=True) if a is not b
             )
-        pair_bytes = rotated_bytes + _nbytes(out)
+        out_bytes = _nbytes(out)
+        pair_bytes = rotated_bytes + out_bytes
         sizing = pair_bytes if self.min_bytes is None else min(pair_bytes, self.min_bytes)
         k = max(k, rotation_k(sizing))
         inputs += itertools.islice(sets, k - len(inputs))
         del out
 
         timed: list[torch.Tensor] = []
-        ms = time_kernel(fn, inputs, iters=self.iters, outputs=timed)
+        timing: dict[str, Any] = {}
+        ms = time_kernel(fn, inputs, iters=self.iters, outputs=timed, timing=timing)
         first = self.iters - len(timed)
         for j, o in enumerate(timed):
             i = (first + j) % k
             ok = ok and self._matches(o, ref0 if i == 0 else self.reference(*inputs[i]))
         min_bytes = pair_bytes if self.min_bytes is None else self.min_bytes
+        read_bytes, write_bytes = split_bytes(min_bytes, out_bytes)
         properties = torch.cuda.get_device_properties(torch.cuda.current_device())
         line = {
             "ms": round(ms, 5),
+            "batch_ms": round(timing["batch_ms"], 5),
+            "wall_ms": round(timing["wall_ms"], 5),
+            "launch_bound": timing["launch_bound"],
+            "stream_escape": timing["stream_escape"],
             "ok": ok,
             "shape": list(self.shapes[self.primary]),
             "dtype": str(self.dtype),
@@ -317,6 +406,8 @@ class Target:
             "rotation_sizing_bytes": sizing,
             "l2_bytes": l2_bytes(),
             "min_bytes": min_bytes,
+            "read_bytes": read_bytes,
+            "write_bytes": write_bytes,
             "achieved_gbs_lower_bound": round(min_bytes / (ms / 1e3) / 1e9, 1),
             "gpu": properties.name,
             "sm": f"sm_{properties.major}{properties.minor}",

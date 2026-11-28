@@ -27,12 +27,18 @@ def tflops(flops: float, mean_ms: float) -> float | None:
     return round(flops / mean_ms / 1e9, 2) if mean_ms > 0 else None
 
 
-def decide(
-    b: list[float], c: list[float], b_ok: list[bool], c_ok: list[bool], mismatch: list[str]
+def decide(  # noqa: PLR0913, PLR0917 -- the two sides' samples, checks and contract findings
+    b: list[float],
+    c: list[float],
+    b_ok: list[bool],
+    c_ok: list[bool],
+    mismatch: list[str],
+    escaped: list[str],
 ) -> dict[str, Any]:
     """Apply the verdict rules, kept free of I/O so they can be unit-tested.
 
-    invalid     the two scripts do not measure the same thing, or the baseline fails itself
+    invalid     the two scripts do not measure the same thing, a side ran work the timer's
+                stream did not see (escaped names it), or the baseline fails itself
     incorrect   any candidate run printed ok=false (no speedup is reported)
     faster/slower   |mean_b - mean_c| > 2 * sqrt(std_b^2/n + std_c^2/n)  (sample std)
     inconclusive    otherwise: the difference is inside the noise, run again or change more
@@ -43,6 +49,7 @@ def decide(
         "baseline_all_ok": all(b_ok),
         "candidate_all_ok": all(c_ok),
         "contract_mismatch": mismatch,
+        "stream_escape": escaped,
     }
     if mismatch:
         out.update(
@@ -53,6 +60,18 @@ def decide(
             + "; a candidate must hand its function to the baseline's run() and keep "
             "its target, shapes, rotation, derived inputs, dtype, iters, seed, "
             "tolerances or exact mode, edge cases, reference and timing, on the same GPU",
+        )
+        return out
+    if escaped:
+        out.update(
+            verdict="invalid",
+            speedup=None,
+            reason=" and ".join(escaped)
+            + " printed stream_escape: the host waited for the timed loop longer than the CUDA "
+            "events on the current stream measured, so part of the work ran on another stream "
+            "and the time is not the call's; launch every kernel on torch.cuda.current_stream(), "
+            "or make it wait for the side stream (current_stream().wait_stream(side)) before "
+            "returning",
         )
         return out
     if not all(b_ok):

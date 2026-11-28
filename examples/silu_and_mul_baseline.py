@@ -30,7 +30,7 @@ TARGET = Target(
 
 
 def run(fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None) -> None:
-    """Check fn against the reference, time it under protocol 3, print the JSON line, exit."""
+    """Check fn against the reference, time it under protocol 4, print the JSON line, exit."""
     TARGET.run(fn, impl, extra)
 
 

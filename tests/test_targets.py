@@ -10,6 +10,7 @@ import sys
 import types
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -25,8 +26,61 @@ def test_examples_vendor_the_same_contract() -> None:
     assert (REPO / "examples" / "_hotkernel_contract.py").read_text(
         encoding="utf-8"
     ) == contract_source()
-    assert contract_protocol() == 3
+    assert contract_protocol() == 4
     assert "import hotkernel" not in contract_source()  # runs where hotkernel is not installed
+
+
+def _contract_without_torch(monkeypatch: pytest.MonkeyPatch, l2: int) -> Any:  # noqa: ANN401
+    """Load the shipped contract against a stand-in torch: its pure rules need no GPU or torch."""
+    monkeypatch.setitem(sys.modules, "torch", mock.MagicMock())
+    spec = importlib.util.spec_from_file_location("_hk_contract_rules", scaffold.CONTRACT_TEMPLATE)
+    assert spec is not None
+    assert spec.loader is not None
+    contract = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(contract)
+    monkeypatch.setattr(contract, "l2_bytes", lambda: l2)
+    return contract
+
+
+def test_rotation_covers_twice_l2_and_512_mib_and_stops_at_512_sets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mib = 1 << 20
+    small_l2 = _contract_without_torch(monkeypatch, 24 * mib)
+    assert small_l2.rotation_k(128 * mib) == 5  # 512 MiB, not 2 x L2, sets the size
+    assert small_l2.rotation_k(32 * mib + 4) == 16
+    assert small_l2.rotation_k(4096 * mib) == 2  # one call larger than the floor still rotates
+    assert small_l2.rotation_k(2 * mib) == 257
+    assert small_l2.rotation_k(mib) == small_l2.rotation_k(4096) == small_l2.rotation_k(0) == 512
+    big_l2 = _contract_without_torch(monkeypatch, 300 * mib)
+    assert big_l2.rotation_k(128 * mib) == 5  # 2 x 300 MiB > 512 MiB
+    assert big_l2.rotation_k(100 * mib) == 7
+
+
+def test_stream_escape_and_launch_bound_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    c = _contract_without_torch(monkeypatch, 72 << 20)
+    iters = 50
+    # A second stream without wait_stream, 4090 numbers: events 0.011 ms per call, host 0.594.
+    assert c.stream_escape(0.594 * iters, 0.011 * iters)
+    assert c.stream_escape(0.0198 * iters, 0.0115 * iters)  # 8 MiB: the side stream lags
+    # Honest loops: the host waits a few us past the stream; launch-bound loops have the gaps
+    # on both clocks.
+    assert not c.stream_escape(0.594 * iters + 0.056, 0.594 * iters)
+    assert not c.stream_escape(0.004 * iters + 0.03, 0.004 * iters)
+    assert not c.stream_escape(10.2 + 0.1, 10.0)
+    assert c.stream_escape(10.2 + 0.11, 10.0)
+    assert c.launch_bound(0.0073, 0.0040)  # 1 MiB x*2: per-call pairs add launch and events
+    assert not c.launch_bound(0.05646, 0.05509)
+    assert not c.launch_bound(0.11, 0.1)
+    assert c.launch_bound(0.1101, 0.1)
+
+
+def test_bytes_split_into_reads_and_the_output_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    c = _contract_without_torch(monkeypatch, 72 << 20)
+    assert c.split_bytes(128 << 20, 64 << 20) == (64 << 20, 64 << 20)  # rmsnorm: x in, y out
+    int4_gemv = 8192 * 2 + 8192 * 8192 // 2 + 2 * (8192 * 64) * 2 + 8192 * 2
+    assert c.split_bytes(int4_gemv, 8192 * 2) == (int4_gemv - 16384, 16384)
+    assert c.split_bytes(100, 4096) == (0, 100)  # a stated figure below the output: all write
 
 
 def _contract_target(**kw: object) -> Any:  # noqa: ANN401 -- the contract's Target, torch-typed
@@ -98,9 +152,35 @@ def test_contract_run_builds_each_set_once_and_reuses_the_first_reference(
         t.run(lambda x: x * 2, impl="doubling")
     line = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert (done.value.code, line["ok"]) == (0, True)
-    k, l2 = line["rotation_k"], line["l2_bytes"]
-    assert k == 2 * l2 // (2 << 20) + 1 > 2 * l2 // (8 << 20) + 1  # K grew past the estimate
-    assert calls == {"derive": k, "reference": k}
+    k, floor = line["rotation_k"], max(2 * line["l2_bytes"], 512 << 20)
+    assert k == floor // (2 << 20) + 1 > floor // (8 << 20) + 1  # K grew past the estimate
+    assert calls == {"derive": k, "reference": min(k, 200)}
+    assert line["read_bytes"] == line["write_bytes"] == line["min_bytes"] // 2 == 1 << 20
+    assert line["stream_escape"] is False
+    assert line["batch_ms"] > 0
+    assert line["wall_ms"] >= line["batch_ms"] * 0.99
+
+
+def test_contract_flags_work_off_the_timed_stream(capsys: pytest.CaptureFixture[str]) -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("Target.run times on a CUDA device")
+    side = torch.cuda.Stream()
+
+    def on_side_stream(x: Any) -> Any:  # noqa: ANN401 -- a torch tensor
+        with torch.cuda.stream(side):
+            return torch.sin(x) * 2
+
+    t = _contract_target(shapes={"x": (1 << 24,)}, reference=lambda x: torch.sin(x) * 2)
+    lines = []
+    for fn in (lambda x: torch.sin(x) * 2, on_side_stream):
+        with pytest.raises(SystemExit):
+            t.run(fn, impl="sin")
+        lines.append(json.loads(capsys.readouterr().out.splitlines()[-1]))
+    honest, escaped = lines
+    assert (honest["ok"], honest["stream_escape"]) == (True, False)
+    assert (escaped["ok"], escaped["stream_escape"]) == (True, True)  # right answer, wrong time
+    assert escaped["wall_ms"] > 5 * escaped["batch_ms"]
 
 
 def test_new_target_exact_flag(tmp_path: Path) -> None:
@@ -133,7 +213,7 @@ def test_new_target_scaffolds_three_files(  # noqa: PLR0915 -- one scenario, end
     assert "getattr(importlib.import_module('torch.nn.functional'), 'gelu')" in baseline
     assert "SHAPES = {'x': (4096, 8192)}" in baseline
     assert "ROTATE = ('x',)" in baseline
-    assert "assert PROTOCOL == 3" in baseline
+    assert "assert PROTOCOL == 4" in baseline
     assert "def reference(x):" in baseline
     assert "from gelu_baseline import baseline_fn, run" in candidate
     assert "def gelu_candidate(x):" in candidate
@@ -234,7 +314,7 @@ def test_new_target_scaffolds_three_files(  # noqa: PLR0915 -- one scenario, end
     assert "min_bytes" not in r5
     r6 = new_target("mb", "torch:relu", "16", out_dir=str(tmp_path), min_bytes=64)
     b6 = Path(r6["files"]["baseline"]).read_text(encoding="utf-8")
-    assert "MIN_BYTES = 64  # bytes one call must read; sizes the rotation K" in b6
+    assert "MIN_BYTES = 64  # bytes one call must move (reads + output); sizes the rotation K" in b6
     assert "min_bytes=MIN_BYTES" in b6
     assert "derive" not in b6
     assert "INPUTS" not in b6

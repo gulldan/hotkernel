@@ -111,7 +111,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             "memory_transfers": transfers.memory_transfers(rep + ".sqlite"),
             "note": "kernel times include the whole script (setup, reference, correctness "
             "check, warmup) as well as the timed calls. The target times itself "
-            "under protocol 3 (rotated buffers, no L2 flush), so the timed kernel's "
+            "under protocol 4 (rotated buffers, no L2 flush), so the timed kernel's "
             "per-call duration should match bench()/verify(), which are the numbers "
             "that count",
         }
@@ -186,7 +186,7 @@ def profile(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- two linear tool flows, 
             "note": "ncu replays each kernel, by default flushes the caches before every "
             "pass and locks the clocks (--clock-control: base before Nsight Compute 2026.1, "
             "boost from 2026.1), so duration_us here is not comparable with bench()/verify() "
-            "(protocol 3: rotated buffers, no flush, clocks as they run); use ncu for "
+            "(protocol 4: rotated buffers, no flush, clocks as they run); use ncu for "
             "throughput %, occupancy and registers, verify() for time",
         }
     return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}
