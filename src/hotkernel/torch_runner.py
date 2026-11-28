@@ -1,0 +1,210 @@
+"""Torch profiling and model trials in the workload's own Python environment."""
+
+from __future__ import annotations
+
+import copy
+import json
+import runpy
+import sys
+import time
+from pathlib import Path
+
+import torch
+from torch.profiler import ProfilerActivity, profile
+
+_RUNTIME_ROWS = (
+    "cudaLaunchKernel", "cudaDeviceSynchronize", "cudaStreamSynchronize",
+    "cudaEventRecord", "cudaEventSynchronize", "cudaMemcpy", "cudaMemset",
+    "Lazy Function Loading", "Runtime Triggered Module Loading", "cudaFuncGetAttributes",
+    "cudaModuleGetLoadingMode", "cudaGetDevice", "cudaMalloc", "cudaFree", "Activity Buffer Request",
+)
+
+
+def _collect_trace(call, top, steps=None, *, model=False):
+    with profile(
+        activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+        record_shapes=True,
+        with_flops=model,
+    ) as prof:
+        for _ in range(steps or 1):
+            call()
+        torch.cuda.synchronize()
+    kernels, ops, cpu, stages = [], [], [], []
+    aten_ops = set()
+    flops = 0
+    for event in prof.key_averages(group_by_input_shape=steps is not None):
+        us = getattr(event, "device_time_total", None)
+        if us is None:
+            us = getattr(event, "cuda_time_total", 0)
+        us = float(us or 0)
+        row = {
+            "name": event.key, "device_time_us": round(us, 1),
+            "calls": int(event.count), "avg_us": round(us / event.count, 2),
+        }
+        is_annotation = getattr(event, "is_user_annotation", False)
+        if str(event.device_type).endswith("CUDA"):
+            if us > 0 and not is_annotation:
+                kernels.append(row)
+            continue
+        if event.key.startswith(_RUNTIME_ROWS):
+            continue
+        if event.input_shapes:
+            row["input_shapes"] = str(event.input_shapes)[:200]
+        if model:
+            if is_annotation:
+                stages.append({**row, "cpu_time_us": round(event.cpu_time_total, 1)})
+            if event.key.startswith("aten::"):
+                aten_ops.add(event.key)
+                flops += event.flops or 0
+            self_cpu_us = float(event.self_cpu_time_total or 0)
+            if self_cpu_us > 0:
+                cpu.append({**row, "self_cpu_time_us": round(self_cpu_us, 1)})
+        if us > 0:
+            ops.append(row)
+    kernels.sort(key=lambda row: -row["device_time_us"])
+    ops.sort(key=lambda row: -row["device_time_us"])
+    total = sum(row["device_time_us"] for row in kernels)
+    for row in kernels:
+        row["pct"] = round(100 * row["device_time_us"] / total, 2) if total else 0
+    result = {
+        "kernels": kernels[:top], "total_kernel_time_us": round(total, 1), "n_kernels": len(kernels),
+        "ops": ops[:top], "profiled_calls": steps,
+        "cuda_events": sum(row["calls"] for row in kernels),
+        "tensor_copy_calls": sum(row["calls"] for row in ops if row["name"] == "aten::copy_"),
+        "ops_note": "inclusive GPU time per aten op (nested ops overlap; use kernels for shares)",
+        "torch": torch.__version__,
+    }
+    if model:
+        cpu.sort(key=lambda row: -row["self_cpu_time_us"])
+        stages.sort(key=lambda row: -row["device_time_us"])
+        result.update(
+            cpu_ops=cpu[:top], stages=stages[:top], aten_ops=sorted(aten_ops),
+            stages_note="User annotations include child operations and may overlap.",
+            estimated_flops_per_call=int(flops / steps),
+        )
+    return result
+
+
+def _prepare_workload(scope):
+    prepare = scope.get("prepare_profile")
+    call = prepare() if callable(prepare) else None
+    if not callable(call):
+        raise TypeError("The workload must define prepare_profile() returning a callable")
+    return call
+
+
+def _warm(call, count=3):
+    for _ in range(count):
+        call()
+    torch.cuda.synchronize()
+
+
+def _trace(script, top, warm):
+    if warm:
+        scope = runpy.run_path(script)
+        if "prepare_profile" in scope:
+            call = _prepare_workload(scope)
+        else:
+            fn = scope.get("profile_fn") or scope.get("baseline_fn") or scope.get(Path(script).stem)
+            fixture = scope.get("TARGET")
+            if not callable(fn) or not callable(getattr(fixture, "make_inputs", None)):
+                raise ValueError("A warm trace needs TARGET and a target function or prepare_profile()")
+            inputs = fixture.make_inputs(1)[0]
+
+            def call():
+                return fn(*inputs)
+
+        _warm(call)
+        return {**_collect_trace(call, top, steps=8), "script_exit_code": 0}
+
+    exit_code = 0
+
+    def call():
+        nonlocal exit_code
+        try:
+            runpy.run_path(script, run_name="__main__")
+        except SystemExit as error:
+            exit_code = int(error.code or 0) if isinstance(error.code, int) or error.code is None else 1
+
+    return {**_collect_trace(call, top), "script_exit_code": exit_code}
+
+
+def _elapsed_ms(call):
+    start = time.perf_counter()
+    call()
+    torch.cuda.synchronize()
+    return (time.perf_counter() - start) * 1000
+
+
+def _try_compile(call, check_output, n, top, device):
+    trial = {}
+    try:
+        expected = copy.deepcopy(call())
+        torch.cuda.synchronize(device)
+        start = time.perf_counter()
+        compiled = torch.compile(call)
+        actual = compiled()
+        torch.cuda.synchronize(device)
+        trial["setup_s"] = round(time.perf_counter() - start, 4)
+        check_output(actual, expected)
+        del expected, actual
+        trial["correct"] = True
+        _warm(compiled)
+        torch.cuda.reset_peak_memory_stats(device)
+        eager_ms, compiled_ms = [], []
+        for index in range(n):
+            pair = ((call, eager_ms), (compiled, compiled_ms))
+            for target, samples in pair if index % 2 == 0 else reversed(pair):
+                samples.append(_elapsed_ms(target))
+        return {
+            **trial, "eager_ms": eager_ms, "compiled_ms": compiled_ms,
+            "peak_allocated_mib_during_comparison": round(
+                torch.cuda.max_memory_allocated(device) / 2**20, 2
+            ),
+            "profile": _collect_trace(compiled, top, steps=3, model=True),
+        }
+    except Exception as error:  # noqa: BLE001 -- Keep the baseline report if a candidate fails.
+        return {**trial, "error": f"{type(error).__name__}: {error}"[:1500]}
+
+
+@torch.inference_mode()
+def _analyze(script, top, n, try_compile):
+    if not torch.cuda.is_available():
+        raise RuntimeError("Model analysis needs CUDA in the workload interpreter")
+    start = time.perf_counter()
+    scope = runpy.run_path(script)
+    call = _prepare_workload(scope)
+    torch.cuda.synchronize()
+    setup_s = round(time.perf_counter() - start, 4)
+    device = torch.cuda.current_device()
+    properties = torch.cuda.get_device_properties(device)
+    _warm(call)
+    torch.cuda.reset_peak_memory_stats(device)
+    timing = [_elapsed_ms(call) for _ in range(n)]
+    peak = round(torch.cuda.max_memory_allocated(device) / 2**20, 2)
+    start = time.perf_counter()
+    trace = _collect_trace(call, top, steps=3, model=True)
+    report = {
+        "device": {"name": properties.name, "index": device, "memory_mib": properties.total_memory // 2**20,
+                   "capability": [properties.major, properties.minor]},
+        "torch": torch.__version__, "cuda": torch.version.cuda, "setup_s": setup_s,
+        "samples_ms": timing, "peak_allocated_mib": peak,
+        "profile": trace, "profile_s": round(time.perf_counter() - start, 4),
+        "roofline_assumptions": scope.get("ROOFLINE", {}),
+    }
+    if try_compile:
+        check_output = scope.get("assert_output", torch.testing.assert_close)
+        report["compile"] = _try_compile(call, check_output, n, top, device)
+    return report
+
+
+if __name__ == "__main__":
+    mode, script, top, samples, compile_flag, *workload_args = sys.argv[1:]
+    script = str(Path(script).resolve())
+    sys.path.insert(0, str(Path(script).parent))
+    sys.argv = [script, *workload_args]
+    if mode == "analyze":
+        result = _analyze(script, int(top), int(samples), compile_flag == "1")
+    else:
+        result = _trace(script, int(top), mode == "warm")
+    print("HOTKERNEL_JSON " + json.dumps(result))

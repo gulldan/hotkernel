@@ -7,6 +7,7 @@ can read them instead of crashing):
   roofline      ridge point for this card; optionally where a kernel sits given flops/bytes
   bench         run a script n times, collect the JSON timing line it prints, return mean/std/min
   torch_trace   run a script under torch.profiler, return the top CUDA kernels by GPU time
+  analyze_model measure a prepared model, profile hotspots, and optionally try torch.compile
   profile       run a command under Nsight Systems or Nsight Compute, return a parsed report
   top_kernels   read a saved profile report and return the n heaviest kernels
   disasm        PTX/SASS for a cubin/ptx file or a Triton-cache kernel via cuobjdump/nvdisasm
@@ -55,6 +56,7 @@ _INSTRUCTIONS = (
     "bench and torch_trace run the script with HOTKERNEL_PYTHON (your torch/Triton "
     "interpreter). profile needs nsys/ncu on PATH; without them use torch_trace. Every "
     "timing carries n/mean/std; report speedups only against the measured baseline. "
+    "For a full PyTorch workload with prepare_profile(), start with analyze_model. "
     "For supported operations, compare_hub tries ready Hugging Face kernels first."
 )
 try:
@@ -69,7 +71,8 @@ _DEFAULT_TIMEOUT = 600
 
 _PYTHON_HELP = (
     "Set HOTKERNEL_PYTHON to the interpreter that has your PyTorch (and Triton), for example "
-    "~/venvs/mytorch/bin/python: `claude mcp add -e HOTKERNEL_PYTHON=... hotkernel -- uvx hotkernel`, "
+    "~/venvs/mytorch/bin/python. Start the MCP server with "
+    "`uv run --project /path/to/hotkernel hotkernel` from a checkout, "
     "or for the Claude Code plugin the 'Python with your PyTorch' option "
     "(`claude plugin configure hotkernel@hotkernel`), or an env entry in any other MCP client's "
     "config. hotkernel itself stays torch-free."
@@ -309,85 +312,34 @@ def bench(script: str, n: int = 5, args: list[str] | None = None, cwd: str | Non
     }
 
 
-_TORCH_PROF_RUNNER = r'''
-import json, os, runpy, sys
-import torch
-from torch.profiler import profile, ProfilerActivity
-script, top = sys.argv[1], int(sys.argv[2])
-sys.argv = [script] + sys.argv[3:]
-# `python script.py` puts the script's directory first on sys.path; runpy does not. Targets
-# import their sibling baseline / _timing module, so do the same here.
-sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
-activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
-exit_code = 0
-steps = None
-if os.environ.get("HOTKERNEL_TRACE_WARM") == "1":
-    target = runpy.run_path(script)
-    if "prepare_profile" in target:
-        call = target["prepare_profile"]()
-    else:
-        stem = os.path.splitext(os.path.basename(script))[0]
-        fn = target.get("profile_fn") or target.get("baseline_fn") or target.get(stem)
-        fixture = target.get("TARGET")
-        if not callable(fn) or not callable(getattr(fixture, "make_inputs", None)):
-            raise ValueError("A warm trace needs TARGET and a target function or prepare_profile()")
-        inputs = fixture.make_inputs(1)[0]
-        call = lambda: fn(*inputs)
-    for _ in range(3):
-        call()
-    torch.cuda.synchronize()
-    steps = 8
-    with profile(activities=activities, record_shapes=True) as prof:
-        for _ in range(steps):
-            call()
-        torch.cuda.synchronize()
-else:
-    with profile(activities=activities, record_shapes=True) as prof:
-        try:
-            runpy.run_path(script, run_name="__main__")
-        except SystemExit as e:  # targets print their result and exit
-            exit_code = int(e.code or 0) if isinstance(e.code, int) or e.code is None else 1
-        torch.cuda.synchronize()
-def _dev_us(e):
-    v = getattr(e, "device_time_total", None)   # torch >= 2.4
-    if v is None:
-        v = getattr(e, "cuda_time_total", 0.0)  # older torch
-    return float(v or 0.0)
+_TORCH_RUNNER = Path(__file__).resolve().with_name("torch_runner.py")
 
-# torch 2.11: key_averages() mixes real GPU kernels (device_type CUDA) with CPU-side ops
-# (aten::*, device_type CPU) whose device time is the inclusive time of the kernels they
-# launched. Report the two separately so percentages are over kernel time only.
-_RUNTIME_ROWS = ("cudaLaunchKernel", "cudaDeviceSynchronize", "cudaStreamSynchronize",
-                 "cudaEventRecord", "cudaEventSynchronize", "cudaMemcpy", "cudaMemset",
-                 "Lazy Function Loading", "Runtime Triggered Module Loading", "cudaFuncGetAttributes",
-                 "cudaModuleGetLoadingMode", "cudaGetDevice", "cudaMalloc", "cudaFree")
-kernels, ops = [], []
-for e in prof.key_averages(group_by_input_shape=steps is not None):
-    us = _dev_us(e)
-    if us <= 0:
-        continue
-    row = {"name": e.key, "device_time_us": round(us, 1), "calls": int(e.count),
-           "avg_us": round(us / max(int(e.count), 1), 2)}
-    if str(getattr(e, "device_type", "")).endswith("CUDA"):
-        kernels.append(row)
-    elif not e.key.startswith(_RUNTIME_ROWS):
-        shapes = getattr(e, "input_shapes", None)
-        if shapes:
-            row["input_shapes"] = str(shapes)[:200]
-        ops.append(row)
-kernels.sort(key=lambda r: -r["device_time_us"])
-ops.sort(key=lambda r: -r["device_time_us"])
-total = sum(r["device_time_us"] for r in kernels)
-for r in kernels:
-    r["pct"] = round(100.0 * r["device_time_us"] / total, 2) if total else 0.0
-print("HOTKERNEL_JSON " + json.dumps({
-    "kernels": kernels[:top], "total_kernel_time_us": round(total, 1), "n_kernels": len(kernels),
-    "ops": ops[:top], "profiled_calls": steps,
-    "cuda_events": sum(r["calls"] for r in kernels),
-    "tensor_copy_calls": sum(r["calls"] for r in ops if r["name"] == "aten::copy_"),
-    "ops_note": "inclusive GPU time per aten op (nested ops overlap; use kernels for shares)",
-    "script_exit_code": exit_code, "torch": torch.__version__}))
-'''
+
+def _run_torch_worker(mode: str, script: str, top: int, args: list[str] | None, cwd: str | None,
+                      timeout: int, n: int = 0, try_compile: bool = False) -> dict:
+    py, err = _python_or_error()
+    if err:
+        return err
+    cmd = [py, str(_TORCH_RUNNER), mode, script, str(top), str(n), str(int(try_compile)), *(args or [])]
+    env = None if mode == "analyze" else {"HOTKERNEL_NO_FLUSH": "1"}
+    run = _run(cmd, cwd=cwd, timeout=timeout, env=env, max_out=1_000_000)
+    if "error" in run:
+        return run
+    if run["returncode"] != 0:
+        label = "model analysis failed" if mode == "analyze" else "script failed under torch.profiler"
+        detail = {**run, "stdout": run["stdout"][-2000:], "stderr": run["stderr"][-4000:]}
+        return {"error": label, "detail": detail}
+    marker = "HOTKERNEL_JSON "
+    for line in reversed(run["stdout"].splitlines()):
+        if line.startswith(marker):
+            return {**json.loads(line[len(marker):]), "cmd": run["cmd"], "worker_s": run["wall_s"]}
+    return {"error": "no profiler output found", "stdout_tail": run["stdout"][-2000:]}
+
+
+def _shorten_profile_names(trace: dict) -> None:
+    for entry in trace.get("kernels", []):
+        entry["short_name"] = _short_kernel_name(entry["name"])
+        entry["name"] = entry["name"][:160]
 
 
 @mcp.tool()
@@ -399,41 +351,17 @@ def torch_trace(script: str, top: int = 15, args: list[str] | None = None,
     prepare_profile() returning a no-arg callable, or TARGET and baseline_fn, profile_fn,
     or a function named after the file. The default profiles the full script.
     """
-    py, err = _python_or_error()
-    if err:
-        return err
-    with tempfile.NamedTemporaryFile("w", suffix="_hotkernel_torchprof.py", delete=False) as f:
-        f.write(_TORCH_PROF_RUNNER)
-        runner = f.name
-    try:
-        # Targets skip their L2-flush scaffolding under this variable so it does not show up
-        # as the top kernel; timing tools (bench, verify) never set it.
-        r = _run([py, runner, script, str(top), *(args or [])], cwd=cwd, timeout=timeout,
-                 env={"HOTKERNEL_NO_FLUSH": "1", "HOTKERNEL_TRACE_WARM": str(int(warm))})
-    finally:
-        try:
-            os.unlink(runner)
-        except OSError:
-            pass
-    if "error" in r:
-        return r
-    if r["returncode"] != 0:
-        return {"error": "script failed under torch.profiler", "detail": r}
-    for line in reversed(r["stdout"].splitlines()):
-        if line.startswith("HOTKERNEL_JSON "):
-            out = json.loads(line[len("HOTKERNEL_JSON "):])
-            for k in out.get("kernels", []):
-                k["short_name"] = _short_kernel_name(k["name"])
-                k["name"] = k["name"][:160]
-            out["cmd"] = r["cmd"]
-            out["note"] = (
-                "Warm trace of repeated calls on the prepared inputs. Use verify() for timing."
-                if warm else
-                "Whole-script trace includes setup, reference, correctness checks and warmup. "
-                "Use verify() for timing."
-            )
-            return out
-    return {"error": "no profiler output found", "stdout_tail": r["stdout"][-2000:]}
+    out = _run_torch_worker("warm" if warm else "full", script, top, args, cwd, timeout)
+    if "error" in out:
+        return out
+    _shorten_profile_names(out)
+    out["note"] = (
+        "Warm trace of repeated calls on the prepared inputs. Use verify() for timing."
+        if warm else
+        "Whole-script trace includes setup, reference, correctness checks and warmup. "
+        "Use verify() for timing."
+    )
+    return out
 
 
 @mcp.tool()
@@ -941,6 +869,99 @@ def compare_hub(baseline: str, operation: str | None = None, n: int = 5, warmup:
     }
 
 
+def _model_roofline(device: str, flops_per_call: int, assumptions: dict) -> dict:
+    spec = gpus.lookup(device)
+    if not spec:
+        return {"error": f"No roofline entry for {device}"}
+    result = {"device_peaks": spec.as_dict(), "estimated_flops_for_profiled_ops": flops_per_call}
+    if not isinstance(assumptions, dict):
+        return {**result, "error": "ROOFLINE must be a dict"}
+    dtype = assumptions.get("dtype")
+    if not dtype:
+        return result
+    try:
+        peak = gpus.roofline(spec, dtype=dtype)["peak_tflops"]
+        if flops_per_call > 0:
+            result["compute_floor_for_profiled_ops_ms"] = round(flops_per_call / (peak * 1e9), 6)
+        result["dtype_assumed"] = dtype
+        if "flops" in assumptions or "bytes" in assumptions:
+            flops = float(assumptions.get("flops", -1))
+            min_bytes = float(assumptions.get("bytes", 0))
+            if not (math.isfinite(flops) and flops >= 0 and math.isfinite(min_bytes) and min_bytes > 0):
+                raise ValueError("ROOFLINE requires both nonnegative flops and positive bytes")
+            result["declared_workload"] = gpus.roofline(spec, flops, min_bytes, dtype)
+    except (ValueError, TypeError) as error:
+        result["error"] = str(error)
+    return result
+
+
+def _model_hub_candidates(aten_ops: set[str]) -> list[dict]:
+    from .hub import HUB_KERNELS
+
+    matches = []
+    if "aten::rms_norm" in aten_ops:
+        matches.append(("rmsnorm", "Check epsilon, weight, dtype and input shape."))
+    if {"aten::silu", "aten::mul"} <= aten_ops:
+        matches.append(("silu_and_mul", "Check that SiLU feeds the multiply and uses a packed input."))
+    return [
+        {"operation": operation, "check": check,
+         "kernels": [entry.provenance() for entry in HUB_KERNELS[operation].values()]}
+        for operation, check in matches
+    ]
+
+
+@mcp.tool()
+def analyze_model(script: str, n: int = 20, top: int = 10, try_compile: bool = False,
+                  args: list[str] | None = None, cwd: str | None = None,
+                  timeout: int = _DEFAULT_TIMEOUT) -> dict:
+    """Run a repeatable single-GPU PyTorch inference workload in one interpreter.
+
+    The script exports prepare_profile(), which prepares the model and representative inputs
+    and returns a no-arg callable. Reports synchronized call latency, peak Torch VRAM,
+    warmed CPU/CUDA hotspots, hardware peaks and compatible Hub kernel leads.
+    try_compile adds a correctness check and interleaved timing against torch.compile.
+    """
+    if n < 2 or top < 1:
+        return {"error": "Use n >= 2 and top >= 1"}
+    start = time.perf_counter()
+    report = _run_torch_worker("analyze", script, top, args, cwd, timeout, n=n,
+                               try_compile=try_compile)
+    if "error" in report:
+        return report
+
+    trace = report["profile"]
+    _shorten_profile_names(trace)
+    samples = report.pop("samples_ms")
+    report["latency"] = {
+        **_stats(samples),
+        "p50_ms": round(statistics.median(samples), 5),
+        "p95_ms": round(statistics.quantiles(samples, n=100, method="inclusive")[94], 5),
+        "serial_calls_per_s": round(1000 / statistics.fmean(samples), 2),
+    }
+    report["roofline"] = _model_roofline(
+        report["device"]["name"], trace["estimated_flops_per_call"],
+        report.pop("roofline_assumptions"),
+    )
+    report["hub_candidates"] = _model_hub_candidates(set(trace.pop("aten_ops")))
+    checks = []
+    if trace["tensor_copy_calls"]:
+        checks.append("Inspect aten::copy_ input shapes and strides to identify avoidable copies.")
+    if trace["kernels"]:
+        name = trace["kernels"][0]["short_name"]
+        checks.append(f"Use Nsight Compute on {name} for memory and compute counters.")
+    checks.append("Use Nsight Systems to measure CPU launch gaps, transfers and overlap.")
+    report["next_checks"] = checks
+    if "compile" in report and "error" not in report["compile"]:
+        trial = report["compile"]
+        _shorten_profile_names(trial["profile"])
+        trial["profile"].pop("aten_ops")
+        trial["comparison"] = _decide(
+            trial.pop("eager_ms"), trial.pop("compiled_ms"), [True] * n, [True] * n, [],
+        )
+    report["time_to_report_s"] = round(time.perf_counter() - start, 3)
+    return report
+
+
 _LEADERBOARD_INTRO = """# Leaderboard
 
 Every row below is generated by the `record()` tool from the JSON logs in `results/<target>/`;
@@ -1149,8 +1170,7 @@ def new_target(target: str, from_: str, shape: str, dtype: str = "bf16",
 
 
 def main() -> None:
-    """`hotkernel` starts the MCP server over stdio (what `uvx hotkernel` in an MCP config
-    runs); `hotkernel new ...` scaffolds a target; `hotkernel --version` prints the version."""
+    """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
     argv = sys.argv[1:]
     if argv and argv[0] == "new":
         from .newtarget import main as new_main
@@ -1169,6 +1189,20 @@ def main() -> None:
         result = compare_hub(options.baseline, options.operation, options.n, options.warmup)
         print(json.dumps(result, indent=2))
         sys.exit(1 if "error" in result or result["status"] == "unavailable" else 0)
+    if argv and argv[0] == "analyze":
+        import argparse
+
+        parser = argparse.ArgumentParser(
+            prog="hotkernel analyze", description="Measure and profile a warmed PyTorch model.",
+        )
+        parser.add_argument("script", help="Python file exporting prepare_profile().")
+        parser.add_argument("-n", type=int, default=20, help="Number of measured calls.")
+        parser.add_argument("--top", type=int, default=10, help="Rows per profile table.")
+        parser.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
+        options = parser.parse_args(argv[1:])
+        result = analyze_model(options.script, options.n, options.top, options.try_compile)
+        print(json.dumps(result, indent=2))
+        sys.exit(int("error" in result))
     if argv and argv[0] in ("--version", "-V"):
         print(f"hotkernel {__version__}")
         return
@@ -1176,6 +1210,7 @@ def main() -> None:
         print("usage: hotkernel            start the MCP server (stdio)\n"
               "       hotkernel new ...    scaffold a target from your function (see `hotkernel new -h`)\n"
               "       hotkernel hub ...    compare ready Hub kernels (see hotkernel hub -h)\n"
+              "       hotkernel analyze ... profile a PyTorch model (see hotkernel analyze -h)\n"
               "       hotkernel --version")
         return
     mcp.run()
