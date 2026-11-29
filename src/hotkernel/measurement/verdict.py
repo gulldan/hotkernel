@@ -40,6 +40,13 @@ def bandwidth(
     return out
 
 
+def noise_ms(a: dict[str, Any], b: dict[str, Any]) -> float:
+    """Return 2 * sqrt(std_a^2/n_a + std_b^2/n_b): what a gap between two means must exceed."""
+    return 2.0 * math.sqrt(
+        sum(float(s.get("std_ms") or 0) ** 2 / (s.get("n") or 1) for s in (a, b))
+    )
+
+
 def decide(  # noqa: PLR0913, PLR0917 -- the two sides' samples, checks and contract findings
     b: list[float],
     c: list[float],
@@ -68,11 +75,10 @@ def decide(  # noqa: PLR0913, PLR0917 -- the two sides' samples, checks and cont
         out.update(
             verdict="invalid",
             speedup=None,
-            reason="baseline and candidate disagree on "
+            reason="the timed runs disagree with the baseline on "
             + ", ".join(mismatch)
-            + "; a candidate must hand its function to the baseline's run() and keep "
-            "its target, shapes, rotation, derived inputs, dtype, iters, seed, "
-            "tolerances or exact mode, edge cases, reference and timing, on the same GPU",
+            + "; a candidate must hand its function to the baseline's run() and change "
+            "nothing the baseline's contract_fields name, on the same GPU",
         )
         return out
     if escaped:
@@ -103,9 +109,8 @@ def decide(  # noqa: PLR0913, PLR0917 -- the two sides' samples, checks and cont
         )
         return out
     n = min(len(b), len(c))
-    sb, sc = out["baseline"]["std_ms"], out["candidate"]["std_ms"]
     delta = out["baseline"]["mean_ms"] - out["candidate"]["mean_ms"]
-    threshold = 2.0 * math.sqrt(sb**2 / n + sc**2 / n)
+    threshold = noise_ms(out["baseline"], out["candidate"])
     significant = abs(delta) > threshold
     speedup = out["baseline"]["mean_ms"] / out["candidate"]["mean_ms"]
     verdict = ("faster" if delta > 0 else "slower") if significant else "inconclusive"

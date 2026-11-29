@@ -10,13 +10,13 @@ hotkernel 是一个 MCP server 加一个 skill（`kernel-speedrun`），给 Clau
 
 ## 工作流程
 
-1. **分析模型。** `analyze_model` 运行你的脚本，报告 p50/p95 延迟、峰值显存、CPU 和 GPU 热点、最耗时的 kernel 和算子、已剖析算子的计算下限，以及可以替换某个算子的 Hugging Face kernel。`--try-compile` 额外对比 `torch.compile`。TensorRT 引擎用 `profile_tensorrt` 做同样的事。
+1. **分析模型。** `analyze_model` 运行你的脚本，报告 p50/p95 延迟、峰值显存、CPU 和 GPU 热点、最耗时的 kernel 和算子、已剖析算子的计算下限、可以替换某个算子的 Hugging Face kernel，并为每个仅凭形状就能重建的热点算子给出现成的 `hotkernel new` 命令。`--try-compile` 额外对比 `torch.compile`。TensorRT 引擎用 `profile_tensorrt` 做同样的事。
 2. **隔离一个热点算子。** `new_target` 把任意 PyTorch 函数变成一个目标：固定的基线、要修改的候选，以及两者共同导入的契约。对 `silu_and_mul` 和 `rmsnorm`，`compare_hub` 先试现成的 Hub kernel。
 3. **了解这块 GPU。** `gpu_info` 给出架构、tensor core 支持的类型，以及 tile 必须满足的上限。`calibrate` 用 SM 上的 kernel 实测读、写和拷贝带宽，并按类型实测库 GEMM 峰值，`roofline` 把它们作为规格表之外更现实的参考：一次调用读和写的字节各按自己的实测速率计算。这是参考值，不是硬性下限：调得好的 kernel 可以超过它。
 4. **按 NVIDIA 的顺序观察。** `torch_trace` 或 `profile`（nsys）找出占主导的 kernel。先确认数字可信（`gpu_state`、`launch_bound`），再看 grid 能否占满 GPU（`waves_per_sm`）。然后用 `roofline` 和 `profile` 里 ncu 的分诊（`triage.decision`、最主要的 warp 停顿原因）找出唯一的瓶颈。受访存限制的 kernel 依次看合并访问、在途字节数、L2 复用和 tile 遍历顺序，最后是融合；受算力限制的依次看最忙的流水线、tile 大小和流水级数，最后是 persistent 或 stream-K，以及在基线容差内降低精度（`precisions`）。只有 warp 发射不足时才调 occupancy。`disasm` 读 SASS：tensor core 类型、拷贝、local memory。每次保留改动后都要重新观察：瓶颈会转移。
 5. **只改一处**候选代码。
 6. **验证。** `verify` 交替运行基线和候选，给出 `faster`、`slower`、`inconclusive`、`incorrect` 或 `invalid`。
-7. **保留或回滚。** `record` 记录每一次结果，并说明它是否超过目前最好的版本；保留的改动还要再复现两次。连续三次改动都没超过最好版本，或最好版本已经在实测参考值的 10% 以内时，循环停止。然后把胜出的版本放回模型，再分析一次。
+7. **保留或回滚。** `record` 记录每一次结果，并说明它是否超过目前最好的版本；保留的改动还要再复现两次。连续三次改动都没超过最好版本，或最好版本已经在实测参考值的 10% 以内时，循环停止。然后把胜出的版本放回模型：在 `prepare_profile()` 旁边导出 `prepare_candidate()`，`analyze_model` 会检查它的输出，并对整个模型给出同样的裁决。
 
 ## 安装
 
@@ -52,6 +52,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 
 - 模型脚本需要 `prepare_profile()`：以 eval 模式加载模型，在一块 GPU 上准备有代表性的输入，返回一个无参函数，每次调用跑一次推理（[示例](./examples/swiglu_model.py)）。默认输出 JSON，`--summary` 在本地打印文本报告，无需连接 agent。
 - `ROOFLINE = {"dtype": "bf16"}` 指定用于比较整模型 p50 有效吞吐量的硬件精度。默认估算涵盖 PyTorch 能统计的 GPU 运算。后端不提供运算计数时，可以指定每次推理的 `flops`，已知流量时可指定 `bytes` 来估算有效带宽。`hotkernel calibrate` 提供实测参考值。`--try-compile` 可用 `assert_output(actual, expected)` 检查精度。
+- 要测量一处改动对整个模型的效果，加上 `prepare_candidate()`：同一个工作负载，但已换上改动，返回它自己的无参函数。报告里会多出 `candidate`：与 `prepare_profile()` 的工作负载对比输出（定义了 `assert_output` 就用它），并交替计时两者，给出裁决。两个模型同时在 GPU 上，显存紧张时请共享权重。
 - `hotkernel new` 也接受你自己的函数：`--from ./mykernels.py:fused --extra w:4096`。结果必须逐位一致时加 `--exact`。
 - 在自带示例上无人值守地跑循环：`scripts/run_agent_loop.sh --target rmsnorm`（无界面的 Claude Code，限定时间和 `verify` 次数）。
 
@@ -59,7 +60,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 
 | 工具 | 命令行 | 做什么 |
 |---|---|---|
-| `analyze_model` | `hotkernel analyze` | 测量完整模型调用，剖析 CPU 和 CUDA 活动，并将有效吞吐量与 GPU 峰值对比。可选文本摘要和 `torch.compile` 对比 |
+| `analyze_model` | `hotkernel analyze` | 测量完整模型调用，剖析 CPU 和 CUDA 活动，并将有效吞吐量与 GPU 峰值对比。为热点算子给出现成的 `new_target` 参数，对 `prepare_candidate()` 相对原模型给出裁决，可选文本摘要和 `torch.compile` 对比 |
 | `profile_tensorrt` | `hotkernel tensorrt` | 用 `trtexec` 测 TensorRT 引擎并按耗时排列各层，或重读已保存的导出文件 |
 | `compare_hub` | `hotkernel hub` | 针对你的基线，核对并计时固定版本的 Hugging Face `silu_and_mul` 和 `rmsnorm` kernel |
 | `new_target` | `hotkernel new` | 从任意 PyTorch 函数生成基线、候选和契约 |
@@ -72,15 +73,17 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 | `top_kernels` | | 重读已保存的 nsys 或 ncu CSV |
 | `memory_transfers` | `hotkernel transfers` | 从 nsys SQLite 导出里按 GPU 和方向统计 CUDA 拷贝量和耗时 |
 | `disasm` | | 二进制文件，或 Triton、CuTe DSL、TileLang、cuTile、torch 扩展缓存里某个 kernel 的 PTX 或 SASS；`sass_summary` 列出 tensor core 类型、TMA 与 cp.async 的使用、访存宽度、local memory、每个 kernel 的资源和指令最多的源码行 |
-| `verify` | | 交替运行基线和候选：加速比和裁决、每一侧的 `launch_bound` 和有效 GB/s，以及 GPU 状态；出现 `stream_escape` 时返回 `invalid` |
-| `record` | | 把结果写到 `results/<target>/`，重建 `LEADERBOARD.md`，并说明是否保留这次改动 |
+| `verify` | | 交替运行基线和候选：加速比和裁决、每一侧的 `launch_bound` 和有效 GB/s、GPU 状态，以及两个脚本的路径和 SHA-256；出现 `stream_escape`，或任何一次计时运行偏离基线的契约时，返回 `invalid` |
+| `record` | | 把结果和候选文件的副本写到 `results/<target>/`，重建 `LEADERBOARD.md`，并说明是否保留这次改动，或该退回到哪个已保存的文件 |
 
 ## 为什么这些数字可信
 
 - **契约在基线里。** shape、dtype、种子、参考实现、容差、输入轮换和计时器都写在基线和它的 `_hotkernel_contract.py` 里。候选只提供一个函数，结果只由 `record` 写入。
 - **容差是锁定的。** 候选在 shape、dtype、迭代次数、种子、rtol/atol、精确模式、参考实现、计时协议或 GPU 上与基线不同时，`verify` 返回 `invalid`。想试更低精度，就在创建目标时设定你能接受的容差（`--rtol`、`--atol`），或从量化后的输入开始（`--derive`、`--reference`）。
-- **计时的输出也要检查。** 第一次调用、每个额外测试用例，以及计时结束时仍在显存里的每个输出，都会和参考结果比较。只要一次不符，裁决就是 `incorrect`，不报告加速比。
-- **更快必须超出噪声。** 基线和候选在同一块 GPU 上交替各跑 n 次。只有差距超过 `2 * sqrt(std_b²/n + std_c²/n)` 才算 `faster`，差距更小就是 `inconclusive`。
+- **计时的输出也要检查。** 第一次调用、每个额外测试用例，以及计时结束时仍在显存里的每个输出，都会和参考结果比较：先比 dtype 和 shape，再比数值。只要一次不符，裁决就是 `incorrect`，不报告加速比。脚本打印结果后又报错退出，算一次失败的运行，不算样本。
+- **每次运行都受契约约束。** 基线的结果列出它的契约字段，`verify` 在两个脚本的每一次计时运行里比较这些字段，而不只是第一次。候选可以往结果行里加字段，但不能替换结果行自己的字段。
+- **每一行都能重跑。** `record` 把 `verify` 实际运行的候选文件保存在日志旁边，所以即使从未提交，数字背后的代码也在磁盘上，退回最好版本只需复制文件。
+- **更快必须超出噪声。** 基线和候选在同一块 GPU 上交替各跑 n 次。只有差距超过 `2 * sqrt(std_b²/n + std_c²/n)` 才算 `faster`，差距更小就是 `inconclusive`。`record` 判断新的最好成绩时，对比之前的最好成绩用同一条规则。
 - **没有热缓存。** 计时器轮换使用总量超过两倍 L2 且不少于 512 MiB 的输入和输出缓冲区，每次调用都读冷数据，并为自己的显存流量付费。
 - **没有隐藏的工作。** 计时循环同时用主机时钟计时。在计时器看不到的流上运行的工作会让主机等待的时间超过 CUDA 事件测得的时间；此时目标输出 `stream_escape`，`verify` 返回 `invalid`。
 

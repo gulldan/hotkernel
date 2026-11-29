@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -28,28 +29,37 @@ def run(
     """Run a command and return the tail of its stdout and stderr.
 
     Each keeps max_out chars, so a chatty script cannot blow up the MCP response; tools that need
-    whole files write them to disk.
+    whole files write them to disk. On a timeout the command's whole process group is killed.
     """
     t0 = time.perf_counter()
     try:
-        p = subprocess.run(  # noqa: S603 -- argv list, no shell; running it is the tool's job
+        p = subprocess.Popen(  # noqa: S603 -- argv list, no shell; running it is the tool's job
             cmd,
             cwd=cwd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
             env={**os.environ, **(env or {})},
-            check=False,
+            start_new_session=True,  # its own process group, so a timeout can end all of it
         )
     except FileNotFoundError:
         return {"error": f"executable not found: {cmd[0]}", "cmd": cmd}
-    except subprocess.TimeoutExpired:
+    try:
+        stdout, stderr = p.communicate(timeout=timeout)
+    except BaseException as stopped:
+        # A timeout or Ctrl-C. Killing only the command would leave what it started (the
+        # script under nsys or ncu) running on the GPU through the next measurements.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        if not isinstance(stopped, subprocess.TimeoutExpired):
+            raise
         return {"error": f"timed out after {timeout}s", "cmd": cmd}
     return {
         "cmd": cmd,
         "returncode": p.returncode,
-        "stdout": p.stdout[-max_out:],
-        "stderr": p.stderr[-max_out:],
+        "stdout": stdout[-max_out:],
+        "stderr": stderr[-max_out:],
         "wall_s": round(time.perf_counter() - t0, 3),
     }
 

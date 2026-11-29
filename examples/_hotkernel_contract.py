@@ -204,13 +204,19 @@ def _bits(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous().reshape(-1).view(torch.uint8)
 
 
+def _kind(t: torch.Tensor) -> str:
+    return f"{t.dtype} {list(t.shape)}"
+
+
 class Target:
     """One kernel target: its inputs, reference, tolerances and timing, all in one place.
 
     shapes: name -> shape of every input, in call order. rotate: the names that get K distinct
     copies (the big streamed tensors); the others are shared across calls. reference(*inputs)
-    returns the correct output (usually the same math in fp32, cast back). flops is the nominal
-    flop count per call for roofline() and may be None.
+    returns the correct output (usually the same math in fp32, cast back); an output must have
+    its dtype, shape and device before its values are compared, in fp64 for an fp64 reference
+    and in fp32 otherwise. flops is the nominal flop count per call for roofline() and may be
+    None.
 
     derive (optional): a function from the dict of raw random tensors (named by `shapes`) to
     the dict of tensors the call actually takes, in call order. It is for inputs that cannot be
@@ -313,13 +319,12 @@ class Target:
         return list(itertools.islice(self.input_sets(), k))
 
     def _matches(self, out: torch.Tensor, ref: torch.Tensor) -> bool:
+        if (out.dtype, out.shape, out.device) != (ref.dtype, ref.shape, ref.device):
+            return False  # allclose would broadcast the shape and the casts below hide the dtype
         if self.exact:
-            return bool(
-                out.dtype == ref.dtype
-                and out.shape == ref.shape
-                and torch.equal(_bits(out), _bits(ref))
-            )
-        return bool(torch.allclose(out.float(), ref.float(), rtol=self.rtol, atol=self.atol))
+            return bool(torch.equal(_bits(out), _bits(ref)))
+        wide = torch.float64 if ref.dtype == torch.float64 else torch.float32
+        return bool(torch.allclose(out.to(wide), ref.to(wide), rtol=self.rtol, atol=self.atol))
 
     def first_failing_case(self, fn: Callable[..., torch.Tensor]) -> int | None:
         """Return the index of the first input tuple from cases() that fn gets wrong, or None."""
@@ -333,6 +338,31 @@ class Target:
             None,
         )
 
+    def contract(self) -> dict[str, Any]:
+        """Return what a candidate must leave as the baseline has it; verify() compares these."""
+        contract = {
+            "shape": list(self.shapes[self.primary]),
+            "dtype": str(self.dtype),
+            "iters": self.iters,
+            "seed": self.seed,
+            "protocol": PROTOCOL,
+            "timing": TIMING,
+            "target": self.name,
+            "shapes": {n: list(s) for n, s in self.shapes.items()},
+            "rotate": list(self.rotate),
+            "rtol": self.rtol,
+            "atol": self.atol,
+            "reference": self.reference_name,
+        }
+        if self.derive is not None:
+            contract["derive"] = self.derive_name
+            contract["inputs"] = list(self.input_names)  # derive()'s keys, known after a set
+        if self.exact:
+            contract["exact"] = True
+        if self.cases is not None:
+            contract["cases"] = getattr(self.cases, "__name__", "cases")
+        return contract
+
     def run(
         self, fn: Callable[..., torch.Tensor], impl: str, extra: dict[str, Any] | None = None
     ) -> None:
@@ -342,6 +372,8 @@ class Target:
         and on every timed call still held at the end (one per input set); the exit code is 1 if
         any of them does not match. read_bytes + write_bytes = min_bytes: the output is the write,
         the rotated (or derived) inputs, or the rest of a stated min_bytes, are the reads.
+        contract_fields names the fields verify() holds a candidate to. extra adds fields of the
+        caller's own (a kernel's config); a name the line already uses is an error.
         The candidate's only job is to pass fn.
         """
         rotated_bytes = sum(
@@ -361,6 +393,7 @@ class Target:
         failed_case = self.first_failing_case(fn)
         ref0 = self.reference(*inputs[0])  # set 0's timed output is checked against it again
         ok = self._matches(out, ref0) and failed_case is None
+        out_kind, ref_kind = _kind(out), _kind(ref0)
         if self.derive is not None:  # what actually differs between sets after derive()
             rotated_bytes = sum(
                 _nbytes(a) for a, b in zip(inputs[0], inputs[1], strict=True) if a is not b
@@ -382,6 +415,7 @@ class Target:
         min_bytes = pair_bytes if self.min_bytes is None else self.min_bytes
         read_bytes, write_bytes = split_bytes(min_bytes, out_bytes)
         properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+        contract = self.contract()
         line = {
             "ms": round(ms, 5),
             "batch_ms": round(timing["batch_ms"], 5),
@@ -389,18 +423,8 @@ class Target:
             "launch_bound": timing["launch_bound"],
             "stream_escape": timing["stream_escape"],
             "ok": ok,
-            "shape": list(self.shapes[self.primary]),
-            "dtype": str(self.dtype),
-            "iters": self.iters,
-            "seed": self.seed,
-            "protocol": PROTOCOL,
-            "timing": TIMING,
-            "target": self.name,
-            "shapes": {n: list(s) for n, s in self.shapes.items()},
-            "rotate": list(self.rotate),
-            "rtol": self.rtol,
-            "atol": self.atol,
-            "reference": self.reference_name,
+            **contract,
+            "contract_fields": list(contract),
             "rotation_k": k,
             "rotation_bytes": k * pair_bytes,
             "rotation_sizing_bytes": sizing,
@@ -416,16 +440,16 @@ class Target:
         }
         if getattr(properties, "uuid", None):
             line["gpu_uuid"] = str(properties.uuid)
-        if self.derive is not None:
-            line["derive"] = self.derive_name
-            line["inputs"] = list(self.input_names)
         if self.flops is not None:
             line["flops"] = self.flops
-        if self.exact:
-            line["exact"] = True
         if self.cases is not None:
-            line["cases"] = getattr(self.cases, "__name__", "cases")
             line["cases_failed_at"] = failed_case
+        if out_kind != ref_kind:
+            line["output_mismatch"] = f"the output is {out_kind}, the reference {ref_kind}"
+        taken = sorted(set(extra or {}) & set(line))
+        if taken:
+            msg = f"extra may add fields to the line, not replace its own: {taken}"
+            raise ValueError(msg)
         line.update(extra or {})
         print(json.dumps(line))  # noqa: T201 -- the target's result is this JSON line
         sys.exit(0 if ok else 1)

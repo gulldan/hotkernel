@@ -115,6 +115,53 @@ def test_contract_exact_mode_compares_bits() -> None:
     assert exact._matches(u8.t().contiguous().t(), u8)  # layout does not matter, values do
 
 
+def test_contract_wants_the_references_dtype_and_shape_before_its_values() -> None:
+    torch = pytest.importorskip("torch")
+    ref = torch.ones(4, 8, dtype=torch.bfloat16)
+    bf16 = _contract_target(dtype="bf16")
+    assert bf16._matches(ref.clone(), ref)
+    assert not bf16._matches(ref.float(), ref)  # the same values in fp32: twice the bytes
+    assert not bf16._matches(torch.ones((), dtype=torch.bfloat16), ref)  # allclose broadcasts
+    assert not bf16._matches(ref[None], ref)
+    one = torch.ones(3, dtype=torch.float64)
+    fp64 = _contract_target(dtype="fp64")  # rtol 1e-8, atol 1e-10
+    assert fp64._matches(one + 4e-9, one)
+    assert not fp64._matches(one + 4e-8, one)  # fp32 would round the error away
+
+
+def test_contract_extra_adds_fields_and_replaces_none(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("Target.run times on a CUDA device")
+    t = _contract_target(shapes={"x": (1 << 20,)}, reference=lambda x: x * 2, iters=5)
+    with pytest.raises(ValueError, match=r"not replace its own: \['ms', 'ok'\]"):
+        t.run(lambda x: x * 2, impl="cheat", extra={"ms": 0.001, "ok": True, "config": "a"})
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        t.run(lambda x: (x * 2).double(), impl="wide", extra={"config": "BLOCK=64"})
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert (line["ok"], line["config"]) == (False, "BLOCK=64")
+    assert line["output_mismatch"] == (
+        "the output is torch.float64 [1048576], the reference torch.float32 [1048576]"
+    )
+    assert line["contract_fields"] == [
+        "shape",
+        "dtype",
+        "iters",
+        "seed",
+        "protocol",
+        "timing",
+        "target",
+        "shapes",
+        "rotate",
+        "rtol",
+        "atol",
+        "reference",
+    ]
+
+
 def test_contract_cases_name_the_first_failure() -> None:
     torch = pytest.importorskip("torch")
 
@@ -196,6 +243,15 @@ def test_new_target_exact_flag(tmp_path: Path) -> None:
     assert args.exact is True
     tool = new_target("cvt3", "torch:relu", "16", out_dir=str(tmp_path), exact=True)
     assert "EXACT = True" in Path(tool["files"]["baseline"]).read_text(encoding="utf-8")
+
+
+def test_new_target_runs_an_fp64_reference_in_fp64(tmp_path: Path) -> None:
+    r = new_target("sq", "torch:square", "16", dtype="fp64", out_dir=str(tmp_path))
+    baseline = Path(r["files"]["baseline"]).read_text(encoding="utf-8")
+    assert "return reference_fn(x.double()).to(x.dtype)" in baseline
+    assert "reference_name='torch:square in fp64'" in baseline
+    bf16 = new_target("sq2", "torch:square", "16", out_dir=str(tmp_path))
+    assert "reference_fn(x.float())" in Path(bf16["files"]["baseline"]).read_text(encoding="utf-8")
 
 
 def test_new_target_scaffolds_three_files(  # noqa: PLR0915 -- one scenario, end to end

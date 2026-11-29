@@ -53,8 +53,10 @@ Rules
    rows). A `keep: true` counts only after the kept candidate reproduces: verify() it twice
    more, record() each, and keep it only if all three verdicts are `faster` (the re-runs are
    not new hypotheses). Keep the change only then; otherwise restore your previous best in the
-   candidate before the next hypothesis (`equivalent_to_best: true` means a re-run within
-   noise: nothing to revert). Stop after three consecutive `keep: false` counted from your
+   candidate before the next hypothesis: Read the file record() names as
+   `previous_best_candidate_copy` and write it back (`equivalent_to_best: true` means a
+   re-run within noise: nothing to revert). Do not edit the candidate between verify() and
+   record(), or its copy is not saved. Stop after three consecutive `keep: false` counted from your
    first reproduced `keep: true` (the unchanged-candidate control does not count), or when the best
    candidate mean is within 10% of `roofline(...).attainable_ms_measured` (`attainable_ms`
    only without a calibration). If your candidate autotunes,

@@ -8,16 +8,19 @@ can read them instead of crashing):
   calibrate     measure read/write/copy bandwidth and GEMM TFLOPS on this card, cache for roofline
   bench         run a script n times, collect the JSON timing line it prints, return mean/std/min
   torch_trace   run a script under torch.profiler, return the top CUDA kernels by GPU time
-  analyze_model measure a prepared model, profile hotspots, and optionally try torch.compile
+  analyze_model measure a prepared model, profile hotspots, offer targets for hot ops, and
+                compare prepare_candidate() or torch.compile with the model as it is
   profile_tensorrt measure an engine with trtexec or read its timing and layer exports
   profile       run a command under Nsight Systems or Nsight Compute, return a parsed report
   memory_transfers read CUDA copy volumes and times from a saved Nsight Systems SQLite export
   top_kernels   read a saved profile report and return the n heaviest kernels
   disasm        PTX/SASS of a binary or a cached kernel: tensor-core types, copies, resources
-  verify        baseline vs candidate, interleaved, n runs each: speedup + verdict
+  verify        baseline vs candidate, interleaved, n runs each, every run held to the
+                baseline's contract: speedup + verdict
                 (faster / slower / inconclusive / incorrect / invalid)
   compare_hub   benchmark pinned Hugging Face kernels and compare their warmed CUDA traces
-  record        write a verify result to results/<target>/ and append the LEADERBOARD row
+  record        write a verify result and the candidate file to results/<target>/ and
+                rebuild the LEADERBOARD
   new_target    scaffold baseline + blank candidate + vendored contract from the user's function
 
 Design rules:
@@ -63,7 +66,8 @@ _INSTRUCTIONS = (
     "bench and torch_trace run the script with HOTKERNEL_PYTHON (your torch/Triton "
     "interpreter). profile needs nsys/ncu on PATH; without them use torch_trace. Every "
     "timing carries n/mean/std; report speedups only against the measured baseline. "
-    "For a full PyTorch workload with prepare_profile(), start with analyze_model. "
+    "For a full PyTorch workload with prepare_profile(), start with analyze_model; add "
+    "prepare_candidate() to it to get the verdict for the whole model after a kernel win. "
     "For a TensorRT engine, use profile_tensorrt for latency and layer timings. "
     "For supported operations, compare_hub tries ready Hugging Face kernels first."
 )

@@ -9,6 +9,7 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import types
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -1237,3 +1238,31 @@ def test_sass_summary_types_tcgen05_by_family_and_never_calls_unknown_emulation(
     assert binary["tensor_core_types"] == {"unknown": 1}
     assert binary["note"].startswith("unknown:")
     assert "not emulation" in binary["note"]
+
+
+def test_warm_trace_of_a_scaffolded_candidate_profiles_the_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+    worker: Any,  # noqa: ANN401 -- the worker module
+) -> None:
+    """A candidate imports baseline_fn and run() but not TARGET, and defines its own function."""
+    target = types.SimpleNamespace(make_inputs=lambda k: [("first set",)] * k)
+    baseline = types.ModuleType("gelu_baseline")
+    vars(baseline)["TARGET"] = target
+    monkeypatch.setitem(sys.modules, "gelu_baseline", baseline)
+
+    def run() -> None:
+        """Stand in for what a candidate imports from its baseline."""
+
+    run.__module__ = "gelu_baseline"
+    candidate = {
+        "baseline_fn": lambda x: ("baseline", x),
+        "run": run,
+        "gelu_candidate": lambda x: ("candidate", x),
+    }
+    assert worker._target_call(candidate, "/t/gelu_candidate.py")() == ("candidate", "first set")
+    own = {"baseline_fn": candidate["baseline_fn"], "TARGET": target}
+    assert worker._target_call(own, "/t/gelu_baseline.py")() == ("baseline", "first set")
+    hub = {**candidate, "profile_fn": lambda x: ("hub kernel", x)}
+    assert worker._target_call(hub, "/t/gelu_candidate.py")() == ("hub kernel", "first set")
+    with pytest.raises(TypeError, match="profile_fn or a function named like the file"):
+        worker._target_call({"run": run}, "/t/other.py")

@@ -74,13 +74,24 @@ def render_summary(report: dict[str, Any]) -> str:
             lines.extend(
                 f"  {row[time_key] / steps:9.2f} us/call  {row['name']}" for row in trace[key]
             )
-    if trial := report.get("compile"):
-        lines.append("")
-        if "error" in trial:
-            lines.append(f"torch.compile  {trial['error']}")
-        else:
-            pair = trial["comparison"]
-            lines.append(f"torch.compile  {pair['verdict']}  ({pair['speedup']:g}x mean speedup)")
+    targets = [row["new_target"] for row in trace["ops"] if "new_target" in row]
+    if targets:
+        lines.extend(("", "Hot ops to isolate as they are"))
+        lines.extend(
+            f"  hotkernel new {t['target']} --from {t['from_']} --shape {t['shape']}"
+            f" --dtype {t['dtype']}" + (f" --extra {' '.join(t['extra'])}" if t["extra"] else "")
+            for t in targets
+        )
+    for key, label in (("candidate", "prepare_candidate()"), ("compile", "torch.compile")):
+        if trial := report.get(key):
+            lines.append("")
+            if "error" in trial:
+                lines.append(f"{label}  {trial['error']}")
+            else:
+                pair = trial["comparison"]
+                lines.append(
+                    f"{label}  {pair['verdict']}  ({pair['speedup']:g}x mean speedup of the model)"
+                )
     if leads := report["hub_candidates"]:
         lines.extend(("", "Hub candidates"))
         lines.extend(f"  {lead['operation']}  {lead['check']}" for lead in leads)
