@@ -86,10 +86,10 @@ target, then rerun the full workload with the candidate in place.
   `profile(cmd, tool="ncu", ncu_kernel_regex=..., ncu_triage=True)`. ncu needs GPU counter
   access; without it, the loop runs on roofline and disasm alone. Without `ncu_triage`, ncu rows
   carry throughputs, occupancy, `waves_per_sm`, a `bound_hint` and ncu's own `hints`, but no
-  `triage`. Both give `metrics.memory_share_measured_pct`, the target's `min_bytes` over ncu's
-  `duration_us` against calibrate()'s bandwidth; where ncu has no DRAM metrics, it decides
-  `bound_hint` and `triage`, so run `calibrate()` first. `top_kernels(csv, tool=...)` re-reads a
-  saved report.
+  `triage`. Where ncu has no DRAM metrics, both give `metrics.memory_share_measured_pct`, the
+  target's `min_bytes` over ncu's `duration_us` against calibrate()'s bandwidth, and it decides
+  `bound_hint` and `triage`, so run `calibrate()` first there. `top_kernels(csv, tool=...)`
+  re-reads a saved report.
 - After the candidate's first compile, `disasm("cache", kernel=<kernel name>)`. It searches
   the Triton (also Gluon and Helion), CuTe DSL (needs `CUTE_DSL_KEEP=cubin` and
   `CUTE_DSL_DUMP_DIR`), TileLang, cuTile and torch-extension caches and says which cache the

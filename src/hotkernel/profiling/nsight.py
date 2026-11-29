@@ -67,10 +67,7 @@ _NCU_NOTE = (
     "every pass (ncu_cache_control='none' keeps them). ncu_clock_control='none' leaves the "
     "clocks as they run, as verify() does; 'base' or 'boost' (Nsight Compute 2025.4+) lock them, "
     "ncu's own default (base before 2026.1, boost from 2026.1). duration_us is still ncu's: "
-    "verify() decides time, ncu says why. memory_share_measured_pct divides min_bytes by that "
-    "replayed duration_us; above 100% means part of min_bytes stayed in L2 during the replay "
-    "(writes not yet written back when the kernel ended, or warm data with "
-    "ncu_cache_control='none'). verify()'s share_of_measured_gbs is the steady-state number"
+    "verify() decides time, ncu says why"
 )
 
 
@@ -106,10 +103,11 @@ def profile(  # noqa: PLR0913 -- one keyword per profiler option the agent may s
     metrics_absent lists the rest (DRAM bytes, on a device without DRAM counters). ncu_source=True
     (implies ncu_triage) adds the 10 SASS instructions with the most stall samples, their stall
     reason and source line (kernels built with -lineinfo; Triton keeps line info).
-    Both modes give each launch memory_share_measured_pct: the target's min_bytes over ncu's
-    duration_us, in % of calibrate()'s measured bandwidth (memory_share_source says how, or why
-    it is unknown). Where ncu has no DRAM metrics, its memory % covers only L1 and L2, so this
-    share decides bound_hint and the triage instead, and neither says latency without it.
+    Where ncu has no DRAM metrics, its memory % covers only L1 and L2: there both modes give
+    each launch memory_share_measured_pct, the target's min_bytes over ncu's duration_us in % of
+    calibrate()'s measured bandwidth (memory_share_source says how, or why it is unknown), which
+    decides bound_hint and the triage, and neither says latency without it. With DRAM metrics,
+    DRAM decides and the share is left out.
     ncu_clock_control: 'none' (default) leaves the clocks as they run, as verify() does, so
     durations compare with nsys and verify(); 'base' or 'boost' (Nsight Compute 2025.4+) lock
     them, ncu's own default.

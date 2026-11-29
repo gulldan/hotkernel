@@ -479,6 +479,7 @@ def test_ncu_triage_and_source_command_lines_and_outputs(
     assert out["raw_csv"].endswith(".raw.csv")
     top = out["top"][0]
     assert top["metrics"]["traffic_ratio"] == 1.0  # min_bytes from the target's JSON line
+    assert not any(key.startswith("memory_share") for key in top["metrics"])  # DRAM decides
     assert top["triage"]["decision"] == "5"
     assert "hot_instructions" not in out
 
@@ -535,9 +536,10 @@ def test_ncu_triage_drops_its_metrics_once_when_the_metric_query_fails(
 def test_memory_share_from_min_bytes_duration_and_calibration() -> None:
     share = nsight.reports.memory_share(636.13, 134234112, 223.0)
     assert share["memory_share_measured_pct"] == 94.6
-    assert share["memory_share_source"] == (
-        "min_bytes / ncu duration_us = 211.0 GB/s, against calibrate()'s 223.0 GB/s"
+    assert share["memory_share_source"].startswith(
+        "min_bytes / ncu duration_us = 211.0 GB/s, against calibrate()'s 223.0 GB/s. "
     )
+    assert "above 100% means part of min_bytes stayed in L2" in share["memory_share_source"]
     uncalibrated = nsight.reports.memory_share(636.13, 134234112, None)
     assert uncalibrated == {
         "memory_share_measured_pct": None,
@@ -594,8 +596,10 @@ def test_without_dram_metrics_the_measured_share_decides_the_bound(tmp_path: Pat
     (k,) = nsight.reports.ncu_details_kernels(details, 10, 134234112, None)["kernels"]
     assert k["bound_hint"].startswith("unknown: ncu has no DRAM metrics on this device")
     assert k["metrics"]["memory_share_source"] == "unknown: calibrate() has not measured this GPU"
-    (k,) = nsight.reports.ncu_details_kernels(_no_dram_details(tmp_path, "10.60"), 10)["kernels"]
+    with_dram = _no_dram_details(tmp_path, "10.60")
+    (k,) = nsight.reports.ncu_details_kernels(with_dram, 10, 134234112, 223.0)["kernels"]
     assert k["bound_hint"].startswith("latency")  # DRAM at 10.6% of peak is evidence
+    assert "memory_share_measured_pct" not in k["metrics"]  # DRAM decides: no share beside it
 
     raw = tmp_path / "raw.csv"
     raw.write_text(_NO_DRAM_RAW)

@@ -166,8 +166,9 @@ def memory_share(
 ) -> dict[str, Any]:
     """Return memory_share_measured_pct: min_bytes over ncu's duration_us, in % of measured_gbs.
 
-    measured_gbs is calibrate()'s reference for the target's traffic, the one bench() and
-    verify() use; memory_share_source says where the number came from, or why it is unknown.
+    For launches without DRAM metrics. measured_gbs is calibrate()'s reference for the target's
+    traffic, the one bench() and verify() use; memory_share_source says where the number came
+    from, or why it is unknown.
     """
     if min_bytes is None or min_bytes <= 0:
         why = "no min_bytes (profile() reads it from a hotkernel target's JSON line)"
@@ -180,9 +181,20 @@ def memory_share(
         return {
             "memory_share_measured_pct": round(100 * gbs / measured_gbs, 1),
             "memory_share_source": f"min_bytes / ncu duration_us = {gbs:.1f} GB/s, against "
-            f"calibrate()'s {measured_gbs} GB/s",
+            f"calibrate()'s {measured_gbs} GB/s. ncu replays the kernel alone: above 100% means "
+            "part of min_bytes stayed in L2 (writes not yet written back when it ended, or warm "
+            "data with ncu_cache_control='none'); verify()'s share_of_measured_gbs is the "
+            "steady-state number",
         }
     return {"memory_share_measured_pct": None, "memory_share_source": f"unknown: {why}"}
+
+
+def _share_without_dram(
+    m: dict[str, Any], duration_us: float | None, min_bytes: float | None, gbs: float | None
+) -> None:
+    """Add memory_share() to a launch's metrics if it has no DRAM throughput, which decides."""
+    if "dram_throughput_pct" not in m:
+        m.update(memory_share(duration_us, min_bytes, gbs))
 
 
 def _bound_hint(m: dict[str, Any]) -> str | None:
@@ -226,7 +238,7 @@ def ncu_details_kernels(
 
     One row per (kernel launch, metric) with columns ID, Kernel Name, Block Size, Grid Size,
     Section Name, Metric Name, Metric Unit, Metric Value. min_bytes and measured_gbs give each
-    launch memory_share(), which bound_hint reads when the device has no DRAM metrics.
+    launch without DRAM metrics memory_share(), which bound_hint reads instead of DRAM.
     """
     p = Path(details_csv)
     lines = p.read_text().splitlines()
@@ -290,7 +302,7 @@ def ncu_details_kernels(
                 k["metrics"][key + "_unit"] = unit
     out = sorted(launches.values(), key=lambda k: -(k.get("duration_us") or 0.0))[:n]
     for k in out:
-        k["metrics"].update(memory_share(k.get("duration_us"), min_bytes, measured_gbs))
+        _share_without_dram(k["metrics"], k.get("duration_us"), min_bytes, measured_gbs)
         if (hint := _bound_hint(k["metrics"])) is not None:
             k["bound_hint"] = hint
     return {
@@ -561,7 +573,7 @@ def _raw_launch(
         k["duration_us"] = round(v["gpu__time_duration.sum"] / 1e3, 4)
     if "smsp__cycles_elapsed.avg.per_second" in v:  # Hz: the SM clock this launch ran at
         k["sm_frequency_mhz"] = round(v["smsp__cycles_elapsed.avg.per_second"] / 1e6)
-    m.update(memory_share(k.get("duration_us"), min_bytes, measured_gbs))
+    _share_without_dram(m, k.get("duration_us"), min_bytes, measured_gbs)
     k.update(metrics=m, top_stalls=top, occupancy_limiter=limiter)
     if (hint := _bound_hint(m)) is not None:
         k["bound_hint"] = hint
@@ -575,8 +587,8 @@ def ncu_raw_kernels(
     """Parse ncu's raw page (exact metric names, base units) into Compute Triage results.
 
     min_bytes, when the profiled command was a hotkernel target, gives traffic_ratio =
-    dram_bytes / min_bytes per launch and, with measured_gbs, memory_share(); both mean most
-    when one call of the target is one kernel.
+    dram_bytes / min_bytes per launch and, with measured_gbs, memory_share() for a launch
+    without DRAM metrics; both mean most when one call of the target is one kernel.
     """
     text = Path(raw_csv).read_text()
     rows = _csv_table(text, "ID")
