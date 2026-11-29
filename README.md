@@ -68,7 +68,7 @@ Your own model and kernels:
 | `roofline` | | Bound and attainable time for given flops and bytes; `precisions` repeats it for every tensor-core type |
 | `bench` | | Run a target n times: mean, std, min, achieved TFLOPS, effective GB/s and its share of the measured bandwidth, and the GPU state (throttling, other processes) |
 | `torch_trace` | | Top CUDA kernels and ops by device time, via `torch.profiler` |
-| `profile` | | Run a command under Nsight Systems or Nsight Compute and parse the result. nsys: kernels inside CUDA Graphs too, and the timed loop alone (`timed`). ncu: `ncu_triage` gives warp stalls, memory checks and NVIDIA's triage decision per kernel, `ncu_source` the hottest SASS instructions |
+| `profile` | | Run a command under Nsight Systems or Nsight Compute and parse the result. nsys: kernels inside CUDA Graphs too, and the timed loop alone (`timed`). ncu: `ncu_triage` gives warp stalls, memory checks and NVIDIA's triage decision per kernel, `ncu_source` the hottest SASS instructions. Where ncu has no DRAM metrics, the kernel's share of the calibrated bandwidth (`memory_share_measured_pct`) decides memory-bound versus latency |
 | `top_kernels` | | Re-read a saved nsys or ncu CSV |
 | `memory_transfers` | `hotkernel transfers` | CUDA copy volume and time by GPU and direction, from an nsys SQLite export |
 | `disasm` | | PTX or SASS of a binary or of a kernel from the Triton, CuTe DSL, TileLang, cuTile or torch-extension cache; `sass_summary` lists tensor-core types, TMA and cp.async use, access widths, local memory, per-kernel resources and the source lines with the most instructions |

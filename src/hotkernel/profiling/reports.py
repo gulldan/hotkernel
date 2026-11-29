@@ -149,13 +149,52 @@ _LATENCY_PCT = 60
 _BALANCED_POINTS = 10
 
 
+_MEASURED = "of the measured bandwidth"
+_SHARE_UNKNOWN = (
+    "unknown: ncu has no DRAM metrics on this device and the memory share is unknown, so low "
+    "L1/L2 throughput does not mean latency (see memory_share_source)"
+)
+
+
+def _dram_blind(m: dict[str, Any]) -> bool:
+    """No DRAM throughput and no measured memory share: ncu's memory % covers L1 and L2 only."""
+    return "dram_throughput_pct" not in m and m.get("memory_share_measured_pct") is None
+
+
+def memory_share(
+    duration_us: float | None, min_bytes: float | None, measured_gbs: float | None
+) -> dict[str, Any]:
+    """Return memory_share_measured_pct: min_bytes over ncu's duration_us, in % of measured_gbs.
+
+    measured_gbs is calibrate()'s reference for the target's traffic, the one bench() and
+    verify() use; memory_share_source says where the number came from, or why it is unknown.
+    """
+    if min_bytes is None or min_bytes <= 0:
+        why = "no min_bytes (profile() reads it from a hotkernel target's JSON line)"
+    elif measured_gbs is None:
+        why = "calibrate() has not measured this GPU"
+    elif duration_us is None or duration_us <= 0:
+        why = "ncu reported no duration"
+    else:
+        gbs = min_bytes / duration_us / 1e3
+        return {
+            "memory_share_measured_pct": round(100 * gbs / measured_gbs, 1),
+            "memory_share_source": f"min_bytes / ncu duration_us = {gbs:.1f} GB/s, against "
+            f"calibrate()'s {measured_gbs} GB/s",
+        }
+    return {"memory_share_measured_pct": None, "memory_share_source": f"unknown: {why}"}
+
+
 def _bound_hint(m: dict[str, Any]) -> str | None:
     """Name the more heavily used resource of a launch: the SMs or the busiest memory unit.
 
-    Not DRAM alone: narrow accesses can saturate L2 or L1 while DRAM idles (and some GPUs, such
-    as integrated ones, report no DRAM unit at all). None without SM and memory throughputs.
+    Not DRAM alone: narrow accesses can saturate L2 or L1 while DRAM idles. Without DRAM
+    metrics, memory_share_measured_pct stands in for DRAM; without it either, the hint never
+    says latency. None without SM and memory throughputs.
     """
     units = [(u, m.get(f"{u.lower()}_throughput_pct")) for u in ("DRAM", "L2", "L1")]
+    if "dram_throughput_pct" not in m:
+        units.append((_MEASURED, m.get("memory_share_measured_pct")))
     present = [(u, v) for u, v in units if v is not None]
     sm = m.get("sm_throughput_pct")
     if sm is None or not present:
@@ -165,25 +204,31 @@ def _bound_hint(m: dict[str, Any]) -> str | None:
         busier = "compute"
     elif unit == "DRAM":
         busier = "memory"
+    elif unit == _MEASURED:
+        busier = f"memory ({mem:.0f}% {unit})"
     else:
         busier = f"memory ({unit} {mem:.0f}%)"
     if max(mem, sm) >= _NEAR_LIMIT_PCT:
         return f"{busier}, close to the limit (>= {_NEAR_LIMIT_PCT}% of peak)"
     if max(mem, sm) < _LATENCY_PCT:
+        if _dram_blind(m):
+            return _SHARE_UNKNOWN
         return f"latency (neither memory nor SM above {_LATENCY_PCT}% of peak)"
     if abs(mem - sm) < _BALANCED_POINTS:
         return f"balanced (memory {mem:.0f}% and SM {sm:.0f}%, within {_BALANCED_POINTS} points)"
     return busier
 
 
-def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
+def ncu_details_kernels(
+    details_csv: str, n: int, min_bytes: float | None = None, measured_gbs: float | None = None
+) -> dict[str, Any]:
     """Parse the long-format CSV that `ncu --import <rep> --csv --page details` prints.
 
     One row per (kernel launch, metric) with columns ID, Kernel Name, Block Size, Grid Size,
-    Section Name, Metric Name, Metric Unit, Metric Value. Written against the documented format
-    and a synthetic fixture (tests/); not yet verified on hardware because ncu needs the
-    performance-counter permission (ERR_NVGPUCTRPERM) that profile() reports.
+    Section Name, Metric Name, Metric Unit, Metric Value. min_bytes and measured_gbs give each
+    launch memory_share(), which bound_hint reads when the device has no DRAM metrics.
     """
+    p = Path(details_csv)
     lines = p.read_text().splitlines()
     start = next(
         (i for i, line in enumerate(lines) if '"Metric Name"' in line or "Metric Name" in line),
@@ -245,6 +290,7 @@ def _top_kernels_ncu(p: Path, n: int) -> dict[str, Any]:
                 k["metrics"][key + "_unit"] = unit
     out = sorted(launches.values(), key=lambda k: -(k.get("duration_us") or 0.0))[:n]
     for k in out:
+        k["metrics"].update(memory_share(k.get("duration_us"), min_bytes, measured_gbs))
         if (hint := _bound_hint(k["metrics"])) is not None:
             k["bound_hint"] = hint
     return {
@@ -304,6 +350,8 @@ _SECTORS_PER_REQUEST_128BIT = 16
 _MAX_BANK_CONFLICT_PCT = 10
 _MAX_OVER_IDEAL = 2
 _NEXT = {
+    None: "state min_bytes in the target and run calibrate(), so memory_share_measured_pct can "
+    "tell memory-bound from latency-limited; verify()'s share_of_measured_gbs says the same",
     "1": "workload too small to fill the GPU: spread independent work over more blocks first",
     "3": "latency-limited: remove what keeps warps from issuing (top stall, occupancy limiter)",
     "4": "compute-heavy: find the limiting pipeline",
@@ -405,11 +453,17 @@ def _triage(m: dict[str, Any], stalls: list[dict[str, Any]], limiter: str | None
     `decision` is where the guide sends the launch: 1 (grid too small) before anything else, then
     3, 4, 5 or 4+5 from the SM-vs-memory split of decision 2, or 7 when either is at 80% or more
     and decision 5 finds nothing to fix. Decision 6 (source lines) is profile(ncu_source=True).
+    Without DRAM metrics, ncu's memory % covers L1 and L2 only: memory_share_measured_pct joins
+    it, and without that share a launch below 60% gets no decision rather than 3.
     """
     checks = _launch_checks(m)
     sm, mem = m.get("sm_throughput_pct"), m.get("memory_throughput_pct")
     if sm is None or mem is None:
         return {"decision": None, "checks": checks}
+    share = m.get("memory_share_measured_pct")
+    measured = ""
+    if "dram_throughput_pct" not in m and share is not None and share > mem:
+        mem, measured = share, f" ({_MEASURED}, no DRAM metrics)"
     high = max(sm, mem)
     occupancy = m.get("achieved_occupancy_pct")
     if occupancy is not None and occupancy < _LOW_OCCUPANCY_PCT and high < _NEAR_LIMIT_PCT:
@@ -417,14 +471,17 @@ def _triage(m: dict[str, Any], stalls: list[dict[str, Any]], limiter: str | None
             f"1: achieved occupancy {occupancy:.0f}% < {_LOW_OCCUPANCY_PCT}% (fine if tensor "
             "cores dominate)"
         )
-    if high < _LATENCY_PCT:
+    decision: str | None
+    if high < _LATENCY_PCT and _dram_blind(m):
+        decision, regime = None, "L1/L2 only and no memory share: memory-bound or latency, unknown"
+    elif high < _LATENCY_PCT:
         decision, regime = "3", f"both < {_LATENCY_PCT}%: latency-limited"
     elif abs(sm - mem) < _BALANCED_POINTS:
         decision, regime = "4+5", f"within {_BALANCED_POINTS} points: balanced"
     else:
         decision, regime = ("4", "compute-heavy") if sm > mem else ("5", "memory-heavy")
     near = f", >= {_NEAR_LIMIT_PCT}%: near the limit" if high >= _NEAR_LIMIT_PCT else ""
-    checks.append(f"2: SM {sm:.0f}% vs memory {mem:.0f}%: {regime}{near}")
+    checks.append(f"2: SM {sm:.0f}% vs memory {mem:.0f}%{measured}: {regime}{near}")
     checks += _issue_checks(m, stalls, limiter)
     fixes, notes = _memory_checks(m)
     checks += fixes + notes
@@ -460,7 +517,9 @@ def _limiter(v: dict[str, float]) -> str | None:
     return f"{'/'.join(k for k, x in limits.items() if x == low)} ({low:.0f} blocks per SM)"
 
 
-def _raw_launch(r: dict[str, str], min_bytes: float | None) -> dict[str, Any]:
+def _raw_launch(
+    r: dict[str, str], min_bytes: float | None, measured_gbs: float | None
+) -> dict[str, Any]:
     """One launch's row of the raw page: the Triage inputs, its top stalls and its decision."""
     v = {name: x for name, cell in r.items() if (x := parsing.num(cell)) is not None}
     m: dict[str, Any] = {key: v[name] for name, key in _RAW_METRICS.items() if name in v}
@@ -502,6 +561,7 @@ def _raw_launch(r: dict[str, str], min_bytes: float | None) -> dict[str, Any]:
         k["duration_us"] = round(v["gpu__time_duration.sum"] / 1e3, 4)
     if "smsp__cycles_elapsed.avg.per_second" in v:  # Hz: the SM clock this launch ran at
         k["sm_frequency_mhz"] = round(v["smsp__cycles_elapsed.avg.per_second"] / 1e6)
+    m.update(memory_share(k.get("duration_us"), min_bytes, measured_gbs))
     k.update(metrics=m, top_stalls=top, occupancy_limiter=limiter)
     if (hint := _bound_hint(m)) is not None:
         k["bound_hint"] = hint
@@ -509,11 +569,14 @@ def _raw_launch(r: dict[str, str], min_bytes: float | None) -> dict[str, Any]:
     return k
 
 
-def ncu_raw_kernels(raw_csv: str, n: int, min_bytes: float | None = None) -> dict[str, Any]:
+def ncu_raw_kernels(
+    raw_csv: str, n: int, min_bytes: float | None = None, measured_gbs: float | None = None
+) -> dict[str, Any]:
     """Parse ncu's raw page (exact metric names, base units) into Compute Triage results.
 
     min_bytes, when the profiled command was a hotkernel target, gives traffic_ratio =
-    dram_bytes / min_bytes per launch; it means most when one call of the target is one kernel.
+    dram_bytes / min_bytes per launch and, with measured_gbs, memory_share(); both mean most
+    when one call of the target is one kernel.
     """
     text = Path(raw_csv).read_text()
     rows = _csv_table(text, "ID")
@@ -522,7 +585,9 @@ def ncu_raw_kernels(raw_csv: str, n: int, min_bytes: float | None = None) -> dic
             "error": "could not find the ncu details ('Metric Name') or raw ('ID') CSV header",
             "head": text.splitlines()[:5],
         }
-    launches = [_raw_launch(r, min_bytes) for r in rows if r.get("ID", "") or r.get("﻿ID", "")]
+    launches = [
+        _raw_launch(r, min_bytes, measured_gbs) for r in rows if r.get("ID", "") or r.get("﻿ID", "")
+    ]
     return {
         "tool": "ncu",
         "source": raw_csv,
@@ -634,6 +699,6 @@ def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict[str, 
         return _top_kernels_nsys(p, n)
     if tool == "ncu":
         if "Metric Name" in p.read_text():
-            return _top_kernels_ncu(p, n)
+            return ncu_details_kernels(summary_csv, n)
         return ncu_raw_kernels(summary_csv, n)
     return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}

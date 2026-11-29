@@ -68,7 +68,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 | `roofline` | | 给定 flops 和 bytes 时的瓶颈和可达时间；`precisions` 对每种 tensor core 类型重复计算 |
 | `bench` | | 把目标跑 n 次：均值、标准差、最小值、实测 TFLOPS、有效 GB/s 及其占实测带宽的比例，以及 GPU 状态（是否降频、其他进程） |
 | `torch_trace` | | 用 `torch.profiler` 按设备时间列出最耗时的 CUDA kernel 和算子 |
-| `profile` | | 在 Nsight Systems 或 Nsight Compute 下运行命令并解析结果。nsys：也列出 CUDA Graph 里的 kernel，并单独给出计时循环（`timed`）。ncu：`ncu_triage` 给出每个 kernel 的 warp 停顿、访存检查和 NVIDIA 的分诊结论，`ncu_source` 给出最热的 SASS 指令 |
+| `profile` | | 在 Nsight Systems 或 Nsight Compute 下运行命令并解析结果。nsys：也列出 CUDA Graph 里的 kernel，并单独给出计时循环（`timed`）。ncu：`ncu_triage` 给出每个 kernel 的 warp 停顿、访存检查和 NVIDIA 的分诊结论，`ncu_source` 给出最热的 SASS 指令。ncu 没有 DRAM 指标时，由 kernel 占实测带宽的比例（`memory_share_measured_pct`）判断是访存受限还是延迟受限 |
 | `top_kernels` | | 重读已保存的 nsys 或 ncu CSV |
 | `memory_transfers` | `hotkernel transfers` | 从 nsys SQLite 导出里按 GPU 和方向统计 CUDA 拷贝量和耗时 |
 | `disasm` | | 二进制文件，或 Triton、CuTe DSL、TileLang、cuTile、torch 扩展缓存里某个 kernel 的 PTX 或 SASS；`sass_summary` 列出 tensor core 类型、TMA 与 cp.async 的使用、访存宽度、local memory、每个 kernel 的资源和指令最多的源码行 |

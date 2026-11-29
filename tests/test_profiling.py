@@ -11,9 +11,11 @@ import sys
 import tempfile
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from hotkernel.device import calibration, info
 from hotkernel.profiling import disasm as disasm_module
 from hotkernel.profiling import nsight
 from hotkernel.profiling.disasm import disasm, sass_summary
@@ -354,32 +356,63 @@ def _fake_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> Pa
     return log
 
 
-def _fake_ncu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, permission: bool = True) -> Path:
+# Base names of every metric profile() may request, as `ncu --query-metrics --chips` lists them.
+_TRIAGE_BASES = {m.split(".")[0] for m in nsight._TRIAGE_METRICS}
+_DRAM_OP = {"dram__bytes_op_read", "dram__bytes_op_write"}
+
+
+def _target_run(line: dict[str, Any]) -> str:
+    """Return the fake ncu's profiled run: print a target's JSON line, write the report."""
+    return (
+        f"    print(json.dumps({line!r}))\n"
+        "    Path(a[a.index('-o') + 1] + '.ncu-repz').write_bytes(b'')\n"
+    )
+
+
+_NO_PERMISSION = "    print('==ERROR== ERR_NVGPUCTRPERM - The user does not have permission')\n"
+
+
+def _fake_ncu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    has: frozenset[str] = frozenset(_TRIAGE_BASES - _DRAM_OP),
+    raw: str = _RAW.read_text(),
+    run: str = _target_run({"ms": 1.4, "min_bytes": _TRANSPOSE_MIN_BYTES}),
+) -> Path:
     """Stand in for Nsight Compute 2025.4+, which writes .ncu-repz reports.
 
-    A run prints a hotkernel target's JSON line; an import writes the fixture of its page.
+    The device offers the metric base names in `has`; like ncu, a run that asks for any other
+    fails with "Failed to find metric". An import writes the fixture of its page.
     """
     pages = {
         "details": NCU_FIXTURE,
-        "raw": _RAW.read_text(),
+        "raw": raw,
         "sass": (_FIXTURES / "ncu_source_sass.csv").read_text(),
         "cuda,sass": (_FIXTURES / "ncu_source_cuda_sass.csv").read_text(),
     }
-    run = (
-        f"    print(json.dumps({{'ms': 1.4, 'min_bytes': {_TRANSPOSE_MIN_BYTES}}}))\n"
-        "    Path(a[a.index('-o') + 1] + '.ncu-repz').write_bytes(b'')\n"
-        if permission
-        else "    print('==ERROR== ERR_NVGPUCTRPERM - The user does not have permission')\n"
-    )
+    monkeypatch.setattr(info, "gpu_readings", list)  # no calibrate() result unless a test adds one
     return _fake_tool(
         tmp_path,
         monkeypatch,
+        f"has = {sorted(has)!r}\n"
+        "asked = a[a.index('--metrics') + 1].split(',') if '--metrics' in a else []\n"
         "if '--version' in a:\n"
         "    print('Version 2025.3.1.0 (build 36398880) (public-release)')\n"
         "elif '--import' in a:\n"
         "    view = a[a.index('--print-source') + 1] if '--print-source' in a else None\n"
         f"    page = view or a[a.index('--page') + 1]\n"
         f"    Path(a[a.index('--log-file') + 1]).write_text({pages!r}[page])\n"
+        "elif '--query-metrics-collection' in a:\n"
+        "    print('Device NVIDIA Test GPU (TC102)')\n"
+        "    print('device__attribute_architecture   Counter      Chip architecture')\n"
+        "elif '--query-metrics' in a:\n"
+        "    print('Chip ' + a[a.index('--chips') + 1])\n"
+        "    print('Metric Name    Metric Type     Metric Unit     Metric Description')\n"
+        "    print('\\n'.join(f'{n}   Counter   byte   # of something' for n in has))\n"
+        "elif missing := [m for m in asked if m.split('.')[0] not in has]:\n"
+        "    print('==ERROR== Failed to find metric ' + missing[0])\n"
+        "    print('==ERROR== The application returned an error code (9).')\n"
         "else:\n" + run,
     )
 
@@ -422,7 +455,9 @@ def test_ncu_triage_and_source_command_lines_and_outputs(
 ) -> None:
     log = _fake_ncu(tmp_path, monkeypatch)
     out = nsight.profile(["true"], tool="ncu", out_dir=str(tmp_path / "profiles"), ncu_triage=True)
-    version, run, raw = (json.loads(line) for line in log.read_text().splitlines())
+    device, chip, version, run, raw = (json.loads(line) for line in log.read_text().splitlines())
+    assert device == ["--query-metrics-collection", "device"]
+    assert chip == ["--query-metrics", "--chips", "tc102"]
     assert version == ["--version"]
     assert "--set" not in run
     assert [run[i + 1] for i, a in enumerate(run) if a == "--section"] == [
@@ -435,8 +470,9 @@ def test_ncu_triage_and_source_command_lines_and_outputs(
         "ComputeWorkloadAnalysis",
     ]
     metrics = run[run.index("--metrics") + 1].split(",")
-    assert metrics[0] == r"regex:^dram__bytes_(op_)?(read|write)\.sum$"
+    assert metrics[:2] == ["dram__bytes_read.sum", "dram__bytes_write.sum"]
     assert "lts__t_sector_hit_rate.pct" in metrics
+    assert out["metrics_absent"] == ["dram__bytes_op_read.sum", "dram__bytes_op_write.sum"]
     assert "--import-source" not in run
     assert raw[raw.index("--page") + 1 :][:3] == ["raw", "--print-units", "base"]
     assert out["ncu_version"] == "2025.3.1.0"
@@ -447,7 +483,8 @@ def test_ncu_triage_and_source_command_lines_and_outputs(
     assert "hot_instructions" not in out
 
     out = nsight.profile(["true"], tool="ncu", out_dir=str(tmp_path / "p2"), ncu_source=True)
-    run, *imports = (json.loads(line) for line in log.read_text().splitlines()[-4:])
+    device, _, run, *imports = (json.loads(line) for line in log.read_text().splitlines()[-6:])
+    assert device == ["--query-metrics-collection", "device"]  # the chip's list is cached
     assert run[run.index("--import-source") + 1] == "yes"
     assert "SourceCounters" in run
     assert [a[a.index("--page") + 1 :][:3] for a in imports] == [
@@ -460,12 +497,137 @@ def test_ncu_triage_and_source_command_lines_and_outputs(
 
 
 def test_ncu_without_counter_permission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _fake_ncu(tmp_path, monkeypatch, permission=False)
+    _fake_ncu(tmp_path, monkeypatch, run=_NO_PERMISSION)
     out = nsight.profile(["true"], tool="ncu", out_dir=str(tmp_path / "p"), ncu_triage=True)
     assert "ERR_NVGPUCTRPERM" in out["error"]
     assert out["ncu_version"] == "2025.3.1.0"
     assert out["detail"]["cmd"][-1] == "true"
     assert "/dev/nvidia-caps" in out["fix"]["linux"]
+
+
+def test_ncu_triage_requests_only_the_metrics_the_device_lists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    no_dram = frozenset(b for b in _TRIAGE_BASES if not b.startswith("dram__"))
+    log = _fake_ncu(tmp_path, monkeypatch, has=no_dram)
+    out = nsight.profile(["true"], tool="ncu", out_dir=str(tmp_path / "p"), ncu_triage=True)
+    assert "error" not in out, out
+    run = json.loads(log.read_text().splitlines()[3])
+    metrics = run[run.index("--metrics") + 1].split(",")
+    assert metrics == [m for m in nsight._TRIAGE_METRICS if not m.startswith("dram__")]
+    assert out["metrics_absent"] == [m for m in nsight._TRIAGE_METRICS if m.startswith("dram__")]
+
+
+def test_ncu_triage_drops_its_metrics_once_when_the_metric_query_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _fake_ncu(tmp_path, monkeypatch, has=frozenset())  # ncu lists nothing for the chip
+    out = nsight.profile(["true"], tool="ncu", out_dir=str(tmp_path / "p"), ncu_triage=True)
+    _, _, _, failed, rerun, imported = (json.loads(x) for x in log.read_text().splitlines())
+    assert failed[failed.index("--metrics") + 1].split(",") == list(nsight._TRIAGE_METRICS)
+    assert "--metrics" not in rerun
+    assert "SpeedOfLight" in rerun
+    assert "--import" in imported
+    assert out["metrics_absent"] == list(nsight._TRIAGE_METRICS)
+    assert out["top"][0]["triage"]["decision"] == "5"
+
+
+def test_memory_share_from_min_bytes_duration_and_calibration() -> None:
+    share = nsight.reports.memory_share(636.13, 134234112, 223.0)
+    assert share["memory_share_measured_pct"] == 94.6
+    assert share["memory_share_source"] == (
+        "min_bytes / ncu duration_us = 211.0 GB/s, against calibrate()'s 223.0 GB/s"
+    )
+    uncalibrated = nsight.reports.memory_share(636.13, 134234112, None)
+    assert uncalibrated == {
+        "memory_share_measured_pct": None,
+        "memory_share_source": "unknown: calibrate() has not measured this GPU",
+    }
+    unstated = nsight.reports.memory_share(636.13, None, 223.0)["memory_share_source"]
+    assert unstated.startswith("unknown: no min_bytes")
+
+
+# A Triton rmsnorm (4096x8192 bf16) live on a GPU whose ncu has no DRAM metrics: ncu's memory
+# throughput covers L1 and L2 only, while the kernel streams at ~95% of the measured bandwidth.
+_NO_DRAM_LINE = {
+    "ms": 0.64,
+    "min_bytes": 134234112,
+    "read_bytes": 67125248,
+    "write_bytes": 67108864,
+    "gpu_uuid": "GPU-1",
+}
+_NO_DRAM_RATES = {"read_gbs": 235.0, "write_gbs": 198.0, "copy_gbs": 223.0}
+_NO_DRAM_RAW = (
+    '"ID","Kernel Name","gpu__time_duration.sum",'
+    '"sm__throughput.avg.pct_of_peak_sustained_elapsed",'
+    '"gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed",'
+    '"lts__throughput.avg.pct_of_peak_sustained_elapsed",'
+    '"l1tex__throughput.avg.pct_of_peak_sustained_active","launch__waves_per_multiprocessor",'
+    '"smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio"\n'
+    '"","","ns","%","%","%","%","",""\n'
+    '"0","rmsnorm_fwd_kernel","636130","3.41","10.64","10.64","6.14","21.33","5.2"\n'
+)
+
+
+def _no_dram_details(tmp_path: Path, dram: str | None = None) -> str:
+    rows = [
+        ("Duration", "us", "636.13"),
+        ("Memory Throughput", "%", "10.64"),
+        ("L1/TEX Cache Throughput", "%", "6.14"),
+        ("L2 Cache Throughput", "%", "10.64"),
+        ("Compute (SM) Throughput", "%", "3.41"),
+        *([("DRAM Throughput", "%", dram)] if dram is not None else []),
+    ]
+    p = tmp_path / "details.csv"
+    sol = "GPU Speed Of Light Throughput"
+    p.write_text("\n".join([_NCU_HEADER, *(_ncu_row("0", "k", sol, *r) for r in rows)]) + "\n")
+    return str(p)
+
+
+def test_without_dram_metrics_the_measured_share_decides_the_bound(tmp_path: Path) -> None:
+    details = _no_dram_details(tmp_path)
+    (k,) = nsight.reports.ncu_details_kernels(details, 10, 134234112, 223.0)["kernels"]
+    assert k["metrics"]["memory_share_measured_pct"] == 94.6
+    assert k["bound_hint"] == (
+        "memory (95% of the measured bandwidth), close to the limit (>= 80% of peak)"
+    )
+    (k,) = nsight.reports.ncu_details_kernels(details, 10, 134234112, None)["kernels"]
+    assert k["bound_hint"].startswith("unknown: ncu has no DRAM metrics on this device")
+    assert k["metrics"]["memory_share_source"] == "unknown: calibrate() has not measured this GPU"
+    (k,) = nsight.reports.ncu_details_kernels(_no_dram_details(tmp_path, "10.60"), 10)["kernels"]
+    assert k["bound_hint"].startswith("latency")  # DRAM at 10.6% of peak is evidence
+
+    raw = tmp_path / "raw.csv"
+    raw.write_text(_NO_DRAM_RAW)
+    (k,) = nsight.reports.ncu_raw_kernels(str(raw), 10, 134234112, 223.0)["kernels"]
+    assert k["triage"]["decision"] == "7"
+    assert (
+        "2: SM 3% vs memory 95% (of the measured bandwidth, no DRAM metrics): memory-heavy, "
+        ">= 80%: near the limit" in k["triage"]["checks"]
+    )
+    (k,) = nsight.reports.ncu_raw_kernels(str(raw), 10, 134234112, None)["kernels"]
+    assert k["triage"]["decision"] is None
+    assert "run calibrate()" in k["triage"]["next"]
+    assert not k["bound_hint"].startswith("latency")
+
+
+def test_ncu_profile_without_dram_metrics_on_live_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    no_dram = frozenset(b for b in _TRIAGE_BASES if not b.startswith("dram__"))
+    _fake_ncu(tmp_path, monkeypatch, has=no_dram, raw=_NO_DRAM_RAW, run=_target_run(_NO_DRAM_LINE))
+    monkeypatch.setattr(info, "gpu_readings", lambda: [{"uuid": "GPU-1", "gpu": "GPU"}])
+    monkeypatch.setattr(
+        calibration,
+        "cached_calibration",
+        lambda row: (_NO_DRAM_RATES, tmp_path) if row else (None, None),
+    )
+    out = nsight.profile(["true"], tool="ncu", out_dir=str(tmp_path / "p"), ncu_triage=True)
+    (k,) = out["top"]
+    assert "dram__bytes_read.sum" in out["metrics_absent"]
+    assert k["metrics"]["memory_share_measured_pct"] == 94.6  # against copy: 223 > 214.9 split
+    assert k["bound_hint"].startswith("memory (95% of the measured bandwidth), close to the limit")
+    assert k["triage"]["decision"] == "7"
 
 
 # `nsys stats --format csv` files from nsys 2026.5.2 on an RTX 4090 (2025.3.2 writes the same
