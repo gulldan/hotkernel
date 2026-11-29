@@ -86,7 +86,10 @@ target, then rerun the full workload with the candidate in place.
   `profile(cmd, tool="ncu", ncu_kernel_regex=..., ncu_triage=True)`. ncu needs GPU counter
   access; without it, the loop runs on roofline and disasm alone. Without `ncu_triage`, ncu rows
   carry throughputs, occupancy, `waves_per_sm`, a `bound_hint` and ncu's own `hints`, but no
-  `triage`. `top_kernels(csv, tool=...)` re-reads a saved report.
+  `triage`. Where ncu has no DRAM metrics, both give `metrics.memory_share_measured_pct`, the
+  target's `min_bytes` over ncu's `duration_us` against calibrate()'s bandwidth, and it decides
+  `bound_hint` and `triage`, so run `calibrate()` first there. `top_kernels(csv, tool=...)`
+  re-reads a saved report.
 - After the candidate's first compile, `disasm("cache", kernel=<kernel name>)`. It searches
   the Triton (also Gluon and Helion), CuTe DSL (needs `CUTE_DSL_KEEP=cubin` and
   `CUTE_DSL_DUMP_DIR`), TileLang, cuTile and torch-extension caches and says which cache the
@@ -123,7 +126,8 @@ find the one limiter, fix it, measure, re-profile.
    - With `ncu_triage=True`, read `triage.decision`: `"5"` memory-heavy, go to step 4; `"4"`
      compute-heavy, step 5; `"4+5"` both; `"3"` latency-limited: read `top_stalls` and
      `metrics.issue_active_pct`, then step 4's bytes in flight or step 6; `"7"` near the
-     hardware limit: change the algorithm or stop (step 8). `triage.next` says it in words,
+     hardware limit: change the algorithm or stop (step 8); `null` below 60% on a device without
+     DRAM metrics and no memory share: run `calibrate()`. `triage.next` says it in words,
      `triage.checks` lists each check with NVIDIA's threshold.
    - `profile(..., ncu_source=True)` adds `hot_instructions`: the SASS instructions with the
      most stall samples, each with its `top_stall` and source `line`. Change the code there.
@@ -139,6 +143,7 @@ find the one limiter, fix it, measure, re-profile.
    3. L2 reuse and tile traversal order: `metrics.traffic_ratio` (DRAM bytes / `min_bytes`) well
       above 1 with a low `metrics.l2_hit_rate_pct` means tiles come from DRAM more than once.
       Change the traversal order (`GROUP_M`, a swizzle) so neighbouring blocks share tiles in L2.
+      A ratio below 1 is normal: written bytes can still sit in L2 when the profiled launch ends.
    4. Fusion: once the kernel streams near the measured rate, only fewer passes over memory
       (fusing it with its neighbours) are left.
 5. **Compute-heavy.**

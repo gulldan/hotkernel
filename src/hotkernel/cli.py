@@ -11,6 +11,7 @@ from hotkernel import __version__, server
 from hotkernel.device.calibration import calibrate
 from hotkernel.hub.compare import compare_hub
 from hotkernel.models.analyze import analyze_model
+from hotkernel.models.summary import render_summary
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
@@ -151,6 +152,7 @@ def main() -> None:
     analyze.add_argument("-n", type=int, default=20, help="Number of measured calls.")
     analyze.add_argument("--top", type=int, default=10, help="Rows per profile table.")
     analyze.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
+    analyze.add_argument("--summary", action="store_true", help="Print a text report.")
     trt = command("tensorrt", profile_tensorrt, "Profile an engine or read trtexec exports.")
     trt.add_argument("engine", nargs="?", default="")
     trt.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")
@@ -172,11 +174,17 @@ def main() -> None:
     cal.add_argument("--force", action="store_true", help="Measure again despite a cached result.")
     options = vars(parser.parse_args(argv))
     tool = options.pop("tool", None)
+    summary = options.pop("summary", False)
     if tool is None:
         server.mcp.run()
         return
     result = tool(**options)
-    print(json.dumps(result, indent=2))  # noqa: T201 -- CLI output
+    output = (
+        render_summary(result)
+        if summary and "error" not in result
+        else json.dumps(result, indent=2)
+    )
+    print(output)  # noqa: T201 -- CLI output
     sys.exit(int("error" in result or result.get("status") == "unavailable"))
 
 

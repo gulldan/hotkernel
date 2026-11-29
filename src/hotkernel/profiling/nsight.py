@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
+from hotkernel.device import calibration, info
 from hotkernel.profiling import reports, transfers
 from hotkernel.runtime import interpreter, parsing, process, toolchain
 
@@ -24,11 +26,14 @@ _TRIAGE_SECTIONS = (
     "MemoryWorkloadAnalysis_Tables",
     "ComputeWorkloadAnalysis",
 )
-# Every plain name is on each chip `ncu --query-metrics --chip` lists (Nsight Compute 2025.3.1);
-# a plain name a GPU lacks fails the whole profile. DRAM bytes are a regex, which expands to
-# what the GPU has: dram__bytes_read on most, dram__bytes_op_read on RTX 50, none on GB10.
+# What Triage reads beyond those sections. DRAM bytes go by either name, or by none on a device
+# without DRAM counters; profile() requests only the names this device's ncu lists, because
+# ncu aborts the whole profile on a metric it cannot find.
 _TRIAGE_METRICS = (
-    r"regex:^dram__bytes_(op_)?(read|write)\.sum$",
+    "dram__bytes_read.sum",
+    "dram__bytes_write.sum",
+    "dram__bytes_op_read.sum",
+    "dram__bytes_op_write.sum",
     "lts__t_sector_hit_rate.pct",
     "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum",
     "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum",
@@ -38,6 +43,10 @@ _TRIAGE_METRICS = (
     "l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum",
     "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed",
 )
+_DEVICE_CHIP = re.compile(r"^Device .+ \((\w+)\)\s*$", re.MULTILINE)
+_METRIC_NAME = re.compile(r"^(\w+__\w+)\s", re.MULTILINE)
+_OFFERED: dict[tuple[str, str], frozenset[str]] = {}
+_MISSING_METRIC = "Failed to find metric"  # ncu 2025.3.1 to 2026.4; it then profiles nothing
 _PAGES = {
     "details": ("--page", "details"),
     "raw": ("--page", "raw", "--print-units", "base"),  # raw scales units even with --csv
@@ -90,9 +99,15 @@ def profile(  # noqa: PLR0913 -- one keyword per profiler option the agent may s
     per launch the top 3 warp stalls, issue active %, DRAM bytes and traffic_ratio (DRAM bytes
     / the target's min_bytes), L2 hit rate, sectors per request, bank conflict share,
     local-memory sectors, tensor pipe %, the occupancy limiter, waves_per_sm and the triage
-    decision with NVIDIA's thresholds. ncu_source=True (implies ncu_triage) adds the 10 SASS
-    instructions with the most stall samples, their stall reason and source line (kernels
-    built with -lineinfo; Triton keeps line info).
+    decision with NVIDIA's thresholds. It requests only the metrics this device's ncu offers;
+    metrics_absent lists the rest (DRAM bytes, on a device without DRAM counters). ncu_source=True
+    (implies ncu_triage) adds the 10 SASS instructions with the most stall samples, their stall
+    reason and source line (kernels built with -lineinfo; Triton keeps line info).
+    Where ncu has no DRAM metrics, its memory % covers only L1 and L2: there both modes give
+    each launch memory_share_measured_pct, the target's min_bytes over ncu's duration_us in % of
+    calibrate()'s measured bandwidth (memory_share_source says how, or why it is unknown), which
+    decides bound_hint and the triage, and neither says latency without it. With DRAM metrics,
+    DRAM decides and the share is left out.
     ncu_clock_control: 'none' (default) leaves the clocks as they run, as verify() does, so
     durations compare with nsys and verify(); 'base' or 'boost' (Nsight Compute 2025.4+) lock
     them, ncu's own default.
@@ -143,7 +158,9 @@ def profile(  # noqa: PLR0913 -- one keyword per profiler option the agent may s
     if pages != ("details",):
         sections = (*_TRIAGE_SECTIONS, *(("SourceCounters",) if ncu_source else ()))
         collect = [*(a for s in sections for a in ("--section", s))]
-        collect += ["--metrics", ",".join(_TRIAGE_METRICS)]
+        offered = _offered_metrics(exe)  # base names: the part before the first "."
+        metrics = [m for m in _TRIAGE_METRICS if offered is None or m.split(".")[0] in offered]
+        collect += ["--metrics", ",".join(metrics)] if metrics else []
         collect += ["--import-source", "yes"] if ncu_source else []
     ncu_cmd = [
         exe,
@@ -223,6 +240,10 @@ def _ncu(
     version = re.search(r"Version (\S+)", process.run([exe, "--version"]).get("stdout", ""))
     ncu_version = version[1] if version else None
     r = process.run_gpu(ncu_cmd, cwd=cwd, timeout=timeout)
+    ours = ncu_cmd[: ncu_cmd.index("-o")]
+    if "--metrics" in ours and _MISSING_METRIC in r.get("stdout", "") + r.get("stderr", ""):
+        i = ours.index("--metrics")  # the device query could not tell: once more, sections only
+        r = process.run_gpu([*ncu_cmd[:i], *ncu_cmd[i + 2 :]], cwd=cwd, timeout=timeout)
     if "error" in r:
         return r
     if "ERR_NVGPUCTRPERM" in (r["stdout"] + r["stderr"]):
@@ -230,9 +251,13 @@ def _ncu(
             "error": "ncu ran but the driver refused GPU performance-counter access "
             "(ERR_NVGPUCTRPERM). This is a one-time driver setting, not a hotkernel bug.",
             "fix": {
-                "linux": "From driver R610, give your user read access to the "
-                "/dev/nvidia-caps profiler nodes (profiler-device, profiler-context); from "
-                "R565, CAP_PERFMON also grants access. The legacy route, options nvidia "
+                "linux": "From driver R610, write 'DeviceFileModify: 0' into "
+                "/proc/driver/nvidia/capabilities/{profiler-device,profiler-context,trace-device} "
+                "(otherwise nvidia-modprobe resets the node mode when CUDA starts), then give "
+                "your user read access to their /dev/nvidia-caps nodes "
+                "(setfacl -m u:<user>:r,m::r). "
+                "From R565, CAP_PERFMON is meant to grant access too. The legacy route, "
+                "options nvidia "
                 "NVreg_RestrictProfilingToAdminUsers=0 in a .conf under /etc/modprobe.d, "
                 "then rebuild the initrd if needed and reboot, will be removed. Or run ncu "
                 "as root.",
@@ -251,14 +276,14 @@ def _ncu(
     failed = _ncu_import(exe, report, csv_path, page, timeout)
     if failed is not None:
         return {"error": "ncu --import failed", "detail": failed, "report": report}
-    if page == "raw":
-        target = parsing.last_json_line(r["stdout"]) or {}
-        min_bytes = target.get("min_bytes")
-        parsed = reports.ncu_raw_kernels(
-            csv_path, 10, float(min_bytes) if isinstance(min_bytes, int | float) else None
-        )
-    else:
-        parsed = reports.top_kernels(csv_path, 10, tool="ncu")
+    target = parsing.last_json_line(r["stdout"]) or {}
+    stated = target.get("min_bytes")
+    min_bytes = float(stated) if isinstance(stated, int | float) else None
+    gbs = None
+    if min_bytes is not None:
+        gbs = calibration.measured_gbs(info.pick(info.gpu_readings(), target), target)
+    parse = reports.ncu_raw_kernels if page == "raw" else reports.ncu_details_kernels
+    parsed = parse(csv_path, 10, min_bytes, gbs)
     out = {
         "tool": "ncu",
         "ncu_version": ncu_version,
@@ -268,6 +293,10 @@ def _ncu(
         "parse_error": parsed.get("error"),
         "note": _NCU_NOTE,
     }
+    if page == "raw":
+        ran = r["cmd"][: r["cmd"].index("-o")]
+        asked = ran[ran.index("--metrics") + 1].split(",") if "--metrics" in ran else []
+        out["metrics_absent"] = [m for m in _TRIAGE_METRICS if m not in asked]
     if "source" in pages:
         sass_csv, lines_csv = f"{rep}.source.csv", f"{rep}.lines.csv"
         failed = _ncu_import(exe, report, sass_csv, "source", timeout)
@@ -278,6 +307,25 @@ def _ncu(
         out["source_csv"] = sass_csv
         out["hot_instructions"] = reports.hot_instructions(sass_csv, lines_csv)
     return out
+
+
+def _offered_metrics(exe: str) -> frozenset[str] | None:
+    """Return the metric base names this ncu offers on every device here, or None if unknown.
+
+    Neither query needs counter permission or runs on the GPU: `--query-metrics-collection
+    device` names each device's chip, `--query-metrics --chips` lists that chip's metrics.
+    The lists are cached per ncu binary and chip.
+    """
+    devices = process.run([exe, "--query-metrics-collection", "device"], max_out=sys.maxsize)
+    chips = set(_DEVICE_CHIP.findall(devices.get("stdout", "")))
+    for chip in chips - {c for e, c in _OFFERED if e == exe}:
+        listed = process.run([exe, "--query-metrics", "--chips", chip.lower()], max_out=sys.maxsize)
+        names = frozenset(_METRIC_NAME.findall(listed.get("stdout", "")))
+        if not names:
+            return None
+        _OFFERED[exe, chip] = names
+    offered = [_OFFERED[exe, c] for c in chips]
+    return offered[0].intersection(*offered[1:]) if offered else None
 
 
 def _ncu_import(

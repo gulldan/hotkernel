@@ -41,7 +41,7 @@ codex mcp add --env HOTKERNEL_PYTHON=$HOME/venvs/mytorch/bin/python hotkernel --
 ```bash
 # In a clone of this repository, with HOTKERNEL_PYTHON set
 # 1. Measure the model and find its hot kernels
-uv run hotkernel analyze examples/swiglu_model.py --try-compile
+uv run hotkernel analyze examples/swiglu_model.py --summary
 # 2. Turn a hot op into a target: targets/silu_baseline.py, silu_candidate.py, _hotkernel_contract.py
 uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dtype bf16 --out targets
 ```
@@ -50,7 +50,8 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 
 Your own model and kernels:
 
-- A model script needs `prepare_profile()`: load the model in eval mode, build representative inputs on one GPU, and return a no-argument function that runs one inference ([example](./examples/swiglu_model.py)). Optional: `ROOFLINE = {"dtype": "bf16"}` for the compute floor, and `assert_output(actual, expected)` for the `--try-compile` accuracy check.
+- A model script needs `prepare_profile()`: load the model in eval mode, build representative inputs on one GPU, and return a no-argument function that runs one inference ([example](./examples/swiglu_model.py)). `--summary` prints a text report locally, with JSON as the default. There is no need to connect an agent.
+- Set `ROOFLINE = {"dtype": "bf16"}` to compare the effective rate at whole-model p50 with the hardware peak for that type. The default FLOP estimate covers the GPU operations PyTorch can count. For an opaque backend, supply `flops` per call if known. Supply `bytes` per call to add an effective bandwidth estimate. `hotkernel calibrate` adds measured GPU references. `--try-compile` can use `assert_output(actual, expected)` to check accuracy.
 - `hotkernel new` takes your own function too: `--from ./mykernels.py:fused --extra w:4096`. Add `--exact` when the output must match bit for bit.
 - An unattended run on a bundled example: `scripts/run_agent_loop.sh --target rmsnorm` (headless Claude Code with a time and `verify` budget).
 
@@ -58,7 +59,7 @@ Your own model and kernels:
 
 | Tool | CLI | What it does |
 |---|---|---|
-| `analyze_model` | `hotkernel analyze` | Profile a model that has `prepare_profile()`: latency, memory, hotspots, top kernels and ops, compute floor, Hub leads; optional `torch.compile` trial |
+| `analyze_model` | `hotkernel analyze` | Measure the full model call, profile its CPU and CUDA activity, and compare effective throughput with GPU peaks. Optional text summary and `torch.compile` trial |
 | `profile_tensorrt` | `hotkernel tensorrt` | Time a TensorRT engine with `trtexec` and rank its layers, or re-read saved exports |
 | `compare_hub` | `hotkernel hub` | Check and time pinned Hugging Face kernels for `silu_and_mul` and `rmsnorm` against your baseline |
 | `new_target` | `hotkernel new` | Make a baseline, a candidate and the contract from any PyTorch function |
@@ -67,7 +68,7 @@ Your own model and kernels:
 | `roofline` | | Bound and attainable time for given flops and bytes; `precisions` repeats it for every tensor-core type |
 | `bench` | | Run a target n times: mean, std, min, achieved TFLOPS, effective GB/s and its share of the measured bandwidth, and the GPU state (throttling, other processes) |
 | `torch_trace` | | Top CUDA kernels and ops by device time, via `torch.profiler` |
-| `profile` | | Run a command under Nsight Systems or Nsight Compute and parse the result. nsys: kernels inside CUDA Graphs too, and the timed loop alone (`timed`). ncu: `ncu_triage` gives warp stalls, memory checks and NVIDIA's triage decision per kernel, `ncu_source` the hottest SASS instructions |
+| `profile` | | Run a command under Nsight Systems or Nsight Compute and parse the result. nsys: kernels inside CUDA Graphs too, and the timed loop alone (`timed`). ncu: `ncu_triage` gives warp stalls, memory checks and NVIDIA's triage decision per kernel, `ncu_source` the hottest SASS instructions. Where ncu has no DRAM metrics, the kernel's share of the calibrated bandwidth (`memory_share_measured_pct`) decides memory-bound versus latency |
 | `top_kernels` | | Re-read a saved nsys or ncu CSV |
 | `memory_transfers` | `hotkernel transfers` | CUDA copy volume and time by GPU and direction, from an nsys SQLite export |
 | `disasm` | | PTX or SASS of a binary or of a kernel from the Triton, CuTe DSL, TileLang, cuTile or torch-extension cache; `sass_summary` lists tensor-core types, TMA and cp.async use, access widths, local memory, per-kernel resources and the source lines with the most instructions |
@@ -86,7 +87,7 @@ Your own model and kernels:
 ## Requirements
 
 - Linux with an NVIDIA GPU (Windows and WSL2 are not supported), `uv` to run the server, and PyTorch in `HOTKERNEL_PYTHON`.
-- Optional: `nsys` and `ncu` for `profile` (found on PATH, under `/opt/nvidia` or `~/opt/nvidia`, or in `HOTKERNEL_TOOL_DIRS`); `cuobjdump` for `disasm` (Triton wheels include it); `trtexec` for `profile_tensorrt`; `kernels>=0.19.1` in `HOTKERNEL_PYTHON` for `compare_hub`. `ncu` needs access to GPU counters: from driver R610, read access to the `/dev/nvidia-caps` profiler nodes (or `CAP_PERFMON` from R565); the legacy route, `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/` plus an initrd rebuild and a reboot, will be removed. See [NVIDIA's ERR_NVGPUCTRPERM page](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters).
+- Optional: `nsys` and `ncu` for `profile` (found on PATH, under `/opt/nvidia` or `~/opt/nvidia`, or in `HOTKERNEL_TOOL_DIRS`); `cuobjdump` for `disasm` (Triton wheels include it); `trtexec` for `profile_tensorrt`; `kernels>=0.19.1` in `HOTKERNEL_PYTHON` for `compare_hub`. `ncu` needs access to GPU counters: from driver R610, read access to the `/dev/nvidia-caps` profiler nodes, after writing `DeviceFileModify: 0` into their `/proc/driver/nvidia/capabilities/` files so `nvidia-modprobe` does not reset the mode when CUDA starts (or `CAP_PERFMON` from R565; if it does not take effect, run `ncu` as root); the legacy route, `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/` plus an initrd rebuild and a reboot, will be removed. See [NVIDIA's ERR_NVGPUCTRPERM page](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters).
 - A shared GPU: point `HOTKERNEL_LOCK` at one lock file, and every run that times or profiles the GPU waits for the others. A remote GPU: the server speaks MCP over stdio, so ssh carries it: `claude mcp add hotkernel -- ssh <gpu-host> env HOTKERNEL_PYTHON=<python> <path>/hotkernel`.
 
 ## Code layout

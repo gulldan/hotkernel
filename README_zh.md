@@ -41,7 +41,7 @@ codex mcp add --env HOTKERNEL_PYTHON=$HOME/venvs/mytorch/bin/python hotkernel --
 ```bash
 # 在本仓库的克隆目录里，先设置好 HOTKERNEL_PYTHON
 # 1. 测量模型，找出热点 kernel
-uv run hotkernel analyze examples/swiglu_model.py --try-compile
+uv run hotkernel analyze examples/swiglu_model.py --summary
 # 2. 把一个热点算子变成目标：targets/silu_baseline.py、silu_candidate.py、_hotkernel_contract.py
 uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dtype bf16 --out targets
 ```
@@ -50,7 +50,8 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 
 用于你自己的模型和 kernel：
 
-- 模型脚本需要 `prepare_profile()`：以 eval 模式加载模型，在一块 GPU 上准备有代表性的输入，返回一个无参函数，每次调用跑一次推理（[示例](./examples/swiglu_model.py)）。可选：`ROOFLINE = {"dtype": "bf16"}` 给出计算下限，`assert_output(actual, expected)` 设定 `--try-compile` 的精度检查。
+- 模型脚本需要 `prepare_profile()`：以 eval 模式加载模型，在一块 GPU 上准备有代表性的输入，返回一个无参函数，每次调用跑一次推理（[示例](./examples/swiglu_model.py)）。默认输出 JSON，`--summary` 在本地打印文本报告，无需连接 agent。
+- `ROOFLINE = {"dtype": "bf16"}` 指定用于比较整模型 p50 有效吞吐量的硬件精度。默认估算涵盖 PyTorch 能统计的 GPU 运算。后端不提供运算计数时，可以指定每次推理的 `flops`，已知流量时可指定 `bytes` 来估算有效带宽。`hotkernel calibrate` 提供实测参考值。`--try-compile` 可用 `assert_output(actual, expected)` 检查精度。
 - `hotkernel new` 也接受你自己的函数：`--from ./mykernels.py:fused --extra w:4096`。结果必须逐位一致时加 `--exact`。
 - 在自带示例上无人值守地跑循环：`scripts/run_agent_loop.sh --target rmsnorm`（无界面的 Claude Code，限定时间和 `verify` 次数）。
 
@@ -58,7 +59,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 
 | 工具 | 命令行 | 做什么 |
 |---|---|---|
-| `analyze_model` | `hotkernel analyze` | 剖析带 `prepare_profile()` 的模型：延迟、显存、热点、最耗时的 kernel 和算子、计算下限、Hub 线索；可选 `torch.compile` 对比 |
+| `analyze_model` | `hotkernel analyze` | 测量完整模型调用，剖析 CPU 和 CUDA 活动，并将有效吞吐量与 GPU 峰值对比。可选文本摘要和 `torch.compile` 对比 |
 | `profile_tensorrt` | `hotkernel tensorrt` | 用 `trtexec` 测 TensorRT 引擎并按耗时排列各层，或重读已保存的导出文件 |
 | `compare_hub` | `hotkernel hub` | 针对你的基线，核对并计时固定版本的 Hugging Face `silu_and_mul` 和 `rmsnorm` kernel |
 | `new_target` | `hotkernel new` | 从任意 PyTorch 函数生成基线、候选和契约 |
@@ -67,7 +68,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 | `roofline` | | 给定 flops 和 bytes 时的瓶颈和可达时间；`precisions` 对每种 tensor core 类型重复计算 |
 | `bench` | | 把目标跑 n 次：均值、标准差、最小值、实测 TFLOPS、有效 GB/s 及其占实测带宽的比例，以及 GPU 状态（是否降频、其他进程） |
 | `torch_trace` | | 用 `torch.profiler` 按设备时间列出最耗时的 CUDA kernel 和算子 |
-| `profile` | | 在 Nsight Systems 或 Nsight Compute 下运行命令并解析结果。nsys：也列出 CUDA Graph 里的 kernel，并单独给出计时循环（`timed`）。ncu：`ncu_triage` 给出每个 kernel 的 warp 停顿、访存检查和 NVIDIA 的分诊结论，`ncu_source` 给出最热的 SASS 指令 |
+| `profile` | | 在 Nsight Systems 或 Nsight Compute 下运行命令并解析结果。nsys：也列出 CUDA Graph 里的 kernel，并单独给出计时循环（`timed`）。ncu：`ncu_triage` 给出每个 kernel 的 warp 停顿、访存检查和 NVIDIA 的分诊结论，`ncu_source` 给出最热的 SASS 指令。ncu 没有 DRAM 指标时，由 kernel 占实测带宽的比例（`memory_share_measured_pct`）判断是访存受限还是延迟受限 |
 | `top_kernels` | | 重读已保存的 nsys 或 ncu CSV |
 | `memory_transfers` | `hotkernel transfers` | 从 nsys SQLite 导出里按 GPU 和方向统计 CUDA 拷贝量和耗时 |
 | `disasm` | | 二进制文件，或 Triton、CuTe DSL、TileLang、cuTile、torch 扩展缓存里某个 kernel 的 PTX 或 SASS；`sass_summary` 列出 tensor core 类型、TMA 与 cp.async 的使用、访存宽度、local memory、每个 kernel 的资源和指令最多的源码行 |
@@ -86,7 +87,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 ## 环境要求
 
 - 带 NVIDIA GPU 的 Linux（不支持 Windows 和 WSL2）、运行 server 用的 `uv`，以及 `HOTKERNEL_PYTHON` 里的 PyTorch。
-- 可选：`profile` 需要 `nsys` 和 `ncu`（在 PATH、`/opt/nvidia`、`~/opt/nvidia` 或 `HOTKERNEL_TOOL_DIRS` 中查找）；`disasm` 需要 `cuobjdump`（Triton 的 wheel 自带）；`profile_tensorrt` 需要 `trtexec`；`compare_hub` 需要在 `HOTKERNEL_PYTHON` 里装 `kernels>=0.19.1`。`ncu` 需要 GPU 性能计数器权限：驱动 R610 起，给用户 `/dev/nvidia-caps` 下 profiler 节点的读权限（R565 起也可以用 `CAP_PERFMON`）；旧办法是在 `/etc/modprobe.d/` 里写 `options nvidia NVreg_RestrictProfilingToAdminUsers=0`，重建 initrd 后重启，这个办法将被移除。见 [NVIDIA 的 ERR_NVGPUCTRPERM 页面](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters)。
+- 可选：`profile` 需要 `nsys` 和 `ncu`（在 PATH、`/opt/nvidia`、`~/opt/nvidia` 或 `HOTKERNEL_TOOL_DIRS` 中查找）；`disasm` 需要 `cuobjdump`（Triton 的 wheel 自带）；`profile_tensorrt` 需要 `trtexec`；`compare_hub` 需要在 `HOTKERNEL_PYTHON` 里装 `kernels>=0.19.1`。`ncu` 需要 GPU 性能计数器权限：驱动 R610 起，先往 `/proc/driver/nvidia/capabilities/` 下对应文件写入 `DeviceFileModify: 0`（否则 CUDA 启动时 `nvidia-modprobe` 会重置节点权限），再给用户 `/dev/nvidia-caps` 下 profiler 节点的读权限（R565 起也可以用 `CAP_PERFMON`；不生效时用 root 运行 `ncu`）；旧办法是在 `/etc/modprobe.d/` 里写 `options nvidia NVreg_RestrictProfilingToAdminUsers=0`，重建 initrd 后重启，这个办法将被移除。见 [NVIDIA 的 ERR_NVGPUCTRPERM 页面](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters)。
 - 多人共用一块 GPU：把 `HOTKERNEL_LOCK` 指向同一个锁文件，每个计时或剖析 GPU 的任务都会等其他任务结束。GPU 在另一台机器上：server 通过 stdio 讲 MCP，ssh 就能转发：`claude mcp add hotkernel -- ssh <gpu-host> env HOTKERNEL_PYTHON=<python> <path>/hotkernel`。
 
 ## 代码结构

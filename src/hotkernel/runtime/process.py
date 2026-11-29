@@ -68,7 +68,12 @@ def gpu_lock() -> Generator[None]:
     if not lock or getattr(_held, "file", None) is not None:
         yield
         return
-    with Path(lock).expanduser().open("a") as f:
+    path = Path(lock).expanduser()
+    try:  # read-only: a sticky /tmp refuses O_CREAT on another user's file (protected_regular)
+        f = path.open("rb")
+    except FileNotFoundError:
+        f = path.open("ab")
+    with f:
         fcntl.flock(f, fcntl.LOCK_EX)
         _held.file = f
         try:
