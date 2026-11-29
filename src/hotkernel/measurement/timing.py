@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 import time
 from pathlib import Path
@@ -10,6 +12,7 @@ from typing import Any
 from hotkernel.device import calibration, info
 from hotkernel.measurement import verdict
 from hotkernel.runtime import interpreter, parsing, process
+from hotkernel.targets import scaffold
 
 # What roofline() takes from a target's JSON line; min_bytes is its `bytes`.
 _ROOFLINE_INPUTS = ("min_bytes", "read_bytes", "write_bytes", "flops")
@@ -79,55 +82,63 @@ def _run_target(
 ) -> dict[str, Any]:
     """Run a contract script once.
 
-    A JSON line with ok=false and a non-zero exit is a valid 'incorrect' result, not a crash;
-    no JSON line at all is an error.
+    A JSON line with ok=false and a non-zero exit is a valid 'incorrect' result, not a crash.
+    No JSON line, a time that is not a positive finite number, an ok that is not a boolean, or
+    a non-zero exit after ok=true (the script broke after its measurement) is an error.
     """
     r = process.run_gpu(cmd, cwd=cwd, timeout=timeout, env=env)
     if "error" in r:
         return r
-    j = parsing.last_json_line(r["stdout"])
-    if j is None or "ms" not in j:
+    j = parsing.last_json_line(r["stdout"]) or {}
+    ms, ok = j.get("ms"), j.get("ok", True)
+    problem = None
+    if isinstance(ms, bool) or not isinstance(ms, int | float) or not 0 < ms < math.inf:
+        problem = "without a JSON line carrying a positive finite 'ms'"
+    elif not isinstance(ok, bool):
+        problem = f"with ok={ok!r}, which is neither true nor false"
+    elif ok and r["returncode"] != 0:
+        problem = "after printing ok=true: it failed after its measurement"
+    if problem is not None:
         return {
-            "error": f"script exited {r['returncode']} without a JSON line carrying 'ms'",
+            "error": f"script exited {r['returncode']} {problem}",
             "stdout_tail": r["stdout"][-2000:],
             "stderr_tail": r["stderr"][-2000:],
         }
-    return {"ms": float(j["ms"]), "ok": bool(j.get("ok", True)), "json": j, "wall_s": r["wall_s"]}
+    return {"ms": float(j["ms"]), "ok": ok, "json": j, "wall_s": r["wall_s"]}
 
 
-def _contract_mismatch(b_json: dict[str, Any], c_json: dict[str, Any]) -> list[str]:
-    """Return the contract fields the candidate measures differently from the baseline."""
-    # The candidate must measure the same thing the same way: same inputs, iteration count,
-    # seed, correctness bar, and timing protocol (a candidate timed under an older protocol, or
-    # checked with looser tolerances, is not comparable, whatever its number says).
-    mismatch = [
+def _contract_mismatch(b_json: dict[str, Any], lines: list[dict[str, Any]]) -> list[str]:
+    """Return what any timed run reports differently from the baseline's first run.
+
+    The baseline's contract_fields name what a candidate must leave alone: inputs, iteration
+    count, seed, correctness bar and timing protocol (a candidate timed under an older protocol,
+    or checked with looser tolerances, is not comparable, whatever its number says). The GPU
+    is compared where a line names it.
+    """
+    mismatch: list[str] = [
         k
-        for k in (
-            "shape",
-            "dtype",
-            "iters",
-            "seed",
-            "protocol",
-            "timing",
-            "target",
-            "shapes",
-            "rotate",
-            "rtol",
-            "atol",
-            "reference",
-            "derive",
-            "inputs",
-            "exact",
-            "cases",
-        )
-        if k in b_json and b_json.get(k) != c_json.get(k)
+        for k in b_json.get("contract_fields", [])
+        if any(line.get(k) != b_json.get(k) for line in lines)
     ]
     mismatch.extend(
         k
         for k in ("gpu", "sm", "gpu_uuid")
-        if k in b_json and k in c_json and b_json[k] != c_json[k]
+        if any(k in b_json and k in line and line[k] != b_json[k] for line in lines)
     )
     return mismatch
+
+
+def _sources(cwd: str | None, scripts: dict[str, str]) -> dict[str, Any]:
+    """Return each script's path and the SHA-256 of the file verify() is about to run."""
+    sources: dict[str, Any] = {}
+    for side, script in scripts.items():
+        path = (Path(cwd or Path.cwd()) / script).resolve()
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as e:
+            return {"error": f"cannot read the {side} script {path}: {e}"}
+        sources[side] = {"path": str(path), "sha256": digest}
+    return sources
 
 
 def _side_metrics(
@@ -166,25 +177,31 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     verdict:
     'faster' or 'slower' when |mean_b - mean_c| > 2*sqrt(std_b^2/n + std_c^2/n),
     'inconclusive' otherwise, 'incorrect' if the candidate printed ok=false in any run (then no
-    speedup is reported), 'invalid' if the two scripts disagree on target, shape(s), rotation,
-    derive/inputs, dtype, iters, seed, rtol/atol, exact, cases, reference, protocol/timing or
-    GPU, if either printed stream_escape (work off the timed stream), or the baseline fails its
-    own check. Each side's launch_bound says whether any of its runs had per-call times more
-    than 10% above its back-to-back batch time. Needs n >= 2. Both run with the baseline's
-    directory first on PYTHONPATH, so a candidate anywhere can import the baseline's module.
-    Also records gpu, driver, power limit, timestamp and the exact commands, and each side's
-    achieved TFLOPS at its mean when the baseline states its "flops", effective_gbs and
-    share_of_measured_gbs when it states "min_bytes", and gpu_state over all the runs, as
-    bench() reports them. Pass the result to record().
+    speedup is reported), 'invalid' if any timed run of either script disagrees with the
+    baseline's first on a field its contract_fields name (target, shapes, rotation,
+    derive/inputs, dtype, iters, seed, rtol/atol, exact, cases, reference, protocol/timing) or
+    on the GPU, if either printed stream_escape (work off the timed stream), or the baseline
+    fails its own check. A run that exits non-zero after ok=true, or prints a time that is not
+    a positive number, is an error, not a sample. Each side's launch_bound says whether any of
+    its runs had per-call times more than 10% above its back-to-back batch time. Needs n >= 2.
+    Both run with the baseline's directory first on PYTHONPATH, so a candidate anywhere can
+    import the baseline's module. Also records gpu, driver, power limit, timestamp and the
+    exact commands, sources (each script's path and SHA-256, from which record() saves the
+    candidate), and each side's achieved TFLOPS at its mean when the baseline states its
+    "flops", effective_gbs and share_of_measured_gbs when it states "min_bytes", and gpu_state
+    over all the runs, as bench() reports them. Pass the result to record().
     """
     if n < verdict.MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {verdict.MIN_RUNS} and warmup >= 0"}
     py = interpreter.python_or_error()
     if isinstance(py, dict):
         return py
+    sources = _sources(cwd, {"baseline": baseline, "candidate": candidate})
+    if "error" in sources:
+        return sources
     b_cmd = [py, baseline, *(args or [])]
     c_cmd = [py, candidate, *(args or [])]
-    base_dir = str((Path(cwd or Path.cwd()) / baseline).resolve().parent)
+    base_dir = str(Path(sources["baseline"]["path"]).parent)
     user_path = os.environ.get("PYTHONPATH", "")
     env = {"PYTHONPATH": os.pathsep.join([base_dir, user_path] if user_path else [base_dir])}
     t0 = time.perf_counter()
@@ -205,7 +222,13 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         b_json, c_json = runs["baseline"][0]["json"], runs["candidate"][0]["json"]
         smi = info.nvidia_smi_state(b_json.get("gpu"), b_json.get("gpu_uuid"))
         after = info.gpu_readings()
-    mismatch = _contract_mismatch(b_json, c_json)
+    if "protocol" in b_json and "contract_fields" not in b_json:
+        return {
+            "error": "the baseline's _hotkernel_contract.py comes from an older hotkernel and "
+            "does not name its contract_fields, so verify() cannot hold the candidate to them. "
+            f"Copy {scaffold.CONTRACT_TEMPLATE} over it and run again"
+        }
+    mismatch = _contract_mismatch(b_json, [r["json"] for rs in runs.values() for r in rs])
     out = verdict.decide(
         [r["ms"] for r in runs["baseline"]],
         [r["ms"] for r in runs["candidate"]],
@@ -225,21 +248,10 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
             "cwd": cwd,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "wall_s": round(time.perf_counter() - t0, 1),
-            "contract": {
-                k: b_json.get(k)
-                for k in (
-                    "shape",
-                    "dtype",
-                    "iters",
-                    "seed",
-                    "protocol",
-                    "timing",
-                    "rotation_k",
-                    "rotation_bytes",
-                    "l2_bytes",
-                    "torch",
-                )
-                if k in b_json
+            "sources": sources,
+            "contract": {k: b_json.get(k) for k in b_json.get("contract_fields", [])},
+            "rotation": {
+                k: b_json[k] for k in ("rotation_k", "rotation_bytes", "l2_bytes") if k in b_json
             },
             # What to pass to roofline(): the target's own traffic floor and nominal flop count.
             "roofline_inputs": {k: b_json[k] for k in _ROOFLINE_INPUTS if k in b_json},
@@ -252,7 +264,7 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
             "baseline's run-to-run noise (a few %); to rank hypotheses against each other "
             "compare candidate mean_ms, which is what record() uses for keep",
             **smi,
-            **{k: b_json[k] for k in ("sm", "gpu_uuid") if k in b_json},
+            **{k: b_json[k] for k in ("sm", "gpu_uuid", "torch") if k in b_json},
         }
     )
     return out

@@ -150,7 +150,12 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     The script exports prepare_profile(), which prepares the model and representative inputs
     and returns a no-arg callable. Reports synchronized call latency, peak Torch VRAM,
     warmed CPU/CUDA hotspots, effective throughput against GPU peaks, and Hub kernel leads.
-    try_compile adds a correctness check and interleaved timing against torch.compile.
+    A profile.ops row whose call new_target() can rebuild from shapes alone carries its
+    arguments as new_target. If the script also exports prepare_candidate(), the same workload
+    with a change in place (a faster kernel put back into the model), `candidate` reports its
+    output check against the first workload and `comparison`, the two timed interleaved with
+    verify()'s verdict rule: the speedup of the whole model, not of one kernel.
+    try_compile adds the same check and comparison for torch.compile, as `compile`.
     """
     if n < verdict.MIN_RUNS or top < 1:
         return {"error": f"Use n >= {verdict.MIN_RUNS} and top >= 1"}
@@ -191,17 +196,17 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         checks.append(f"Inspect aten::copy_ shapes and strides ({copies_us:g} us per model call).")
     checks.append("Use Nsight Systems to measure CPU launch gaps, transfers and overlap.")
     report["next_checks"] = checks
-    if "compile" in report and "error" not in report["compile"]:
-        trial = report["compile"]
-        torch_profiler.shorten_profile_names(trial["profile"])
-        trial["profile"].pop("aten_ops")
-        trial["comparison"] = verdict.decide(
-            trial.pop("eager_ms"),
-            trial.pop("compiled_ms"),
-            [True] * n,
-            [True] * n,
-            [],
-            [],
-        )
+    for trial in (report.get("candidate"), report.get("compile")):
+        if trial is not None and "error" not in trial:
+            torch_profiler.shorten_profile_names(trial["profile"])
+            trial["profile"].pop("aten_ops")
+            trial["comparison"] = verdict.decide(
+                trial.pop("baseline_ms"),
+                trial.pop("candidate_ms"),
+                [True] * n,
+                [True] * n,
+                [],
+                [],
+            )
     report["time_to_report_s"] = round(time.perf_counter() - start, 3)
     return report

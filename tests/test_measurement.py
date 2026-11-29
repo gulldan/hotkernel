@@ -69,6 +69,9 @@ def test_decide_invalid_when_a_side_ran_work_off_the_timed_stream() -> None:
     assert both["reason"].startswith("baseline and candidate printed stream_escape")
 
 
+_CONTRACT = ("shape", "dtype", "iters", "seed", "rtol", "atol", "protocol", "exact", "cases")
+
+
 def _contract_script(path: Path, *, ok: bool = True, **line: object) -> str:
     line = {
         "ms": 1.0,
@@ -81,6 +84,7 @@ def _contract_script(path: Path, *, ok: bool = True, **line: object) -> str:
         "atol": 0.02,
         **line,
     }
+    line["contract_fields"] = [k for k in _CONTRACT if k in line]
     path.write_text(f"import json, sys\nprint(json.dumps({line!r}))\nsys.exit({int(not ok)})\n")
     return str(path)
 
@@ -135,6 +139,57 @@ def test_verify_holds_exact_mode_and_cases_to_the_baseline(
         tmp_path / "wrong.py", ok=False, exact=True, cases="edge_cases", cases_failed_at=1
     )
     assert verify(wrong, base, n=2, warmup=0)["verdict"] == "incorrect"
+
+
+def test_a_run_that_breaks_after_its_line_or_times_nothing_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    base = _contract_script(tmp_path / "base.py", ms=2.0)
+    crashed = tmp_path / "crashed.py"
+    crashed.write_text('print(\'{"ms": 1.0, "ok": true}\')\nraise SystemExit(1)\n')
+    v = verify(str(crashed), base, n=2, warmup=0)
+    assert "exited 1 after printing ok=true" in v["error"]
+    assert "verdict" not in v
+    for name, line in (("negative", '{"ms": -1.0}'), ("nan", '{"ms": NaN}'), ("flag", '{"ms": 1}')):
+        script = tmp_path / f"{name}.py"
+        script.write_text(f"print('{line}')\n")
+        assert ("error" in bench(str(script), n=1, warmup=0)) == (name != "flag")
+    maybe = tmp_path / "maybe.py"
+    maybe.write_text('print(\'{"ms": 1.0, "ok": "yes"}\')\n')
+    assert "neither true nor false" in bench(str(maybe), n=1, warmup=0)["error"]
+    assert "cannot read the candidate script" in verify("missing.py", base)["error"]
+
+
+def test_verify_holds_every_timed_run_to_the_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    base = _contract_script(tmp_path / "base.py", ms=2.0)
+    line = {"ms": 1.0, "ok": True, "dtype": "bf16", "iters": 5, "seed": 0, "rtol": 0.02}
+    drifting = tmp_path / "drifting.py"  # the first timed run keeps the shape, later ones do not
+    drifting.write_text(
+        "import json, pathlib\n"
+        "seen = pathlib.Path(__file__).with_suffix('.runs')\n"
+        "runs = int(seen.read_text()) if seen.exists() else 0\n"
+        "seen.write_text(str(runs + 1))\n"
+        f"print(json.dumps({{**{line!r}, 'atol': 0.02, 'shape': [4] if runs == 0 else [1]}}))\n"
+    )
+    v = verify(str(drifting), base, n=2, warmup=0)
+    assert (v["verdict"], v["contract_mismatch"], v["speedup"]) == ("invalid", ["shape"], None)
+    assert v["contract"] == {
+        "shape": [4],
+        "dtype": "bf16",
+        "iters": 5,
+        "seed": 0,
+        "rtol": 0.02,
+        "atol": 0.02,
+    }
+    old = tmp_path / "old.py"  # a contract copy from before contract_fields
+    old.write_text('print(\'{"ms": 1.0, "ok": true, "protocol": 4, "shape": [4]}\')\n')
+    stale = verify(base, str(old), n=2, warmup=0)
+    assert "older hotkernel" in stale["error"]
+    assert "contract.py" in stale["error"]
 
 
 def test_gpu_runs_wait_for_the_shared_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -493,6 +548,76 @@ def test_record_states_what_the_board_and_log_cannot_know_otherwise(tmp_path: Pa
     assert "same\n`verify()` call" in board
 
 
-def test_record_rejects_garbage() -> None:
+def test_record_rejects_garbage(tmp_path: Path) -> None:
     assert "error" in record("x", "not json")
     assert "error" in record("x", {"verdict": "faster"})
+    # A result without the means writes nothing, and a broken log on disk stops no later record.
+    incomplete = {"verdict": "faster", "baseline": {}, "candidate": {"mean_ms": 1.0, "n": 2}}
+    assert "error" in record("t", incomplete, cwd=str(tmp_path))
+    assert not (tmp_path / "results" / "t").exists()
+    (tmp_path / "results" / "t").mkdir(parents=True)
+    broken = {"target": "t", "verify": incomplete}
+    (tmp_path / "results" / "t" / "20260101-000000.json").write_text(json.dumps(broken))
+    assert record("t", _fake_verify("faster", 2.99), cwd=str(tmp_path))["rows"] == 1
+
+
+def test_parallel_records_each_keep_their_own_log(tmp_path: Path) -> None:
+    logs: list[str] = []
+    threads = [
+        threading.Thread(
+            target=lambda: logs.append(
+                record("t", _fake_verify("faster", 2.99), cwd=str(tmp_path))["log"]
+            )
+        )
+        for _ in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert len(set(logs)) == len(list((tmp_path / "results" / "t").glob("*.json"))) == 8
+    assert (tmp_path / "LEADERBOARD.md").read_text().count("| t |") == 8
+
+
+def test_keep_needs_a_gain_beyond_the_noise_of_the_two_means(tmp_path: Path) -> None:
+    noisy = _fake_verify("faster", 2.0)
+    noisy["candidate"] = {"n": 7, "mean_ms": 1.0, "std_ms": 0.1}
+    assert record("t", noisy, who="runner", cwd=str(tmp_path))["keep"]
+    hair = _fake_verify("faster", 2.0)
+    hair["candidate"] = {"n": 7, "mean_ms": 0.99999, "std_ms": 0.1}
+    r = record("t", hair, who="runner", cwd=str(tmp_path))
+    assert (r["keep"], r["equivalent_to_best"]) == (False, True)
+    clear = _fake_verify("faster", 2.5)
+    clear["candidate"] = {"n": 7, "mean_ms": 0.8, "std_ms": 0.1}  # noise 2*sqrt(2*0.01/7) = 0.107
+    assert record("t", clear, who="runner", cwd=str(tmp_path))["keep"]
+    # Another shape under the same target name starts its own best.
+    other = _fake_verify("faster", 2.0) | {"contract": {"shape": [512]}}
+    other["candidate"] = {"n": 7, "mean_ms": 5.0, "std_ms": 0.1}
+    r = record("t", other, who="runner", cwd=str(tmp_path))
+    assert (r["keep"], r["previous_best_candidate_ms"]) == (True, None)
+
+
+def test_record_keeps_the_candidate_file_verify_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOTKERNEL_PYTHON", sys.executable)
+    base = _contract_script(tmp_path / "base.py", ms=2.0)
+    cand = Path(_contract_script(tmp_path / "cand.py", ms=1.0))
+    first_code = cand.read_text()
+    v = verify(str(cand), base, n=2, warmup=0)
+    assert Path(v["sources"]["candidate"]["path"]) == cand.resolve()
+    first = record("t", v, who="runner", cwd=str(tmp_path))
+    assert Path(first["candidate_copy"]).read_text() == first_code
+    assert f"[code](results/t/{Path(first['candidate_copy']).name})" in first["row"]
+    # A slower change: the advice names the file that brings the best back.
+    _contract_script(cand, ms=1.5)
+    second = record("t", verify(str(cand), base, n=2, warmup=0), who="runner", cwd=str(tmp_path))
+    assert second["keep"] is False
+    assert second["previous_best_candidate_copy"] == first["candidate_copy"]
+    assert first["candidate_copy"] in second["advice"]
+    # Edited between verify() and record(): the file is not the code that was timed.
+    v = verify(str(cand), base, n=2, warmup=0)
+    cand.write_text(cand.read_text() + "# edited\n")
+    late = record("t", v, who="runner", cwd=str(tmp_path))
+    assert late["candidate_copy"] is None
+    assert "[code]" not in late["row"]

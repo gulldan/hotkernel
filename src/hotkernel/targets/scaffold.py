@@ -150,7 +150,7 @@ if __name__ == "__main__":
 '''  # noqa: E501 -- the generated assert line is part of the scaffold's output
 
 _REF_DOC = """\
-The reference is `reference_fn` ({refspec}) run in fp32 and cast back to DTYPE. If your
+The reference is `reference_fn` ({refspec}) run in {wide} and cast back to DTYPE. If your
 function needs a different reference (a different formula, a library call), regenerate with
 --reference or edit `reference` below before the first verify(), not after."""
 
@@ -201,7 +201,7 @@ _LOAD_FILE = """_spec = importlib.util.spec_from_file_location({modname!r}, {pat
 {modname} = importlib.util.module_from_spec(_spec)
 sys.modules[{modname!r}] = {modname}
 _spec.loader.exec_module({modname})"""
-_BIND_SAME = "reference_fn = baseline_fn  # no --reference given: the baseline itself, run in fp32"
+_BIND_SAME = "reference_fn = baseline_fn  # no --reference given: the baseline itself, run wider"
 
 
 def _bindings(funcs: dict[str, tuple[str, str, bool]]) -> tuple[str, dict[str, str]]:
@@ -257,7 +257,8 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
     """Scaffold a target from the user's own PyTorch function so the loop can run on it.
 
     Writes <out_dir>/<target>_baseline.py (the function as the baseline plus the Target
-    definition: inputs, seed, fp32 reference, dtype-default tolerances, rotation, timer),
+    definition: inputs, seed, fp32 reference (fp64 for an fp64 target), dtype-default
+    tolerances, rotation, timer),
     <out_dir>/<target>_candidate.py (the file to edit; starts as the baseline) and the vendored
     _hotkernel_contract.py (protocol 4) they import, so they run in HOTKERNEL_PYTHON without
     hotkernel installed there. from_: 'torch.nn.functional:gelu' or './mykernels.py:fused';
@@ -355,9 +356,12 @@ def new_target(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- one ordered
         derive_kw = f",\n                derive=derive_fn, derive_name={derivespec!r}"
     else:
         derive_kw, derivespec = "", ""
-        ref_doc = _REF_DOC.format(refspec=refspec)
-        shapes_note, refname = "inputs in call order", f"{refspec} in fp32"
-        args, cast = ", ".join(f"{n}.float()" for n in shapes), f"{primary}.dtype"
+        # An fp32 reference cannot judge an fp64 output at fp64 tolerances.
+        fp64 = dtype.lower().removeprefix("torch.") in ("fp64", "float64")
+        wide, widen = ("fp64", "double") if fp64 else ("fp32", "float")
+        ref_doc = _REF_DOC.format(refspec=refspec, wide=wide)
+        shapes_note, refname = "inputs in call order", f"{refspec} in {wide}"
+        args, cast = ", ".join(f"{n}.{widen}()" for n in shapes), f"{primary}.dtype"
         if min_bytes is not None:
             derive_consts += _MIN_BYTES_LINE.format(min_bytes=min_bytes)
     protocol = contract_protocol()

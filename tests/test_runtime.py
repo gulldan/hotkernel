@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import sys
+import time
 from typing import TYPE_CHECKING, Any
 
 from hotkernel.profiling.nsight import profile
-from hotkernel.runtime import interpreter, parsing
+from hotkernel.runtime import interpreter, parsing, process
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -35,3 +38,29 @@ def test_python_or_error_treats_placeholder_as_unset(
         assert "claude plugin configure" in err["error"]
     monkeypatch.delenv("HOTKERNEL_PYTHON")
     assert profile(["python", "x.py"], cwd=str(tmp_path)) == err
+
+
+def test_a_timeout_ends_what_the_command_started(tmp_path: Path) -> None:
+    child_pid = tmp_path / "child.pid"
+    script = (  # stands in for nsys: it starts the workload and waits for it
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(child_pid)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(60)\n"
+    )
+    result = process.run([sys.executable, "-c", script], timeout=2)
+    assert result["error"] == "timed out after 2s"
+    pid = int(child_pid.read_text())
+
+    def alive() -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    for _ in range(50):  # SIGKILL is sent before run() returns; the kernel may need a moment
+        if not alive():
+            break
+        time.sleep(0.1)
+    assert not alive()

@@ -43,6 +43,14 @@ _GEMM_N = 8192
 _FP64_N = 2048  # FP64 is a small fraction of FP32 on most parts; 8192^3 can take minutes
 _CALIBRATION_ITERS = 50
 _REL_TOL = 2e-2
+# The profiler's names for the dtypes `hotkernel new` can draw inputs in.
+_NEW_DTYPES = {
+    "c10::BFloat16": ("bf16", torch.bfloat16),
+    "c10::Half": ("fp16", torch.float16),
+    "float": ("fp32", torch.float32),
+    "double": ("fp64", torch.float64),
+}
+_INPUT_NAMES = "xyzwvu"
 _NVFP4_BLOCK = 16
 _FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -111,6 +119,7 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
         "torch": torch.__version__,
     }
     if model:
+        _add_new_targets(prof, ops[:top])
         cpu.sort(key=lambda row: -row["self_cpu_time_us"])
         stages.sort(key=lambda row: -row["device_time_us"])
         result.update(
@@ -124,11 +133,74 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
     return result
 
 
-def _prepare_workload(scope: dict[str, Any]) -> Callable[[], object]:
-    prepare = scope.get("prepare_profile")
+def _new_target(
+    name: str, shapes: list[Any], dtypes: list[str], values: list[Any]
+) -> dict[str, Any] | None:
+    """Return new_target() arguments that isolate one profiled op call, or None.
+
+    Only a call `hotkernel new` can rebuild from shapes alone: a public torch function of that
+    name whose arguments are tensors of one supported float dtype (a trailing None is left
+    out), and which returns a tensor when tried once on random inputs of those shapes.
+    """
+    function = name.removeprefix("aten::")
+    owner = next(
+        (m for m in (torch.nn.functional, torch) if callable(getattr(m, function, None))), None
+    )
+    args = list(zip(shapes, dtypes, values, strict=False))
+    while args and not args[-1][0] and not args[-1][1] and args[-1][2] is None:
+        args.pop()
+    kinds = {_NEW_DTYPES.get(dtype) for _, dtype, _ in args}
+    if owner is None or function.startswith("_") or not 0 < len(args) <= len(_INPUT_NAMES):
+        return None
+    if len(kinds) != 1:
+        return None
+    kind = kinds.pop()
+    if kind is None or not all(shape for shape, _, _ in args):
+        return None
+    dtype, torch_dtype = kind
+    try:
+        tried = getattr(owner, function)(
+            *(torch.randn(*shape, device="cuda", dtype=torch_dtype) for shape, _, _ in args)
+        )
+    except Exception:  # noqa: BLE001 -- an op that needs more than shapes is simply not offered
+        return None
+    if not isinstance(tried, torch.Tensor):
+        return None
+    sizes = ["x".join(map(str, shape)) for shape, _, _ in args]
+    return {
+        "target": function,
+        "from_": f"{owner.__name__}:{function}",
+        "shape": sizes[0],
+        "dtype": dtype,
+        "extra": [f"{n}:{size}" for n, size in zip(_INPUT_NAMES[1:], sizes[1:], strict=False)],
+    }
+
+
+def _add_new_targets(prof: profile, ops: list[dict[str, Any]]) -> None:
+    """Give each hot op row the new_target() arguments that isolate it, where shapes suffice."""
+    # The raw Kineto events: they carry the argument dtypes, which torch 2.11's rows do not.
+    results = getattr(getattr(prof, "profiler", None), "kineto_results", None)
+    calls = {}
+    for event in results.events() if results is not None else ():
+        calls.setdefault((event.name(), str(event.shapes())[:200]), event)
+    taken: set[str] = set()
+    for row in ops:
+        event = calls.get((row["name"], row.get("input_shapes", "[]")))
+        if event is None or row["name"].endswith("_"):  # an in-place op has no fresh output
+            continue
+        target = _new_target(row["name"], event.shapes(), event.dtypes(), event.concrete_inputs())
+        if target is not None:
+            if target["target"] in taken:  # the same op at another shape is another target
+                target["target"] += "_" + target["shape"]
+            taken.add(target["target"])
+            row["new_target"] = target
+
+
+def _prepare_workload(scope: dict[str, Any], name: str = "prepare_profile") -> Callable[[], object]:
+    prepare = scope.get(name)
     call = prepare() if callable(prepare) else None
     if not callable(call):
-        msg = "The workload must define prepare_profile() returning a callable"
+        msg = f"The workload must define {name}() returning a callable"
         raise TypeError(msg)
     return cast("Callable[[], object]", call)
 
@@ -139,22 +211,32 @@ def _warm(call: Callable[[], object], count: int = 3) -> None:
     torch.cuda.synchronize()
 
 
+def _target_call(scope: dict[str, Any], script: str) -> Callable[[], object]:
+    """Return one call of a target script's function on its target's first input set.
+
+    The function is profile_fn if the script names one, else the function named like the file
+    (a scaffolded candidate), else baseline_fn. A candidate imports run() from its baseline
+    and not TARGET, so TARGET is also looked up in the module run() came from.
+    """
+    fn = scope.get("profile_fn") or scope.get(Path(script).stem) or scope.get("baseline_fn")
+    home = sys.modules.get(getattr(scope.get("run"), "__module__", ""))
+    make_inputs = getattr(scope.get("TARGET") or getattr(home, "TARGET", None), "make_inputs", None)
+    if not callable(fn) or not callable(make_inputs):
+        msg = (
+            "A warm trace needs prepare_profile(), or a target script: profile_fn or a function "
+            "named like the file, and TARGET or the baseline's run()"
+        )
+        raise TypeError(msg)
+    inputs = make_inputs(1)[0]
+    return lambda: fn(*inputs)
+
+
 def _trace(script: str, top: int, *, warm: bool) -> dict[str, Any]:
     if warm:
         scope = runpy.run_path(script)
-        if "prepare_profile" in scope:
-            call = _prepare_workload(scope)
-        else:
-            fn = scope.get("profile_fn") or scope.get("baseline_fn") or scope.get(Path(script).stem)
-            make_inputs = getattr(scope.get("TARGET"), "make_inputs", None)
-            if not callable(fn) or not callable(make_inputs):
-                msg = "A warm trace needs TARGET and a target function or prepare_profile()"
-                raise ValueError(msg)
-            inputs = make_inputs(1)[0]
-
-            def call() -> object:
-                return fn(*inputs)
-
+        call = (
+            _prepare_workload(scope) if "prepare_profile" in scope else _target_call(scope, script)
+        )
         _warm(call)
         return {**_collect_trace(call, top, steps=8), "script_exit_code": 0}
 
@@ -179,40 +261,42 @@ def _elapsed_ms(call: Callable[[], object]) -> float:
     return (time.perf_counter() - start) * 1000
 
 
-def _try_compile(
+def _compare(  # noqa: PLR0913, PLR0917 -- the two workloads, the check and the report sizes
     call: Callable[[], object],
+    make_candidate: Callable[[], Callable[[], object]],
     check_output: Callable[[Any, Any], object],
     n: int,
     top: int,
     device: int,
 ) -> dict[str, Any]:
+    """Check another way to run the workload against the first and time the two interleaved."""
     trial = {}
     try:
         expected = copy.deepcopy(call())
         torch.cuda.synchronize(device)
         start = time.perf_counter()
-        compiled = torch.compile(call)
-        actual = compiled()
+        candidate = make_candidate()
+        actual = candidate()
         torch.cuda.synchronize(device)
         trial["setup_s"] = round(time.perf_counter() - start, 4)
         check_output(actual, expected)
         del expected, actual
         trial["correct"] = True
-        _warm(compiled)
+        _warm(candidate)
         torch.cuda.reset_peak_memory_stats(device)
-        eager_ms, compiled_ms = [], []
+        baseline_ms, candidate_ms = [], []
         for index in range(n):
-            pair = ((call, eager_ms), (compiled, compiled_ms))
+            pair = ((call, baseline_ms), (candidate, candidate_ms))
             for target, samples in pair if index % 2 == 0 else reversed(pair):
                 samples.append(_elapsed_ms(target))
         return {
             **trial,
-            "eager_ms": eager_ms,
-            "compiled_ms": compiled_ms,
+            "baseline_ms": baseline_ms,
+            "candidate_ms": candidate_ms,
             "peak_allocated_mib_during_comparison": round(
                 torch.cuda.max_memory_allocated(device) / 2**20, 2
             ),
-            "profile": _collect_trace(compiled, top, steps=3, model=True),
+            "profile": _collect_trace(candidate, top, steps=3, model=True),
         }
     except Exception as error:  # noqa: BLE001 -- Keep the baseline report if a candidate fails.
         return {**trial, "error": f"{type(error).__name__}: {error}"[:1500]}
@@ -254,9 +338,20 @@ def _analyze(script: str, top: int, n: int, *, try_compile: bool) -> dict[str, A
             "profile_s": round(time.perf_counter() - start, 4),
             "roofline_assumptions": scope.get("ROOFLINE", {}),
         }
+        check_output = scope.get("assert_output", torch.testing.assert_close)
+        if callable(scope.get("prepare_candidate")):
+            report["candidate"] = _compare(
+                call,
+                lambda: _prepare_workload(scope, "prepare_candidate"),
+                check_output,
+                n,
+                top,
+                device,
+            )
         if try_compile:
-            check_output = scope.get("assert_output", torch.testing.assert_close)
-            report["compile"] = _try_compile(call, check_output, n, top, device)
+            report["compile"] = _compare(
+                call, lambda: torch.compile(call), check_output, n, top, device
+            )
         return report
 
 

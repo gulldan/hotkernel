@@ -13,8 +13,14 @@ can reproduce. If the user's kernel has no target yet, start with
 baseline it writes; the generated candidate is the file you edit.
 
 For a complete model with `prepare_profile()`, call `analyze_model(script)` first. Pick an
-operation that affects the measured workload latency. Use the kernel loop below for that
-target, then rerun the full workload with the candidate in place.
+operation that affects the measured workload latency: a `profile.ops` row with `new_target`
+carries the arguments for `new_target(**row["new_target"])` (ops with scalar arguments or
+mixed dtypes have none; wrap those in your own function). Use the kernel loop below for that
+target. Then put the winner into the model: add `prepare_candidate()` to the script, the same
+workload with the new kernel in place, and call `analyze_model(script)` again. Its
+`candidate.comparison` is the verdict for the whole model, with the output checked against
+the model as it was. A kernel win that leaves the model `inconclusive` is not a model win:
+say so.
 
 ## The contract
 
@@ -24,6 +30,8 @@ target, then rerun the full workload with the candidate in place.
   the reference with the tolerances written in the baseline. A baseline with `"exact": true`
   in its line wants the output bit for bit; one with `cases` also checks the candidate on
   edge-case inputs before timing, and `cases_failed_at` names the first one it got wrong.
+  An output must have the reference's dtype and shape before its values are compared;
+  `output_mismatch` in the line says when it does not.
 - The baseline owns everything that makes the number honest in its `run(fn, impl, extra)`:
   shape, dtype, seed, reference, tolerances, input rotation and the timer
   (`examples/_hotkernel_contract.py`, protocol 4: K input buffers, together more than twice the
@@ -31,8 +39,11 @@ target, then rerun the full workload with the candidate in place.
   output write-back, no cache flush). A candidate defines one
   function with the baseline's signature and calls `run(candidate, impl="...")`; it never owns
   a timing loop. It can live in any folder: `verify()` puts the baseline's folder first on
-  `PYTHONPATH`, so `from <target>_baseline import run` needs no `sys.path` insert. `verify()` returns `invalid` if the two JSON lines disagree on shape, dtype,
-  iters, seed, protocol or timing, so changing them is not a shortcut. Some targets derive
+  `PYTHONPATH`, so `from <target>_baseline import run` needs no `sys.path` insert. The baseline's line names its
+  `contract_fields` (shapes, dtype, iters, seed, tolerances, reference, protocol, timing), and
+  `verify()` returns `invalid` if any timed run of either script differs on one, so changing
+  them is not a shortcut. `extra` adds your own fields to the line (a kernel's config); a
+  name the line already uses is an error. Some targets derive
   the call's inputs from the random tensors (a quantized weight, for instance): the JSON
   line then lists them under `inputs`, the baseline's docstring says what each one holds,
   and `min_bytes` is the traffic one call must move, split into `read_bytes` and `write_bytes`.
@@ -173,17 +184,22 @@ find the one limiter, fix it, measure, re-profile.
    - `incorrect`: a run printed `ok=false`; no speedup is reported, whatever the timing said;
    - `invalid`: the candidate changed the contract, a side printed `stream_escape`, or the
      baseline fails itself.
+   - an `error` instead of a verdict: a run crashed, also after printing its line, or printed
+     no positive time. Fix the script; there is nothing to record.
 
    `record(target, verify_result, note="<what changed, one line>", who="agent:<model> + <handle>")`
    after every `verify()`, win or lose. It writes `results/<target>/<timestamp>.json`,
-   regenerates the board, and answers `keep: true/false`: true only when the verdict was
-   `faster` AND the candidate mean beat the same author's earlier `faster` rows for this target,
-   GPU model and power limit (`improved_on_best`). The verdict alone is relative to the
-   baseline, so a slower variant of a good kernel is still `faster`; `keep` is the signal. A
+   saves the candidate file as verify() ran it (`candidate_copy`), regenerates the board, and
+   answers `keep: true/false`: true only when the verdict was `faster` AND the candidate mean
+   beat the same author's best earlier `faster` row for this contract, GPU model and power
+   limit by more than the noise of the two means (`improved_on_best`). The verdict alone is
+   relative to the baseline, so a slower variant of a good kernel is still `faster`; `keep` is
+   the signal. Do not edit the candidate between verify() and record(): a changed file is not
+   saved. A
    `keep: true` counts only after it reproduces: run `verify()` on the kept candidate twice more
    (and `record()` each) and keep the change only if all three verdicts are `faster`. These
    re-runs are not new hypotheses. Otherwise restore the previous best in the candidate file
-   before the next hypothesis. **Re-profile after every kept change** and go back to step 1:
+   before the next hypothesis: `previous_best_candidate_copy` is that file, copy it back. **Re-profile after every kept change** and go back to step 1:
    the limiter moves.
 8. **Stop** when the best candidate mean is within 10% of `roofline(...).attainable_ms_measured`
    (`attainable_ms` if there is no calibration), when three consecutive hypotheses come back

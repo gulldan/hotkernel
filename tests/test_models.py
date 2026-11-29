@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import types
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +21,13 @@ RMSNORM: dict[str, Any] = {"flops": 134217728, "bytes": 134217728}
 def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(interpreter, "python_or_error", lambda: "workload-python")
     calls = []
-    shapes = {"name": "aten::rms_norm", "input_shapes": "[[32, 512]]", "device_time_us": 600}
+    silu = {"target": "silu", "from_": "torch.nn.functional:silu", "shape": "32x512"}
+    shapes = {
+        "name": "aten::silu",
+        "input_shapes": "[[32, 512]]",
+        "device_time_us": 600,
+        "new_target": {**silu, "dtype": "bf16", "extra": ["y:512"]},
+    }
     trace = {
         "kernels": [
             {
@@ -49,10 +57,16 @@ def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> N
             "samples_ms": [2, 3, 4],
             "roofline_assumptions": {"dtype": "bf16"},
             "profile": trace,
+            "candidate": {
+                "correct": True,
+                "baseline_ms": [3.0, 3.1, 3.2],
+                "candidate_ms": [3.1, 3.0, 3.2],
+                "profile": {**trace, "aten_ops": []},
+            },
             "compile": {
                 "correct": True,
-                "eager_ms": [3.1, 3.2, 3.0],
-                "compiled_ms": [2, 2, 2],
+                "baseline_ms": [3.1, 3.2, 3.0],
+                "candidate_ms": [2, 2, 2],
                 "profile": {**trace, "aten_ops": []},
             },
         }
@@ -74,6 +88,8 @@ def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> N
     assert report["roofline"]["compute_floor_for_profiled_ops_ms"] == pytest.approx(0.01)
     assert report["hub_candidates"][0]["operation"] == "rmsnorm"
     assert report["compile"]["comparison"]["verdict"] == "faster"
+    assert report["candidate"]["comparison"]["verdict"] == "inconclusive"  # the whole model
+    assert "baseline_ms" not in report["candidate"]
     assert "project_kernel" in report["next_checks"][0]
     assert "aten::copy_" in report["next_checks"][1]
     assert "4 us per model call" in report["next_checks"][1]
@@ -85,6 +101,12 @@ def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> N
     assert "p50 3.000 ms  p95 3.900 ms" in summary
     assert "0.33% at model p50" in summary
     assert "project_kernel" in summary
+    assert (
+        "  hotkernel new silu --from torch.nn.functional:silu --shape 32x512 --dtype bf16"
+        " --extra y:512" in summary
+    )
+    assert "prepare_candidate()  inconclusive  (1x mean speedup of the model)" in summary
+    assert "torch.compile  faster  (1.55x mean speedup of the model)" in summary
 
 
 def test_model_roofline_requires_explicit_traffic() -> None:
@@ -154,3 +176,78 @@ def test_analyze_model_resolves_gb10_peaks(monkeypatch: pytest.MonkeyPatch, gb10
     assert after["declared_workload"]["attainable_ms_measured"] == pytest.approx(
         134217728 / 220e9 * 1e3, abs=1e-5
     )
+
+
+def test_hot_ops_get_new_target_arguments_only_when_shapes_suffice() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("each offered op is tried once on the GPU")
+    spec = importlib.util.spec_from_file_location("_hk_worker", interpreter._TORCH_RUNNER)
+    assert spec is not None
+    assert spec.loader is not None
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+    bf16 = "c10::BFloat16"
+    assert worker._new_target("aten::silu", [[4, 16]], [bf16], [None]) == {
+        "target": "silu",
+        "from_": "torch.nn.functional:silu",
+        "shape": "4x16",
+        "dtype": "bf16",
+        "extra": [],
+    }
+    # nn.Linear without a bias: the trailing None is dropped, the weight becomes input y.
+    linear = worker._new_target(
+        "aten::linear", [[4, 16], [32, 16], []], [bf16, bf16, ""], [None, None, None]
+    )
+    assert linear is not None
+    assert (linear["shape"], linear["extra"]) == ("4x16", ["y:32x16"])
+    # A scalar argument (softmax's dim), mixed dtypes and a shape the op rejects: not offered.
+    assert (
+        worker._new_target("aten::softmax", [[4, 16], [], []], [bf16, "", ""], [None, -1]) is None
+    )
+    assert worker._new_target("aten::mul", [[4, 16], [4, 16]], [bf16, "float"], [None] * 2) is None
+    assert worker._new_target("aten::matmul", [[4, 16], [4, 16]], [bf16, bf16], [None] * 2) is None
+
+
+def test_hot_op_rows_find_their_call_in_the_raw_profiler_events(
+    monkeypatch: pytest.MonkeyPatch,
+    worker: Any,  # noqa: ANN401 -- the worker module
+) -> None:
+    def event(name: str, shapes: list[list[int]]) -> Any:  # noqa: ANN401 -- a Kineto event
+        return types.SimpleNamespace(
+            name=lambda: name,
+            shapes=lambda: shapes,
+            dtypes=lambda: ["c10::BFloat16"] * len(shapes),
+            concrete_inputs=lambda: [None] * len(shapes),
+        )
+
+    calls = [
+        event("aten::silu", [[4, 16]]),
+        event("aten::silu", [[8, 16]]),
+        event("aten::add_", [[4, 16], [4, 16]]),
+    ]
+    results = types.SimpleNamespace(events=lambda: calls)
+    prof = types.SimpleNamespace(profiler=types.SimpleNamespace(kineto_results=results))
+    seen = []
+
+    def offer(name: str, shapes: list[Any], dtypes: list[str], values: list[Any]) -> Any:  # noqa: ANN401
+        seen.append((name, shapes, dtypes, values))
+        return {"target": name.removeprefix("aten::"), "shape": "x".join(map(str, shapes[0]))}
+
+    monkeypatch.setattr(worker, "_new_target", offer)
+    ops: list[dict[str, Any]] = [
+        {"name": "aten::silu", "input_shapes": "[[4, 16]]"},
+        {"name": "aten::silu", "input_shapes": "[[8, 16]]"},  # the same op at another shape
+        {"name": "aten::add_", "input_shapes": "[[4, 16], [4, 16]]"},  # in place: not offered
+        {"name": "aten::mm", "input_shapes": "[[4, 16], [16, 4]]"},  # no raw event
+    ]
+    worker._add_new_targets(prof, ops)
+    assert [row.get("new_target", {}).get("target") for row in ops] == [
+        "silu",
+        "silu_8x16",
+        None,
+        None,
+    ]
+    assert seen[0] == ("aten::silu", [[4, 16]], ["c10::BFloat16"], [None])
+    worker._add_new_targets(types.SimpleNamespace(), ops[3:])  # a profiler without raw events
+    assert "new_target" not in ops[3]

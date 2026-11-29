@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import re
 import time
@@ -9,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from hotkernel import __version__
+from hotkernel.measurement import verdict
 from hotkernel.runtime import process
 
 _LEADERBOARD_INTRO = """# Leaderboard
@@ -26,7 +29,8 @@ every candidate run passed the correctness check); otherwise it says `no gain`, 
 the target's stated flops per call over each mean, GB/s its `min_bytes` over each mean, with
 the candidate's share of the bandwidth `calibrate()` measured for that traffic in brackets. The
 log link holds every sample, the exact commands, driver, clock, temperature and the GPU state
-over the runs (throttle counters, other processes).
+over the runs (throttle counters, other processes); the code link is the candidate file as
+`verify()` ran it.
 
 """
 
@@ -71,7 +75,11 @@ def _leaderboard_row(payload: dict[str, Any], log_path: Path, base: Path) -> str
         gbs += f" ({c['share_of_measured_gbs']:.0%})"
     rel_log = log_path.relative_to(base).as_posix()
     what = " ".join((payload.get("note") or "").replace("|", "/").split())
-    what = f"{what} ([log]({rel_log}))" if what else f"[log]({rel_log})"
+    links = f"[log]({rel_log})"
+    if payload.get("candidate_file"):
+        code = log_path.with_name(payload["candidate_file"])
+        links += f", [code]({code.relative_to(base).as_posix()})"
+    what = f"{what} ({links})" if what else links
     stamp = payload.get("recorded_at") or ""
     date = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}" if len(stamp) >= len("YYYYMMDD") else ""
     return (
@@ -82,16 +90,47 @@ def _leaderboard_row(payload: dict[str, Any], log_path: Path, base: Path) -> str
     )
 
 
+def _is_verify_result(v: object) -> bool:
+    """Return whether v has what a row reads: a verdict, and each side's mean and n."""
+    return (
+        isinstance(v, dict)
+        and "verdict" in v
+        and all(
+            isinstance(v.get(side), dict)
+            and isinstance(v[side].get("mean_ms"), int | float)
+            and isinstance(v[side].get("n"), int)
+            for side in ("baseline", "candidate")
+        )
+    )
+
+
 def _read_record(p: Path) -> dict[str, Any] | None:
     """Return a record() log, or None for any other JSON that happens to live under results/."""
     try:
         d = json.loads(p.read_text())
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    v = d.get("verify") if isinstance(d, dict) else None
-    if isinstance(v, dict) and "target" in d and {"verdict", "baseline", "candidate"} <= set(v):
+    if isinstance(d, dict) and "target" in d and _is_verify_result(d.get("verify")):
         return d
     return None
+
+
+def _save_candidate(v: dict[str, Any], log_path: Path) -> str | None:
+    """Copy the candidate file verify() ran next to its log; return the copy's name.
+
+    None when the result names no source or the file no longer has the content verify() hashed:
+    a copy of other code would make the row a lie.
+    """
+    source = (v.get("sources") or {}).get("candidate") or {}
+    try:
+        code = Path(source["path"]).read_bytes()
+    except (KeyError, TypeError, OSError):
+        return None
+    if hashlib.sha256(code).hexdigest() != source.get("sha256"):
+        return None
+    copy = log_path.with_suffix(".candidate.py")
+    copy.write_bytes(code)
+    return copy.name
 
 
 def _rebuild_leaderboard(base: Path) -> dict[str, Any]:
@@ -139,7 +178,7 @@ def _rebuild_leaderboard(base: Path) -> dict[str, Any]:
     return {"rows": len(current), "superseded_rows": len(superseded)}
 
 
-def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert advice
+def record(
     target: str,
     verify_result: dict[str, Any] | str,
     note: str = "",
@@ -154,19 +193,34 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
     after every verify(), win or lose; never edit LEADERBOARD.md by hand. `note` is the one-line
     "what changed"; `who` says honestly who produced the candidate, e.g. 'agent:<model> running
     kernel-speedrun unattended' or 'hand-written by <who> during tool bring-up'.
+    keep is true when the verdict is 'faster' and the candidate mean beats the same author's
+    best earlier 'faster' row (same contract, GPU model and power limit) by more than the noise
+    of the two means, 2 * sqrt(std_a^2/n_a + std_b^2/n_b). The candidate file is copied next to
+    the log as <timestamp>.candidate.py (candidate_copy), unless it changed after verify() ran;
+    previous_best_candidate_copy is the file to restore when the advice is to revert.
     """
     if isinstance(verify_result, str):
         try:
             verify_result = json.loads(verify_result)
         except json.JSONDecodeError as e:
             return {"error": f"verify_result is not JSON: {e}"}
-    v = verify_result
-    if not isinstance(v, dict) or not {"verdict", "baseline", "candidate"} <= set(v):
+    if not _is_verify_result(verify_result):
         return {
             "error": "verify_result must be the object returned by verify() "
-            "(it needs verdict, baseline and candidate)"
+            "(it needs verdict, and mean_ms and n for baseline and candidate)"
         }
     base = Path(cwd) if cwd is not None and cwd != "" else Path.cwd()
+    (base / "results").mkdir(parents=True, exist_ok=True)
+    # One record() at a time, across threads and processes: each picks a log name, reads the
+    # best so far and rewrites the whole table.
+    with (base / "results" / ".lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _record(base, target, verify_result, note, who)
+
+
+def _record(  # noqa: C901, PLR0912 -- one log write and its keep/revert advice
+    base: Path, target: str, v: dict[str, Any], note: str, who: str
+) -> dict[str, Any]:
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", target).strip("_") or "target"
     stamp = time.strftime("%Y%m%d-%H%M%S")
     log_dir = base / "results" / safe
@@ -181,17 +235,17 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
     # The verdict is relative to the baseline, so once a good candidate exists every later
     # variant is still 'faster'. `keep` therefore compares the candidate mean with the best
     # earlier 'faster' row that has the same `who` (the agent's own rows in this run; the
-    # prompt puts the run id in `who`). All comparisons use the same card model and power limit.
-    # The all-time best for this target and device is reported too, but
+    # prompt puts the run id in `who`). All comparisons use the same contract, card model and
+    # power limit. The all-time best for this target and device is reported too, but
     # its code may belong to another run, so it never drives the advice.
-    best_same_who: tuple[float, str] | None = None
+    best_same_who: tuple[float, str, dict[str, Any]] | None = None
     best_all: tuple[float, str] | None = None
     for p in sorted(log_dir.glob("*.json")):
         d = _read_record(p)
         if d is None or d["verify"].get("verdict") != "faster":
             continue
         previous = d["verify"]
-        if any(previous.get(key) != v.get(key) for key in ("gpu", "power_limit_w")):
+        if any(previous.get(key) != v.get(key) for key in ("gpu", "power_limit_w", "contract")):
             continue
         if previous.get("sm") and v.get("sm") and previous["sm"] != v["sm"]:
             continue
@@ -199,9 +253,21 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
         if best_all is None or c_ms < best_all[0]:
             best_all = (c_ms, rel)
         if d.get("who") == who and (best_same_who is None or c_ms < best_same_who[0]):
-            best_same_who = (c_ms, rel)
+            best_same_who = (c_ms, rel, d)
     this_ms = v["candidate"]["mean_ms"]
-    improved = v["verdict"] == "faster" and (best_same_who is None or this_ms < best_same_who[0])
+    # A gap between two means counts only beyond their noise, in either direction.
+    noise = (
+        verdict.noise_ms(v["candidate"], best_same_who[2]["verify"]["candidate"])
+        if best_same_who
+        else 0.0
+    )
+    improved = v["verdict"] == "faster" and (
+        best_same_who is None or best_same_who[0] - this_ms > noise
+    )
+    best_copy = None
+    if best_same_who and best_same_who[2].get("candidate_file"):
+        best_copy = (base / best_same_who[1]).with_name(best_same_who[2]["candidate_file"])
+    copy_name = _save_candidate(v, log_path)
     payload = {
         "target": target,
         "note": note,
@@ -209,11 +275,11 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
         "commit": commit,
         "hotkernel": __version__,
         "recorded_at": stamp,
+        "candidate_file": copy_name,
         "verify": v,
     }
     log_path.write_text(json.dumps(payload, indent=1) + "\n")
     counts = _rebuild_leaderboard(base)
-    noise = 2.0 * float(v["candidate"].get("std_ms") or 0.0)
     timed = v["verdict"] in ("faster", "inconclusive", "slower")
     equivalent = (
         not improved and timed and best_same_who is not None and this_ms - best_same_who[0] <= noise
@@ -227,25 +293,29 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
     elif equivalent and v["verdict"] == "faster":
         advice = (
             f"same as your best within noise ({this_ms:.4f} vs {best_same_who[0]:.4f} ms, "
-            f"2*std {noise:.4f} ms): a re-run or an equivalent change; nothing to revert, "
+            f"noise {noise:.4f} ms): a re-run or an equivalent change; nothing to revert, "
             "but it does not count as an improvement"
         )
     elif equivalent:
         advice = (
             f"matches your best within noise ({this_ms:.4f} vs {best_same_who[0]:.4f} ms, "
-            f"2*std {noise:.4f} ms) but the verdict against the baseline is "
+            f"noise {noise:.4f} ms) but the verdict against the baseline is "
             f"'{v['verdict']}'; nothing to revert. If this is a re-run of the kept code, "
             "the earlier win did not reproduce"
         )
     elif v["verdict"] == "faster" and best_same_who is not None:
         advice = (
-            f"revert to your own best ({best_same_who[0]:.4f} ms, {best_same_who[1]}); "
-            "this row is faster than the baseline but not better than that"
+            f"revert to your own best ({best_same_who[0]:.4f} ms, {best_same_who[1]}"
+            + (f", its code is {best_copy}" if best_copy else "")
+            + "); this row is faster than the baseline but not better than that"
         )
     else:
-        advice = "revert or fix the candidate; this row is not a win"
+        advice = "revert or fix the candidate; this row is not a win" + (
+            f" (your best so far is saved as {best_copy})" if best_copy else ""
+        )
     return {
         "log": str(log_path),
+        "candidate_copy": None if copy_name is None else str(log_path.with_name(copy_name)),
         "leaderboard": str(base / "LEADERBOARD.md"),
         "row": _leaderboard_row(payload, log_path, base).strip(),
         "verdict": v["verdict"],
@@ -256,7 +326,8 @@ def record(  # noqa: C901, PLR0912, PLR0915 -- one log write and its keep/revert
         "equivalent_to_best": equivalent,
         "previous_best_candidate_ms": best_same_who[0] if best_same_who else None,
         "previous_best_log": best_same_who[1] if best_same_who else None,
-        "previous_best_scope": "rows with the same author, GPU model and power limit",
+        "previous_best_candidate_copy": str(best_copy) if best_copy else None,
+        "previous_best_scope": "rows with the same author, contract, GPU model and power limit",
         "all_time_best_candidate_ms": best_all[0] if best_all else None,
         "all_time_best_log": best_all[1] if best_all else None,
         "all_time_best_note": "For this GPU model and power limit. The log identifies the "
