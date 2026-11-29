@@ -358,13 +358,14 @@ def _issue_checks(
 def _memory_checks(m: dict[str, Any]) -> tuple[list[str], list[str]]:
     """Triage decision 5: the access-pattern checks that found something to fix, and notes.
 
-    Bytes per sector judges coalescing whatever the load width; without it (older ncu)
-    sectors per request only proves it above 16, the ideal for 128-bit loads.
+    Bytes per sector judges coalescing whatever the load width (0 when there are no global
+    loads); without it (older ncu) sectors per request only proves it above 16, the ideal for
+    128-bit loads.
     """
     checks: list[str] = []
     notes: list[str] = []
     per_sector, per_request = m.get("load_bytes_per_sector"), m.get("sectors_per_request")
-    if per_sector is not None:
+    if per_sector:  # 0 means the kernel made no global loads
         if per_sector < _MIN_BYTES_PER_SECTOR:
             checks.append(
                 f"5: global loads use {per_sector:.1f} of 32 bytes per sector "

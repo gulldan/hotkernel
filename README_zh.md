@@ -86,7 +86,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 ## 环境要求
 
 - 带 NVIDIA GPU 的 Linux（不支持 Windows 和 WSL2）、运行 server 用的 `uv`，以及 `HOTKERNEL_PYTHON` 里的 PyTorch。
-- 可选：`profile` 需要 `nsys` 和 `ncu`（在 PATH、`/opt/nvidia`、`~/opt/nvidia` 或 `HOTKERNEL_TOOL_DIRS` 中查找）；`disasm` 需要 `cuobjdump`（Triton 的 wheel 自带）；`profile_tensorrt` 需要 `trtexec`；`compare_hub` 需要在 `HOTKERNEL_PYTHON` 里装 `kernels>=0.19.1`。`ncu` 需要 GPU 性能计数器权限：驱动 R610 起，给用户 `/dev/nvidia-caps` 下 profiler 节点的读权限（R565 起也可以用 `CAP_PERFMON`）；旧办法是在 `/etc/modprobe.d/` 里写 `options nvidia NVreg_RestrictProfilingToAdminUsers=0`，重建 initrd 后重启，这个办法将被移除。见 [NVIDIA 的 ERR_NVGPUCTRPERM 页面](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters)。
+- 可选：`profile` 需要 `nsys` 和 `ncu`（在 PATH、`/opt/nvidia`、`~/opt/nvidia` 或 `HOTKERNEL_TOOL_DIRS` 中查找）；`disasm` 需要 `cuobjdump`（Triton 的 wheel 自带）；`profile_tensorrt` 需要 `trtexec`；`compare_hub` 需要在 `HOTKERNEL_PYTHON` 里装 `kernels>=0.19.1`。`ncu` 需要 GPU 性能计数器权限：驱动 R610 起，先往 `/proc/driver/nvidia/capabilities/` 下对应文件写入 `DeviceFileModify: 0`（否则 CUDA 启动时 `nvidia-modprobe` 会重置节点权限），再给用户 `/dev/nvidia-caps` 下 profiler 节点的读权限（R565 起也可以用 `CAP_PERFMON`；不生效时用 root 运行 `ncu`）；旧办法是在 `/etc/modprobe.d/` 里写 `options nvidia NVreg_RestrictProfilingToAdminUsers=0`，重建 initrd 后重启，这个办法将被移除。见 [NVIDIA 的 ERR_NVGPUCTRPERM 页面](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters)。
 - 多人共用一块 GPU：把 `HOTKERNEL_LOCK` 指向同一个锁文件，每个计时或剖析 GPU 的任务都会等其他任务结束。GPU 在另一台机器上：server 通过 stdio 讲 MCP，ssh 就能转发：`claude mcp add hotkernel -- ssh <gpu-host> env HOTKERNEL_PYTHON=<python> <path>/hotkernel`。
 
 ## 代码结构

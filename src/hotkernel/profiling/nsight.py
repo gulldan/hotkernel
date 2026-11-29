@@ -230,9 +230,13 @@ def _ncu(
             "error": "ncu ran but the driver refused GPU performance-counter access "
             "(ERR_NVGPUCTRPERM). This is a one-time driver setting, not a hotkernel bug.",
             "fix": {
-                "linux": "From driver R610, give your user read access to the "
-                "/dev/nvidia-caps profiler nodes (profiler-device, profiler-context); from "
-                "R565, CAP_PERFMON also grants access. The legacy route, options nvidia "
+                "linux": "From driver R610, write 'DeviceFileModify: 0' into "
+                "/proc/driver/nvidia/capabilities/{profiler-device,profiler-context,trace-device} "
+                "(otherwise nvidia-modprobe resets the node mode when CUDA starts), then give "
+                "your user read access to their /dev/nvidia-caps nodes "
+                "(setfacl -m u:<user>:r,m::r). "
+                "From R565, CAP_PERFMON is meant to grant access too. The legacy route, "
+                "options nvidia "
                 "NVreg_RestrictProfilingToAdminUsers=0 in a .conf under /etc/modprobe.d, "
                 "then rebuild the initrd if needed and reboot, will be removed. Or run ncu "
                 "as root.",

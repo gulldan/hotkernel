@@ -291,6 +291,8 @@ def test_ncu_triage_reaches_decision_7_only_without_a_fix() -> None:
     assert (
         nsight.reports._triage({**near, "sectors_per_request": 24.0}, [], None)["decision"] == "5"
     )
+    writer = nsight.reports._triage({**near, "load_bytes_per_sector": 0.0}, [], None)
+    assert writer["decision"] == "7"  # no global loads (a randn kernel): nothing to coalesce
     balanced = {"sm_throughput_pct": 70.0, "memory_throughput_pct": 64.0}
     assert nsight.reports._triage(balanced, [], None)["decision"] == "4+5"
     compute = {"sm_throughput_pct": 75.0, "memory_throughput_pct": 30.0, "tensor_pipe_pct": 70.0}

@@ -325,6 +325,16 @@ def test_gpu_lock_nests_in_one_thread_and_excludes_others(
     assert done[0]["all_ok"] is True
 
 
+def test_gpu_lock_takes_an_existing_read_only_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "gpu.lock"
+    lock.touch(mode=0o444)  # like another user's lock file in a sticky /tmp
+    monkeypatch.setenv("HOTKERNEL_LOCK", str(lock))
+    with process.gpu_lock():
+        assert lock.stat().st_size == 0
+
+
 def _fake_verify(verdict: str, speedup: float | None = None) -> dict[str, Any]:
     return {
         "verdict": verdict,

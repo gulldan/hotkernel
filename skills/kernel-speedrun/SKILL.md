@@ -139,6 +139,7 @@ find the one limiter, fix it, measure, re-profile.
    3. L2 reuse and tile traversal order: `metrics.traffic_ratio` (DRAM bytes / `min_bytes`) well
       above 1 with a low `metrics.l2_hit_rate_pct` means tiles come from DRAM more than once.
       Change the traversal order (`GROUP_M`, a swizzle) so neighbouring blocks share tiles in L2.
+      A ratio below 1 is normal: written bytes can still sit in L2 when the profiled launch ends.
    4. Fusion: once the kernel streams near the measured rate, only fewer passes over memory
       (fusing it with its neighbours) are left.
 5. **Compute-heavy.**
