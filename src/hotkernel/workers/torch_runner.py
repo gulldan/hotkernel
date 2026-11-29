@@ -86,7 +86,8 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
                 stages.append({**row, "cpu_time_us": round(event.cpu_time_total, 1)})
             if event.key.startswith("aten::"):
                 aten_ops.add(event.key)
-                flops += event.flops or 0
+                if us > 0:
+                    flops += event.flops or 0
             self_cpu_us = float(event.self_cpu_time_total or 0)
             if self_cpu_us > 0:
                 cpu.append({**row, "self_cpu_time_us": round(self_cpu_us, 1)})
@@ -97,6 +98,7 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
     total = sum(row["device_time_us"] for row in kernels)
     for row in kernels:
         row["pct"] = round(100 * row["device_time_us"] / total, 2) if total else 0
+    copies = [row for row in ops if row["name"] == "aten::copy_"]
     result = {
         "kernels": kernels[:top],
         "total_kernel_time_us": round(total, 1),
@@ -104,7 +106,7 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
         "ops": ops[:top],
         "profiled_calls": steps,
         "cuda_events": sum(row["calls"] for row in kernels),
-        "tensor_copy_calls": sum(row["calls"] for row in ops if row["name"] == "aten::copy_"),
+        "tensor_copy_calls": sum(row["calls"] for row in copies),
         "ops_note": "inclusive GPU time per aten op (nested ops overlap; use kernels for shares)",
         "torch": torch.__version__,
     }
@@ -117,6 +119,7 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
             aten_ops=sorted(aten_ops),
             stages_note="User annotations include child operations and may overlap.",
             estimated_flops_per_call=int(flops / (steps or 1)),
+            tensor_copy_time_us=round(sum(row["device_time_us"] for row in copies), 1),
         )
     return result
 

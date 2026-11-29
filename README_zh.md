@@ -41,7 +41,7 @@ codex mcp add --env HOTKERNEL_PYTHON=$HOME/venvs/mytorch/bin/python hotkernel --
 ```bash
 # 在本仓库的克隆目录里，先设置好 HOTKERNEL_PYTHON
 # 1. 测量模型，找出热点 kernel
-uv run hotkernel analyze examples/swiglu_model.py --try-compile
+uv run hotkernel analyze examples/swiglu_model.py --summary
 # 2. 把一个热点算子变成目标：targets/silu_baseline.py、silu_candidate.py、_hotkernel_contract.py
 uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dtype bf16 --out targets
 ```
@@ -50,7 +50,8 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 
 用于你自己的模型和 kernel：
 
-- 模型脚本需要 `prepare_profile()`：以 eval 模式加载模型，在一块 GPU 上准备有代表性的输入，返回一个无参函数，每次调用跑一次推理（[示例](./examples/swiglu_model.py)）。可选：`ROOFLINE = {"dtype": "bf16"}` 给出计算下限，`assert_output(actual, expected)` 设定 `--try-compile` 的精度检查。
+- 模型脚本需要 `prepare_profile()`：以 eval 模式加载模型，在一块 GPU 上准备有代表性的输入，返回一个无参函数，每次调用跑一次推理（[示例](./examples/swiglu_model.py)）。默认输出 JSON，`--summary` 在本地打印文本报告，无需连接 agent。
+- `ROOFLINE = {"dtype": "bf16"}` 指定用于比较整模型 p50 有效吞吐量的硬件精度。默认估算涵盖 PyTorch 能统计的 GPU 运算。后端不提供运算计数时，可以指定每次推理的 `flops`，已知流量时可指定 `bytes` 来估算有效带宽。`hotkernel calibrate` 提供实测参考值。`--try-compile` 可用 `assert_output(actual, expected)` 检查精度。
 - `hotkernel new` 也接受你自己的函数：`--from ./mykernels.py:fused --extra w:4096`。结果必须逐位一致时加 `--exact`。
 - 在自带示例上无人值守地跑循环：`scripts/run_agent_loop.sh --target rmsnorm`（无界面的 Claude Code，限定时间和 `verify` 次数）。
 
@@ -58,7 +59,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 
 | 工具 | 命令行 | 做什么 |
 |---|---|---|
-| `analyze_model` | `hotkernel analyze` | 剖析带 `prepare_profile()` 的模型：延迟、显存、热点、最耗时的 kernel 和算子、计算下限、Hub 线索；可选 `torch.compile` 对比 |
+| `analyze_model` | `hotkernel analyze` | 测量完整模型调用，剖析 CPU 和 CUDA 活动，并将有效吞吐量与 GPU 峰值对比。可选文本摘要和 `torch.compile` 对比 |
 | `profile_tensorrt` | `hotkernel tensorrt` | 用 `trtexec` 测 TensorRT 引擎并按耗时排列各层，或重读已保存的导出文件 |
 | `compare_hub` | `hotkernel hub` | 针对你的基线，核对并计时固定版本的 Hugging Face `silu_and_mul` 和 `rmsnorm` kernel |
 | `new_target` | `hotkernel new` | 从任意 PyTorch 函数生成基线、候选和契约 |

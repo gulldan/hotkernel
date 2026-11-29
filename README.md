@@ -41,7 +41,7 @@ codex mcp add --env HOTKERNEL_PYTHON=$HOME/venvs/mytorch/bin/python hotkernel --
 ```bash
 # In a clone of this repository, with HOTKERNEL_PYTHON set
 # 1. Measure the model and find its hot kernels
-uv run hotkernel analyze examples/swiglu_model.py --try-compile
+uv run hotkernel analyze examples/swiglu_model.py --summary
 # 2. Turn a hot op into a target: targets/silu_baseline.py, silu_candidate.py, _hotkernel_contract.py
 uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dtype bf16 --out targets
 ```
@@ -50,7 +50,8 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 
 Your own model and kernels:
 
-- A model script needs `prepare_profile()`: load the model in eval mode, build representative inputs on one GPU, and return a no-argument function that runs one inference ([example](./examples/swiglu_model.py)). Optional: `ROOFLINE = {"dtype": "bf16"}` for the compute floor, and `assert_output(actual, expected)` for the `--try-compile` accuracy check.
+- A model script needs `prepare_profile()`: load the model in eval mode, build representative inputs on one GPU, and return a no-argument function that runs one inference ([example](./examples/swiglu_model.py)). `--summary` prints a text report locally, with JSON as the default. There is no need to connect an agent.
+- Set `ROOFLINE = {"dtype": "bf16"}` to compare the effective rate at whole-model p50 with the hardware peak for that type. The default FLOP estimate covers the GPU operations PyTorch can count. For an opaque backend, supply `flops` per call if known. Supply `bytes` per call to add an effective bandwidth estimate. `hotkernel calibrate` adds measured GPU references. `--try-compile` can use `assert_output(actual, expected)` to check accuracy.
 - `hotkernel new` takes your own function too: `--from ./mykernels.py:fused --extra w:4096`. Add `--exact` when the output must match bit for bit.
 - An unattended run on a bundled example: `scripts/run_agent_loop.sh --target rmsnorm` (headless Claude Code with a time and `verify` budget).
 
@@ -58,7 +59,7 @@ Your own model and kernels:
 
 | Tool | CLI | What it does |
 |---|---|---|
-| `analyze_model` | `hotkernel analyze` | Profile a model that has `prepare_profile()`: latency, memory, hotspots, top kernels and ops, compute floor, Hub leads; optional `torch.compile` trial |
+| `analyze_model` | `hotkernel analyze` | Measure the full model call, profile its CPU and CUDA activity, and compare effective throughput with GPU peaks. Optional text summary and `torch.compile` trial |
 | `profile_tensorrt` | `hotkernel tensorrt` | Time a TensorRT engine with `trtexec` and rank its layers, or re-read saved exports |
 | `compare_hub` | `hotkernel hub` | Check and time pinned Hugging Face kernels for `silu_and_mul` and `rmsnorm` against your baseline |
 | `new_target` | `hotkernel new` | Make a baseline, a candidate and the contract from any PyTorch function |

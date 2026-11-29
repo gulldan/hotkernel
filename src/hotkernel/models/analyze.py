@@ -15,12 +15,52 @@ from hotkernel.roofline import floors
 from hotkernel.runtime import interpreter, process
 
 
-def _model_roofline(
+def _throughput(
+    peaks: dict[str, Any], flops: float, min_bytes: float | None, p50_ms: float
+) -> dict[str, float]:
+    """Express work per full-model call at its unprofiled median latency."""
+    result = {}
+    for rate, work, scale, peak, measured in (
+        ("tflops", flops, 1e9, "peak_tflops", "peak_tflops_measured"),
+        ("gbs", min_bytes, 1e6, "mem_gbs", "mem_gbs_measured"),
+    ):
+        if work is None or work <= 0:
+            continue
+        achieved = work / (p50_ms * scale)
+        result[f"effective_{rate}"] = round(achieved, 3)
+        if peaks.get(peak):
+            result[f"pct_of_peak_{rate}"] = round(100 * achieved / float(peaks[peak]), 2)
+        if peaks.get(measured):
+            result[f"pct_of_measured_{rate}"] = round(100 * achieved / float(peaks[measured]), 2)
+    return result
+
+
+def _peak_fields(estimate: dict[str, Any], flops_per_call: int) -> dict[str, Any]:
+    result = {
+        key: estimate[key]
+        for key in ("peak_tflops", "mem_gbs", "missing_peaks", "sources", "note")
+        if key in estimate
+    }
+    for key in ("peak_tflops_measured", "mem_gbs_measured"):
+        if (estimate["sources"].get(key) or "").startswith("measured"):
+            result[key] = estimate[key]
+    for suffix in ("", "_measured"):
+        peak = result.get(f"peak_tflops{suffix}")
+        if peak and flops_per_call > 0:
+            result[f"compute_floor_for_profiled_ops_ms{suffix}"] = round(
+                flops_per_call / (peak * 1e9), 6
+            )
+    return result
+
+
+def _model_roofline(  # noqa: PLR0913 -- resolves peaks for the workload GPU and timing
     device: str,
     flops_per_call: int,
     assumptions: object,
     sm: str | None = None,
     uuid: str | None = None,
+    *,
+    p50_ms: float | None = None,
 ) -> dict[str, Any]:
     """Peaks for the device the workload ran on, resolved as roofline() resolves them."""
     spec = specs.lookup(device)
@@ -37,43 +77,41 @@ def _model_roofline(
     if not isinstance(assumptions, dict):
         return {**result, "error": "ROOFLINE must be a dict"}
     dtype = assumptions.get("dtype")
-    if not dtype:
-        return result
     try:
-        flops, min_bytes = None, None
-        if "flops" in assumptions or "bytes" in assumptions:
-            flops = float(assumptions.get("flops", -1))
-            min_bytes = float(assumptions.get("bytes", 0))
-            if not (
-                math.isfinite(flops) and flops >= 0 and math.isfinite(min_bytes) and min_bytes > 0
-            ):
-                result["error"] = "ROOFLINE requires both nonnegative flops and positive bytes"
-                return result
-        estimate = floors.estimate(
-            spec,
-            flops,
-            min_bytes,
-            dtype,
-            assumptions.get("measured_mem_gbs"),
-            gpu=device,
-            sm=sm,
-            peak_tflops=assumptions.get("peak_tflops"),
-            mem_gbs=assumptions.get("mem_gbs"),
-            derived=row and row.get("derived_peaks"),
-            measured=measured,
-        )
-        result["dtype_assumed"] = dtype
-        result.update(
-            {k: v for k, v in estimate.items() if k in ("missing_peaks", "sources", "note")}
-        )
-        for suffix in ("", "_measured"):
-            peak = estimate.get(f"peak_tflops{suffix}")
-            if peak and flops_per_call > 0:
-                result[f"compute_floor_for_profiled_ops_ms{suffix}"] = round(
-                    flops_per_call / (peak * 1e9), 6
-                )
-        if min_bytes is not None:
-            result["declared_workload"] = estimate
+        flops = float(assumptions["flops"]) if "flops" in assumptions else None
+        min_bytes = float(assumptions["bytes"]) if "bytes" in assumptions else None
+        if flops is not None and (not math.isfinite(flops) or flops < 0):
+            return {**result, "error": "ROOFLINE flops must be finite and nonnegative"}
+        if min_bytes is not None and (not math.isfinite(min_bytes) or min_bytes <= 0):
+            return {**result, "error": "ROOFLINE bytes must be finite and positive"}
+        work_flops = flops_per_call if flops is None else flops
+        result["work_per_call"] = {
+            "flops": work_flops,
+            "flops_source": "torch.profiler" if flops is None else "declared",
+            "bytes": min_bytes,
+        }
+        if dtype:
+            estimate = floors.estimate(
+                spec,
+                flops,
+                min_bytes,
+                dtype,
+                assumptions.get("measured_mem_gbs"),
+                gpu=device,
+                sm=sm,
+                peak_tflops=assumptions.get("peak_tflops"),
+                mem_gbs=assumptions.get("mem_gbs"),
+                derived=row and row.get("derived_peaks"),
+                measured=measured,
+            )
+            result["dtype_assumed"] = dtype
+            result.update(_peak_fields(estimate, flops_per_call))
+            if min_bytes is not None or flops is not None:
+                result["declared_workload"] = estimate
+        else:
+            result["note"] = "Set ROOFLINE['dtype'] to compare with the GPU peaks for that type."
+        if p50_ms is not None and p50_ms > 0:
+            result["throughput_at_p50"] = _throughput(result, work_flops, min_bytes, p50_ms)
     except (ValueError, TypeError) as error:
         result["error"] = str(error)
     return result
@@ -111,7 +149,7 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
 
     The script exports prepare_profile(), which prepares the model and representative inputs
     and returns a no-arg callable. Reports synchronized call latency, peak Torch VRAM,
-    warmed CPU/CUDA hotspots, hardware peaks and compatible Hub kernel leads.
+    warmed CPU/CUDA hotspots, effective throughput against GPU peaks, and Hub kernel leads.
     try_compile adds a correctness check and interleaved timing against torch.compile.
     """
     if n < verdict.MIN_RUNS or top < 1:
@@ -138,14 +176,19 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         report.pop("roofline_assumptions"),
         report["device"].get("sm"),
         report["device"].get("uuid"),
+        p50_ms=statistics.median(samples),
     )
     report["hub_candidates"] = _model_hub_candidates(set(trace.pop("aten_ops")))
     checks = []
-    if trace["tensor_copy_calls"]:
-        checks.append("Inspect aten::copy_ input shapes and strides to identify avoidable copies.")
     if trace["kernels"]:
-        name = trace["kernels"][0]["short_name"]
-        checks.append(f"Use Nsight Compute on {name} for memory and compute counters.")
+        hottest = trace["kernels"][0]
+        share = f" ({hottest['pct']:g}% of summed CUDA time)" if "pct" in hottest else ""
+        checks.append(
+            f"Use Nsight Compute on {hottest['short_name']}{share} for memory and compute counters."
+        )
+    if trace["tensor_copy_calls"]:
+        copies_us = trace.get("tensor_copy_time_us", 0) / (trace.get("profiled_calls") or 1)
+        checks.append(f"Inspect aten::copy_ shapes and strides ({copies_us:g} us per model call).")
     checks.append("Use Nsight Systems to measure CPU launch gaps, transfers and overlap.")
     report["next_checks"] = checks
     if "compile" in report and "error" not in report["compile"]:

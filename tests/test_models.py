@@ -10,6 +10,7 @@ import pytest
 
 from hotkernel.device import calibration
 from hotkernel.models import analyze
+from hotkernel.models.summary import render_summary
 from hotkernel.runtime import interpreter, process
 
 RMSNORM: dict[str, Any] = {"flops": 134217728, "bytes": 134217728}
@@ -18,19 +19,33 @@ RMSNORM: dict[str, Any] = {"flops": 134217728, "bytes": 134217728}
 def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(interpreter, "python_or_error", lambda: "workload-python")
     calls = []
-    shapes = {"name": "aten::rms_norm", "input_shapes": "[[32, 512]]"}
+    shapes = {"name": "aten::rms_norm", "input_shapes": "[[32, 512]]", "device_time_us": 600}
     trace = {
-        "kernels": [{"name": "void project_kernel(float*)"}],
+        "kernels": [
+            {
+                "name": "void project_kernel(float*)",
+                "pct": 100.0,
+                "avg_us": 80.0,
+                "device_time_us": 240.0,
+            }
+        ],
         "tensor_copy_calls": 1,
+        "tensor_copy_time_us": 12,
         "estimated_flops_per_call": 1_652_000_000,
         "aten_ops": ["aten::rms_norm"],
         "ops": [shapes],
+        "cpu_ops": [],
+        "stages": [],
+        "profiled_calls": 3,
+        "total_kernel_time_us": 240.0,
+        "cuda_events": 3,
     }
 
     def run(cmd: list[str], **_kwargs: object) -> dict[str, Any]:
         calls.append(cmd)
         result = {
-            "device": {"name": "NVIDIA GeForce RTX 4090"},
+            "device": {"name": "NVIDIA GeForce RTX 4090", "sm": "sm_89", "memory_mib": 24564},
+            "peak_allocated_mib": 128.0,
             "samples_ms": [2, 3, 4],
             "roofline_assumptions": {"dtype": "bf16"},
             "profile": trace,
@@ -59,7 +74,17 @@ def test_model_analysis_runs_in_one_worker(monkeypatch: pytest.MonkeyPatch) -> N
     assert report["roofline"]["compute_floor_for_profiled_ops_ms"] == pytest.approx(0.01)
     assert report["hub_candidates"][0]["operation"] == "rmsnorm"
     assert report["compile"]["comparison"]["verdict"] == "faster"
-    assert "aten::copy_" in report["next_checks"][0]
+    assert "project_kernel" in report["next_checks"][0]
+    assert "aten::copy_" in report["next_checks"][1]
+    assert "4 us per model call" in report["next_checks"][1]
+    assert report["roofline"]["throughput_at_p50"] == {
+        "effective_tflops": 0.551,
+        "pct_of_peak_tflops": 0.33,
+    }
+    summary = render_summary(report)
+    assert "p50 3.000 ms  p95 3.900 ms" in summary
+    assert "0.33% at model p50" in summary
+    assert "project_kernel" in summary
 
 
 def test_model_roofline_requires_explicit_traffic() -> None:
@@ -68,6 +93,15 @@ def test_model_roofline_requires_explicit_traffic() -> None:
     )
     assert report["declared_workload"]["attainable_ms"] == pytest.approx(0.001)
     assert "compute_floor_for_profiled_ops_ms" not in report
+
+
+def test_opaque_model_can_declare_flops_without_traffic() -> None:
+    report = analyze._model_roofline(
+        "rtx4090", 0, {"dtype": "fp16", "flops": 1_652_000_000}, p50_ms=0.1
+    )
+    assert report["work_per_call"]["flops_source"] == "declared"
+    assert report["declared_workload"]["compute_floor_ms"] == pytest.approx(0.01)
+    assert report["throughput_at_p50"] == {"effective_tflops": 16.52, "pct_of_peak_tflops": 10.0}
 
 
 def test_unlisted_model_device_accepts_its_own_rates() -> None:
@@ -115,6 +149,8 @@ def test_analyze_model_resolves_gb10_peaks(monkeypatch: pytest.MonkeyPatch, gb10
     assert after["sources"]["peak_tflops_measured"] == "measured"
     assert Path(after["calibration_file"]).is_file()
     assert after["compute_floor_for_profiled_ops_ms_measured"] == pytest.approx(0.02)
+    assert after["throughput_at_p50"]["pct_of_measured_tflops"] == pytest.approx(0.04)
+    assert "pct_of_peak_tflops" not in after["throughput_at_p50"]
     assert after["declared_workload"]["attainable_ms_measured"] == pytest.approx(
         134217728 / 220e9 * 1e3, abs=1e-5
     )
