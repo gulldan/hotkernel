@@ -1,102 +1,131 @@
+**English** · [Русский](README.ru.md)
+
+[中文](README_zh.md)
+
 # hotkernel
 
-**Take a model apart, find its hot kernels, make them faster, and prove it on your GPU.**
+**Did a faster GPU kernel actually speed up your model?** Profile a PyTorch workload, isolate a costly operation, then compare the original and modified models on the same NVIDIA GPU. For TensorRT engines, inspect latency and per-layer timings.
 
-English | [中文](./README_zh.md)
+Use the command line for the first profile. The MCP server lets a coding agent run experiments, check outputs and save the code behind each result.
 
-hotkernel is an MCP server and one skill, `kernel-speedrun`, for coding agents such as Claude Code and Codex. It lets the agent speed up a PyTorch or TensorRT workload on the NVIDIA GPU in your Linux machine. The agent profiles the model, picks the kernels that cost the most, changes one thing at a time, and keeps a change only when a strict benchmark says it is faster and still correct.
+**A result you can inspect.** On an RTX 4090 with PyTorch 2.11.0+cu128, the Triton implementation of RMSNorm ran **3.25× faster** than the baseline in an isolated test. In the same test series, the verifier rejected both an unexpected output type and an extra dimension. The full model gets a separate measurement. [Test report, PR #12](https://github.com/gulldan/hotkernel/pull/12) · [Baseline](examples/rmsnorm_baseline.py) · [Triton kernel](examples/rmsnorm_candidate.py)
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg"><img alt="How hotkernel works: analyze the model, isolate a hot op, learn the GPU, then look, change, verify, keep or revert, and put the winner back into the model" src="docs/how-it-works.svg"></picture>
+This repository builds on [Xinhua Gu’s original hotkernel](https://github.com/gulldan/hotkernel/tree/5df1f7c6c9dbf6d79e7487b27edb487fbeeb66f2). Here, **@gulldan** added [TensorRT profiling](https://github.com/gulldan/hotkernel/commit/7f7d48dab93943a001414369ca88363cc3343574), [Nsight diagnostics on RTX 4090 and GB10](https://github.com/gulldan/hotkernel/pull/11), [stricter output checks and whole-model comparisons](https://github.com/gulldan/hotkernel/pull/12).
 
-## How it works
+## Profile the example
 
-1. **Analyze the model.** `analyze_model` runs your script and reports latency p50/p95, peak memory, CPU and GPU hotspots, the top kernels and ops, a compute floor for the profiled ops, Hugging Face kernels that could replace an op, and for each hot op it can rebuild from shapes alone the ready `hotkernel new` command. `--try-compile` adds a `torch.compile` comparison. For a TensorRT engine, `profile_tensorrt` does the same job.
-2. **Isolate a hot op.** `new_target` turns any PyTorch function into a target: a fixed baseline, a candidate to edit, and the contract both import. For `silu_and_mul` and `rmsnorm`, `compare_hub` first tries ready-made Hub kernels.
-3. **Learn this GPU.** `gpu_info` gives the architecture, tensor-core types and the limits a tile must fit. `calibrate` measures read, write and copy bandwidth with kernels on the SMs and library GEMM peaks per type, which `roofline` uses as a realistic reference next to the spec sheet: a call's read and write bytes each count at their own measured rate. It is a reference, not a hard floor: a well-tuned kernel can beat it.
-4. **Look, in NVIDIA's order.** `torch_trace` or `profile` (nsys) finds the dominant kernel. First check the numbers can be trusted (`gpu_state`, `launch_bound`) and the grid fills the GPU (`waves_per_sm`). Then `roofline` and ncu's triage in `profile` (`triage.decision`, the top warp stalls) name the one limiter. A memory-heavy kernel goes coalescing, bytes in flight, L2 reuse and tile order, then fusion; a compute-heavy one goes busiest pipe, tile size and stages, then persistent or stream-K, and lower precision (`precisions`) within the baseline's tolerances. Occupancy only when warps starve for issue. `disasm` reads the SASS: tensor-core types, copies, local memory. After every kept change, look again: the limiter moves.
-5. **Change one thing** in the candidate.
-6. **Verify** it. `verify` runs baseline and candidate interleaved and returns `faster`, `slower`, `inconclusive`, `incorrect` or `invalid`.
-7. **Keep or revert.** `record` logs every result and says if it beats the best so far; a kept change must reproduce twice more. The loop stops after three changes in a row that do not beat the best, or when the best is within 10% of the measured reference. Then put the winner into the model: export `prepare_candidate()` next to `prepare_profile()`, and `analyze_model` checks its output and gives the same verdict for the whole model.
+Use Linux, an NVIDIA GPU with BF16 support for this example, Git, `uv` and Python 3.11+ for hotkernel. The workload runs in a separate Python environment with CUDA-enabled PyTorch and `torch.nn.RMSNorm`. Windows and WSL2 are unsupported.
 
-## Install
-
-Claude Code 2.1.292 or later installs the server and the skill as one plugin:
+Replace the interpreter path below with your PyTorch interpreter. Run the commands on the GPU host.
 
 ```bash
-claude plugin install hotkernel --marketplace gulldan/hotkernel
-```
-
-On older versions, run `claude plugin marketplace add gulldan/hotkernel`, then `claude plugin install hotkernel@hotkernel`. Add `--config hotkernel_python=$HOME/venvs/mytorch/bin/python` to the install command to choose the Python that has your PyTorch.
-
-Other MCP clients run the server with `uvx` and need a copy of [`skills/kernel-speedrun/`](./skills/kernel-speedrun) in the agent's skills folder. In a JSON config: `{"command": "uvx", "args": ["--from", "git+https://github.com/gulldan/hotkernel.git@main", "hotkernel"], "env": {"HOTKERNEL_PYTHON": "..."}}`. For Codex:
-
-```bash
-codex mcp add --env HOTKERNEL_PYTHON=$HOME/venvs/mytorch/bin/python hotkernel -- uvx --from git+https://github.com/gulldan/hotkernel.git@main hotkernel
-```
-
-`HOTKERNEL_PYTHON` is the interpreter with your PyTorch, and Triton if your kernels use it. The server itself does not need torch: it runs every GPU job in that interpreter. If the variable is empty, hotkernel uses the first `python` on PATH that can import torch.
-
-## Quick start
-
-```bash
-# In a clone of this repository, with HOTKERNEL_PYTHON set
-# 1. Measure the model and find its hot kernels
+git clone https://github.com/gulldan/hotkernel.git
+cd hotkernel
+export HOTKERNEL_PYTHON="$HOME/venvs/mytorch/bin/python"
 uv run hotkernel analyze examples/swiglu_model.py --summary
-# 2. Turn a hot op into a target: targets/silu_baseline.py, silu_candidate.py, _hotkernel_contract.py
-uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dtype bf16 --out targets
 ```
 
-3. Ask the agent: *"Run kernel-speedrun on targets/silu_candidate.py against targets/silu_baseline.py."* It benches the baseline, loops through `verify` and `record`, and logs every result under `results/silu/`.
+[The example](examples/swiglu_model.py) runs four SwiGLU blocks on a fixed 512 × 1024 input. Look for `Whole model` with median and 95th-percentile latency, `Peak PyTorch allocation` and the CUDA kernel breakdown. Kernel times can overlap. Use whole-model latency for the end-to-end result.
 
-Your own model and kernels:
+Add `--try-compile` to check the output of `torch.compile` and time both variants in alternating order. Omit `--summary` for JSON. A comparison can fail even when the baseline succeeds, so inspect the `torch.compile` line or the JSON `compile` field.
 
-- A model script needs `prepare_profile()`: load the model in eval mode, build representative inputs on one GPU, and return a no-argument function that runs one inference ([example](./examples/swiglu_model.py)). `--summary` prints a text report locally, with JSON as the default. There is no need to connect an agent.
-- Set `ROOFLINE = {"dtype": "bf16"}` to compare the effective rate at whole-model p50 with the hardware peak for that type. The default FLOP estimate covers the GPU operations PyTorch can count. For an opaque backend, supply `flops` per call if known. Supply `bytes` per call to add an effective bandwidth estimate. `hotkernel calibrate` adds measured GPU references. `--try-compile` can use `assert_output(actual, expected)` to check accuracy.
-- To measure a change on the whole model, add `prepare_candidate()`: the same workload with the change in place, returning its own no-argument function. The report then has `candidate`: the output check against `prepare_profile()`'s workload (with `assert_output` if you define it) and the two timed interleaved, with a verdict. Both models are on the GPU at once, so share the weights if memory is tight.
-- `hotkernel new` takes your own function too: `--from ./mykernels.py:fused --extra w:4096`. Add `--exact` when the output must match bit for bit.
-- An unattended run on a bundled example: `scripts/run_agent_loop.sh --target rmsnorm` (headless Claude Code with a time and `verify` budget).
+## Verify a kernel change
 
-## Tools
+Create a standalone test for the SiLU activation in the example. This command generates three files in `targets/`. Only edit `silu_candidate.py`. It initially calls the baseline, so a first comparison will usually be `inconclusive`.
 
-| Tool | CLI | What it does |
-|---|---|---|
-| `analyze_model` | `hotkernel analyze` | Measure the full model call, profile its CPU and CUDA activity, and compare effective throughput with GPU peaks. Ready `new_target` arguments for hot ops, a verdict for `prepare_candidate()` against the model as it is, an optional text summary and `torch.compile` trial |
-| `profile_tensorrt` | `hotkernel tensorrt` | Time a TensorRT engine with `trtexec` and rank its layers, or re-read saved exports |
-| `compare_hub` | `hotkernel hub` | Check and time pinned Hugging Face kernels for `silu_and_mul` and `rmsnorm` against your baseline |
-| `new_target` | `hotkernel new` | Make a baseline, a candidate and the contract from any PyTorch function |
-| `gpu_info` | | Architecture, tensor-core types, shared-memory, register and thread limits, L2 |
-| `calibrate` | `hotkernel calibrate` | Measure read, write and copy bandwidth and GEMM peaks for every type torch runs on this GPU, with the GPU state over the run, and cache them |
-| `roofline` | | Bound and attainable time for given flops and bytes; `precisions` repeats it for every tensor-core type |
-| `bench` | | Run a target n times: mean, std, min, achieved TFLOPS, effective GB/s and its share of the measured bandwidth, and the GPU state (throttling, other processes) |
-| `torch_trace` | | Top CUDA kernels and ops by device time, via `torch.profiler` |
-| `profile` | | Run a command under Nsight Systems or Nsight Compute and parse the result. nsys: kernels inside CUDA Graphs too, and the timed loop alone (`timed`). ncu: `ncu_triage` gives warp stalls, memory checks and NVIDIA's triage decision per kernel, `ncu_source` the hottest SASS instructions. Where ncu has no DRAM metrics, the kernel's share of the calibrated bandwidth (`memory_share_measured_pct`) decides memory-bound versus latency |
-| `top_kernels` | | Re-read a saved nsys or ncu CSV |
-| `memory_transfers` | `hotkernel transfers` | CUDA copy volume and time by GPU and direction, from an nsys SQLite export |
-| `disasm` | | PTX or SASS of a binary or of a kernel from the Triton, CuTe DSL, TileLang, cuTile or torch-extension cache; `sass_summary` lists tensor-core types, TMA and cp.async use, access widths, local memory, per-kernel resources and the source lines with the most instructions |
-| `verify` | | Baseline against candidate, interleaved: speedup and verdict, each side's `launch_bound` and effective GB/s, the GPU state, and each script's path and SHA-256; `invalid` on `stream_escape` or when any timed run leaves the baseline's contract |
-| `record` | | Write the result and a copy of the candidate file to `results/<target>/`, rebuild `LEADERBOARD.md`, and say whether to keep the change or which saved file to go back to |
+```bash
+uv run hotkernel new silu --from torch.nn.functional:silu \
+  --shape 512x4096 --dtype bf16 --out targets
+```
 
-## Why the numbers can be trusted
+Once you connect an agent, ask it to run the following experiment.
 
-- **The contract lives in the baseline.** Shape, dtype, seed, reference, tolerances, input rotation and the timer are in the baseline and its `_hotkernel_contract.py`. The candidate only supplies one function, and only `record` writes results.
-- **Tolerances are locked.** `verify` returns `invalid` if the candidate differs from the baseline in shape, dtype, iterations, seed, rtol/atol, exact mode, reference, timing protocol or GPU. To try lower precision, set the tolerances you accept when you create the target (`--rtol`, `--atol`), or start from quantized inputs (`--derive`, `--reference`).
-- **Timed outputs are checked.** The first call, every extra test case, and every timed output still in memory at the end are compared with the reference: first dtype and shape, then the values. One failure makes the verdict `incorrect`, and no speedup is reported. A script that exits with an error after printing its result is a failed run, not a sample.
-- **Every run is held to the contract.** The baseline's result names its contract fields, and `verify` compares them in every timed run of both scripts, not only the first. A candidate can add fields to its result line and cannot replace the line's own.
-- **A row can be run again.** `record` saves the candidate file as `verify` ran it next to the log, so the code behind a number is on disk even when it was never committed, and going back to the best is a file copy.
-- **Faster means beyond the noise.** Baseline and candidate run interleaved on the same GPU, n times each. `faster` needs the gap to exceed `2 * sqrt(std_b²/n + std_c²/n)`; a smaller gap is `inconclusive`. `record` holds a new best to the same rule against the previous best.
-- **No warm cache.** The timer cycles through input and output buffers larger than twice the L2 and at least 512 MiB, so every call reads cold data and pays for its own memory traffic.
-- **No hidden work.** The timed loops are also timed on the host clock. Work on a stream the timer does not see makes the host wait longer than the CUDA events measured; the target then prints `stream_escape` and `verify` returns `invalid`.
+> Run kernel-speedrun on targets/silu_candidate.py against targets/silu_baseline.py. Verify the unchanged candidate first. Record every comparison and report the verdict, GPU and saved code path.
 
-## Requirements
+The [kernel-speedrun workflow](skills/kernel-speedrun/SKILL.md) measures the baseline, identifies a bottleneck and changes one thing per trial. `verify` checks the output and alternates the two implementations. `record` saves the result and candidate under `results/silu/` and rebuilds `LEADERBOARD.md`.
 
-- Linux with an NVIDIA GPU (Windows and WSL2 are not supported), `uv` to run the server, and PyTorch in `HOTKERNEL_PYTHON`.
-- Optional: `nsys` and `ncu` for `profile` (found on PATH, under `/opt/nvidia` or `~/opt/nvidia`, or in `HOTKERNEL_TOOL_DIRS`); `cuobjdump` for `disasm` (Triton wheels include it); `trtexec` for `profile_tensorrt`; `kernels>=0.19.1` in `HOTKERNEL_PYTHON` for `compare_hub`. `ncu` needs access to GPU counters: from driver R610, read access to the `/dev/nvidia-caps` profiler nodes, after writing `DeviceFileModify: 0` into their `/proc/driver/nvidia/capabilities/` files so `nvidia-modprobe` does not reset the mode when CUDA starts (or `CAP_PERFMON` from R565; if it does not take effect, run `ncu` as root); the legacy route, `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/` plus an initrd rebuild and a reboot, will be removed. See [NVIDIA's ERR_NVGPUCTRPERM page](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters).
-- A shared GPU: point `HOTKERNEL_LOCK` at one lock file, and every run that times or profiles the GPU waits for the others. A remote GPU: the server speaks MCP over stdio, so ssh carries it: `claude mcp add hotkernel -- ssh <gpu-host> env HOTKERNEL_PYTHON=<python> <path>/hotkernel`.
+| Kernel verdict | Interpretation |
+| --- | --- |
+| `faster` or `slower` | The gap between mean times exceeds the noise threshold. |
+| `inconclusive` | The observed gap is too small to call. |
+| `incorrect` | The candidate failed an output check. No speedup is reported. |
+| `invalid` | The benchmark settings changed, the baseline failed or the timer missed work on another stream. |
 
-## Code layout
+A crashed process yields an error. A new best must also beat the previous best beyond the noise for a comparable run. The skill requires two further `faster` checks before keeping a change.
 
-`src/hotkernel/` is split by domain, one folder per group of tools: `models/`, `tensorrt/`, `hub/`, `targets/`, `device/`, `roofline/`, `profiling/` and `measurement/`. `server.py` is the MCP server and `cli.py` the `hotkernel` command. `runtime/` runs commands, holds the GPU lock and finds the tools; `workers/` holds the scripts that run in your torch interpreter. `tests/` follows the same split.
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg"><img alt="Profile the model, isolate a kernel, measure one change at a time and retest the model" src="docs/how-it-works.svg"></picture>
 
-## License
+## Test the whole model
 
-Apache-2.0, see [LICENSE](./LICENSE).
+1. Export `prepare_profile()` from your script. Load the model in evaluation mode, create representative inputs on one GPU and return a zero-argument callable for one inference.
+2. Export `prepare_candidate()` for the changed model with the same inputs and weights. Both variants reside on the GPU together. Share weights if memory is tight. Define `assert_output(actual, expected)` if your workload needs custom tolerances.
+3. Run `uv run hotkernel analyze your_model.py --summary`. Read the `prepare_candidate()` line or inspect `candidate.comparison.verdict` in JSON after a successful output check. A kernel gain can disappear at model scale.
+
+<details>
+<summary>Connect Codex, Claude Code or another MCP client</summary>
+
+Run only scripts you trust. The server executes workloads in `HOTKERNEL_PYTHON`. Include Triton in that environment for Triton kernels. If the variable is unset, hotkernel tries `python3` and `python` on PATH for a working PyTorch installation.
+
+**Codex.** From the clone, with the interpreter set as above, register the local server. Copy [the skill directory](skills/kernel-speedrun) into the client's skills directory.
+
+```bash
+codex mcp add --env HOTKERNEL_PYTHON="$HOTKERNEL_PYTHON" hotkernel -- uv run --project "$PWD" hotkernel
+```
+
+**Claude Code.** Install the plugin to get both the server and skill.
+
+```bash
+claude plugin install hotkernel --marketplace gulldan/hotkernel --config hotkernel_python="$HOTKERNEL_PYTHON"
+```
+
+If your version lacks `--marketplace`, run `claude plugin marketplace add gulldan/hotkernel` followed by `claude plugin install hotkernel@hotkernel`.
+
+**Other clients.** Use the following stdio server entry with an absolute interpreter path and install the skill separately. The plugin and this entry use the moving `main` branch. To reproduce a specific run, pin a reviewed commit in the Git URL.
+
+```json
+{
+  "command": "uvx",
+  "args": ["--from", "git+https://github.com/gulldan/hotkernel.git@main", "hotkernel"],
+  "env": {"HOTKERNEL_PYTHON": "/absolute/path/to/torch/bin/python"}
+}
+```
+
+On a shared GPU, point `HOTKERNEL_LOCK` at a common lock file for all participating processes. An SSH command can carry stdio to a remote server. For unattended Claude Code runs, review [the runner](scripts/run_agent_loop.sh) first. It resets the example agent candidate unless you pass `--keep-candidate`.
+
+</details>
+
+<details>
+<summary>How the benchmark handles accuracy and timing</summary>
+
+- The baseline and [shared contract](src/hotkernel/targets/templates/contract.py) fix shapes, types, seed, reference, tolerances, input rotation and the timer. `verify` checks the contract in every timed run.
+- The first output, extra test cases and retained timed outputs are checked for device, shape, type and values. Set `--rtol` and `--atol` when creating a target, or `--exact` for bitwise equality. Derived inputs can use `--derive`, `--inputs` and `--reference`.
+- The timer rotates buffers to reduce cache reuse. It aims to exceed both twice the L2 size and 512 MiB, capped at 512 sets. It checks CUDA events against the host clock to flag `stream_escape`.
+- The [timing rule](src/hotkernel/measurement/verdict.py) requires a gap greater than `2 × sqrt(std_b²/n_b + std_c²/n_c)`. Treat the result as evidence for that workload, GPU and measurement protocol.
+- Set `ROOFLINE = {"dtype": "bf16"}` in the model script for a throughput comparison. Supply per-call `flops` for opaque operations and `bytes` for a bandwidth estimate. `hotkernel calibrate` adds measured reference rates that a tuned kernel may exceed.
+
+</details>
+
+<details>
+<summary>Tool reference and optional dependencies</summary>
+
+| MCP tool | CLI subcommand | Purpose |
+| --- | --- | --- |
+| `analyze_model` | `analyze` | Time a model, rank operations and compare variants. |
+| `profile_tensorrt` | `tensorrt` | Run `trtexec` or read saved timing and layer exports. |
+| `new_target` | `new` | Generate baseline, candidate and contract files. |
+| `compare_hub` | `hub` | Test pinned Hugging Face kernels for `silu_and_mul` or `rmsnorm`. Requires `kernels>=0.19.1` in the workload environment. |
+| `gpu_info`, `roofline` | — | Inspect hardware limits and estimate time from arithmetic and memory traffic. |
+| `calibrate` | `calibrate` | Measure bandwidth and matrix multiplication throughput on this GPU. |
+| `bench`, `torch_trace` | — | Time a target, inspect GPU state and rank CUDA work with PyTorch Profiler. |
+| `profile`, `top_kernels` | — | Capture Nsight Systems or Compute traces with `nsys` or `ncu`, or reread CSV exports. |
+| `memory_transfers` | `transfers` | Summarize CUDA copies from an Nsight Systems SQLite export. |
+| `disasm` | — | Inspect PTX or SASS with `cuobjdump`. |
+| `verify`, `record` | — | Compare implementations, save evidence and update the leaderboard. |
+
+Set `HOTKERNEL_TOOL_DIRS` if the profiler tools are outside PATH, `/opt/nvidia` or `~/opt/nvidia`. Nsight Compute may require [permission to read GPU performance counters](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters).
+
+[CLI](src/hotkernel/cli.py) · [MCP server](src/hotkernel/server.py) · [Tests](tests)
+
+</details>
+
+[Apache License 2.0](LICENSE)
