@@ -1,44 +1,42 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="color-scheme" content="light" />
-    <meta
-      http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'"
-    />
-    <title>hotkernel · Профиль нагрузки</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; img-src data:; connect-src 'none'">
+    <title>HotKernel performance report</title>
     <style>
+      __HOTKERNEL_FONTS__
       __HOTKERNEL_STYLE__
     </style>
   </head>
   <body>
-    <a class="skip" href="#results">К результатам</a>
-    <header>
-      <div class="wrap head">
-        <div class="brand">
-          <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
-            <path d="M3 26V15M11 26V4M19 26V11M27 26V19" stroke="#eb642c" stroke-width="5" /></svg
-          >hotkernel<span id="device"></span>
-        </div>
-        <div class="hardware" id="host"></div>
-        <button id="print" class="text-button">Печать отчёта</button>
+    <a class="skip" href="#dashboard">Skip to report</a>
+    <div class="library">
+      <div class="brand">
+        <svg width="32" height="30" viewBox="0 0 32 30" fill="currentColor" aria-hidden="true">
+          <path d="M0 26 6 9h6L6 26zm9 0L18 1h6l-9 25zm9 0 6-17h6l-6 17z"/>
+        </svg>hotkernel
       </div>
+      <nav id="tabs" aria-label="Measurements"></nav>
+    </div>
+    <header class="wrap">
+      <div id="active-title"></div>
+      <span id="host"></span>
+      <select id="picker" aria-label="Choose measurement" hidden></select>
+      <button id="print" title="Print this report">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 9V3h12v6M6 17H2V9h20v8h-4M6 14h12v7H6zM17 12h2"/>
+        </svg>Print
+      </button>
     </header>
-    <main class="wrap" id="results">
-      <nav id="tabs" aria-label="Задачи"></nav>
-      <div id="dashboard"></div>
-    </main>
-    <footer class="wrap"><span>hotkernel · локальный отчёт</span><span id="date"></span></footer>
-    <noscript
-      >Для просмотра интерактивной части включите JavaScript. Все замеры хранятся в этом файле.</noscript
-    >
-    <script type="application/json" id="runs">
-      __HOTKERNEL_DATA__
-    </script>
+    <main class="wrap" id="dashboard" tabindex="-1"></main>
+    <footer class="wrap"><span>HotKernel performance report</span><span id="meta"></span></footer>
+    <noscript>Enable JavaScript to view the charts. All data and fonts are in this file.</noscript>
+    <script type="application/json" id="runs">__HOTKERNEL_DATA__</script>
     <script>
-      __HOTKERNEL_SCRIPT__;
+      __HOTKERNEL_SCRIPT__
     </script>
   </body>
 </html>

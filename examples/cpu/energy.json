@@ -12,13 +12,13 @@
   "pairs": 10,
   "stages": true,
   "stage_labels": {
-    "generate_ms": "Подготовка звука",
-    "compute_ms": "Расчёт энергии окон",
-    "write_ms": "Запись результата"
+    "generate_ms": "Generate audio",
+    "compute_ms": "Compute frame energy",
+    "write_ms": "Write results"
   },
   "tips": {
-    "generate_ms": "Сигнал создаётся один раз. Увеличьте число повторов и проверьте, как изменится доля подготовки.",
-    "compute_ms": "Сравните avx2 и reuse-avx2. Оба используют AVX2, но второй сохраняет суммы для общей части соседних окон.",
-    "write_ms": "Проверьте больший буфер вывода при том же числе окон. Сверьте все 8 000 байт каждого повтора."
+    "generate_ms": "Each run generates the audio once. Increase the number of rounds and check how the share of time spent on setup changes.",
+    "compute_ms": "Compare avx2 with reuse-avx2. Both use AVX2. The reuse-avx2 implementation saves partial sums where adjacent frames overlap.",
+    "write_ms": "Try a larger output buffer with the same number of frames. Verify all 8,000 output bytes in every round."
   }
 }

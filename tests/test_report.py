@@ -71,6 +71,12 @@ def test_mixed_report_keeps_inputs_inert_and_in_order(
     assert result["workloads"] == len(runs)
     html = Path(result["report"]).read_text(encoding="utf-8")
     assert "connect-src 'none'" in html
+    assert '<html lang="en">' in html
+    assert "font-src data:" in html
+    assert html.count("data:font/woff2;base64,") == 2
+    assert "The Inter Project Authors" in html
+    assert "IBM Corp." in html
+    assert "__HOTKERNEL_" not in html
     assert "</script><img src=x>" not in html
     payload = re.search(r'id="runs"[^>]*>(.*?)</script>', html, re.DOTALL)
     assert payload is not None

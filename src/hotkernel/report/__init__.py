@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -64,11 +66,28 @@ def _kind(data: Result) -> str:
     raise ValueError(msg)
 
 
+@cache
+def _font_css() -> str:
+    """Keep font data and redistribution notices inside the offline document."""
+    faces = []
+    for name, weight in (("inter", "100 900"), ("plex-mono", "500")):
+        directory = _ASSETS / "fonts"
+        license_text = (directory / f"{name}-LICENSE.txt").read_text(encoding="utf-8")
+        data = base64.b64encode((directory / f"{name}.woff2").read_bytes()).decode("ascii")
+        faces.append(
+            f"/* {license_text} */\n"
+            f"@font-face{{font-family:{name};font-style:normal;font-weight:{weight};"
+            f"src:url(data:font/woff2;base64,{data}) format('woff2')}}"
+        )
+    return "\n".join(faces)
+
+
 def _page(runs: list[Result], kinds: list[str]) -> str:
     styles = [_ASSETS / "report.css"]
     scripts = [_ASSETS / "format.js"]
     if "search" in kinds:
         scripts.append(_ASSETS.parent / "cpu/report.js")
+        styles.append(_ASSETS.parent / "cpu/report.css")
     if "model" in kinds:
         scripts.append(_ASSETS.parent / "models/report.js")
         styles.append(_ASSETS.parent / "models/report.css")
@@ -77,6 +96,7 @@ def _page(runs: list[Result], kinds: list[str]) -> str:
         styles.append(_ASSETS.parent / "cpu/comparison.css")
     scripts.append(_ASSETS / "tabs.js")
     template = (_ASSETS / "report.html").read_text(encoding="utf-8")
+    template = template.replace("__HOTKERNEL_FONTS__", _font_css())
     for token, paths in (("STYLE", styles), ("SCRIPT", scripts)):
         content = "\n".join(path.read_text(encoding="utf-8") for path in paths)
         template = template.replace(f"__HOTKERNEL_{token}__", content)

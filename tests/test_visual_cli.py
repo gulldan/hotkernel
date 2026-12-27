@@ -60,7 +60,7 @@ def test_terminal_keeps_bars_without_color(
     if disable_color:
         monkeypatch.setenv(disable_color, "dumb" if disable_color == "TERM" else "1")
     text = _run("explain", profile, tty=True)
-    assert "75 %" in text
+    assert "75%" in text
     assert "█" in text
     assert ("\033[" in text) == (not disable_color)
 

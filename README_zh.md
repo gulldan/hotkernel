@@ -8,16 +8,16 @@ hotkernel 是一个 MCP server 加一个 skill（`kernel-speedrun`），给 Clau
 
 从仓库运行 `uv sync --frozen` 准备环境。依赖已缓存时也可使用 `uv sync --offline --frozen`。随后执行 `.venv/bin/hotkernel --offline explain results/energy/search.json --summary` 即可离线查看瓶颈，无需重新运行程序。也可读取 `cpu-profile`、`cpu-verify` 或 `analyze` 保存的 JSON。MCP 提供 `explain_result` 和 `bottleneck` 提示模板。离线模式禁用 Hub，外部脚本和客户端仍需自行控制网络访问。
 
-在交互式终端中，`analyze`、`cpu-profile`、`cpu-verify`、`cpu-search` 和 `explain` 默认用俄语显示图表，`report` 和 `cpu-report` 显示生成的报告路径。将标准输出重定向到文件或管道时默认输出 JSON。用 `--visual` 或 `--json` 指定格式，设置 `NO_COLOR=1` 关闭颜色。前五条命令也支持 `--summary` 文本摘要。
+终端和 HTML 报告中的图表使用英文标签。在交互式终端中，`analyze`、`cpu-profile`、`cpu-verify`、`cpu-search` 和 `explain` 默认显示图表，`report` 和 `cpu-report` 显示生成的报告路径。将标准输出重定向到文件或管道时默认输出 JSON。用 `--visual` 或 `--json` 指定格式，设置 `NO_COLOR=1` 关闭颜色。前五条命令也支持 `--summary` 文本摘要。
 
-`analyze`、`cpu-profile` 和 `cpu-verify` 可加 `--html PATH` 在测量时保存图表。`cpu-search` 自动保存 `report.html` 和 `search.json`。完成下文的 CPU 搜索后，可将模型和 CPU 结果放在同一个离线 HTML 的不同标签页中。
+`analyze`、`cpu-profile` 和 `cpu-verify` 可加 `--html PATH` 在测量时保存图表。`cpu-search` 自动保存 `report.html` 和 `search.json`。完成下文的 CPU 搜索后，可将模型和 CPU 结果放在同一个离线 HTML 中，通过侧栏或菜单切换。
 
 ```sh
 .venv/bin/hotkernel --offline analyze examples/swiglu_model.py --html results/model.html > model.json
 .venv/bin/hotkernel --offline report model.json results/energy/search.json --output results/overview.html
 ```
 
-MCP 客户端可调用 `report_results(results=["model.json", "results/energy/search.json"], output="results/review.html")`，并将返回的 `report` 本地路径交给用户。请选择尚不存在的 `.html` 文件。报告内含原始测量数据、命令和路径。
+MCP 客户端可调用 `report_results(results=["model.json", "results/energy/search.json"], output="results/review.html")`。向用户说明结果时，先给出主要结论和 `report` 指向的本地图表链接，再用通俗的语言说明测量的局限和下一步要测什么。请选择尚不存在的 `.html` 文件。报告内含原始测量数据、命令和路径。
 
 Linux CPU 工具无需 GPU。用 `cpu-info` 查看可用的逻辑处理器，用 `cpu-profile` 通过 perf 查找热点，再用 `cpu-verify` 交替运行两条命令并核对每次的完整标准输出。参见[测量方法](README.md#compare-linux-cpu-programs)和[音频示例](examples/cpu/README.md)。
 
@@ -85,7 +85,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 | `search_cpu(plan_file, out_dir)` | `hotkernel cpu-search` | 自动筛选 CPU 参数，在独立输入上复核一个候选，保存 JSON 和 HTML |
 | `report_cpu(results, output)` | `hotkernel cpu-report` | 将一个或多个 `search.json` 整理为离线 HTML 报告 |
 | `explain_result(result_file)` | `hotkernel explain` | 解读已保存的 CPU 或模型测量结果 |
-| `report_results(results, output)` | `hotkernel report` | 将 CPU 和模型的 JSON 结果按标签页整理为离线 HTML 报告 |
+| `report_results(results, output)` | `hotkernel report` | 将 CPU 和模型的 JSON 结果整理为离线 HTML 报告 |
 | `analyze_model` | `hotkernel analyze` | 测量完整模型调用，剖析 CPU 和 CUDA 活动，并将有效吞吐量与 GPU 峰值对比。为热点算子给出现成的 `new_target` 参数，对 `prepare_candidate()` 相对原模型给出裁决，可选文本摘要和 `torch.compile` 对比 |
 | `profile_tensorrt` | `hotkernel tensorrt` | 用 `trtexec` 测 TensorRT 引擎并按耗时排列各层，或重读已保存的导出文件 |
 | `compare_hub` | `hotkernel hub` | 针对你的基线，核对并计时固定版本的 Hugging Face `silu_and_mul` 和 `rmsnorm` kernel |

@@ -1,42 +1,285 @@
+const gpuLabels = __HOTKERNEL_LABELS__;
 function modelName(r) {
-  const index = Array.isArray(r.cmd) ? r.cmd.indexOf("analyze") : -1;
-  const script = r.script || (index >= 0 && r.cmd[index + 1]);
-  if (!script) return "Модель PyTorch";
-  const name = String(script).split(/[/\\]/).pop().replace(/\.py$/, "");
+  const pos = Array.isArray(r.cmd) ? r.cmd.indexOf("analyze") : -1;
+  const path = r.script || (pos >= 0 && r.cmd[pos + 1]);
+  if (!path) return "PyTorch model";
+  const name = String(path).split(/[/\\]/).pop().replace(/\.py$/, "");
   return name === "swiglu_model" ? "SwiGLU" : name;
 }
 
-const gpuLabels = __HOTKERNEL_LABELS__;
-const gpuMs = (v) => v > 0 && v < 0.001 ? "&lt;0,001 мс" : fmt(v, 3) + " мс";
-function latencyPlot(latency) {
-  const samples = latency.samples_ms;
-  if (!samples?.length) return "<small>В файле нет времени отдельных вызовов.</small>";
-  const max = samples.reduce((a, b) => Math.max(a, b), latency.p50_ms) || 1;
-  const median = latency.p50_ms;
-  const spikes = median > 0 && max >= 2 * median;
-  const limit = spikes ? 2 * median : latency.p95_ms;
-  const plot = samples.map((ms, i) => {
-    const label = `Вызов ${i + 1} · ${gpuMs(ms)}`;
-    const slow = ms > median && ms >= limit;
-    return `<button aria-label="${label}" class="${slow ? "slow" : ""}">
-      <i style="height:${100 * ms / max}%"></i></button>`;
-  }).join("");
-  return `<div class="between"><h3>Время по вызовам</h3>
-    <output id="sample-time" class="small">Максимум · ${gpuMs(max)}</output></div>
-    <div class="gpu-plot"><div class="gpu-series">${plot}
-    <i class="midline" style="bottom:${100 * median / max}%"></i></div></div>
-    <div class="between small gpu-key"><span>Медиана</span><span>${spikes ? "От 2 × медианы" : "От 95-го процентиля"}</span></div>`;
+const latencyMs = (v) => v < 0.1 ? time(v) : fmt(v, 3) + " ms";
+function latencyStory(r) {
+  const {p50_ms: mid, n, samples_ms: samples = []} = r.latency;
+  const name = esc(modelName(r));
+  const limit = mid * 2;
+  const start = samples.findLastIndex((v) => v < limit) + 1;
+  const tail = samples.length - start;
+  const early = median(samples.slice(0, start)), late = median(samples.slice(start));
+  if (samples.length === n && start >= 3 && tail >= 2 && early > 0 && late / early >= 2) {
+    return {
+      title: `The last ${count(tail)} calls took <em class="spike">${fmt(late / early)}×</em> as long`,
+      text: `Median latency for ${name} rose from <b>${latencyMs(early)}</b> in the first ${count(start)} calls to <b>${latencyMs(late)}</b> in the final ${count(tail)}.`,
+      index: start,
+    };
+  }
+  const slow = samples.filter((ms) => ms >= limit).length;
+  if (mid > 0 && samples.length === n && slow) {
+    return {
+      title: `${slow} of ${count(n)} calls took at least twice the median time`,
+      text: `${name} had a median latency of ${latencyMs(mid)}. The slowest call took ${latencyMs(samples.reduce((a, b) => Math.max(a,b)))}.`,
+    };
+  }
+  return {
+    title: `${name} had a median latency of <em>${latencyMs(mid)}</em>`,
+    text: `The 95th percentile was ${latencyMs(r.latency.p95_ms)} across ${count(n)} timed calls after warmup.`,
+  };
 }
 
-function gpuWarnings(state) {
-  const notes = [];
-  if (!Number.isInteger(state?.other_process_count)) {
-    notes.push("Нет данных о других процессах на видеокарте.");
-  } else if (state.other_process_count > 0) {
-    notes.push(`Других процессов на GPU — ${state.other_process_count}. Для сравнения скорости повторите замер на свободной карте.`);
+
+function comparableModels(r) {
+  const path = (d) => d.script || (Array.isArray(d.cmd) && d.cmd.includes("analyze") && d.cmd[d.cmd.indexOf("analyze")+1]);
+  if (!path(r) || !r.latency.samples_ms?.length) return [];
+  return runs.filter((d, i) => kinds[i] === "model" && path(d) === path(r)
+    && d.device.name === r.device.name && d.latency.samples_ms?.length === r.latency.samples_ms.length);
+}
+
+function drawRuns(root, peers, active, selected, choose) {
+  const n = peers[0].latency.samples_ms.length;
+  const max = peers.reduce((v, r) => r.latency.samples_ms.reduce((a,b) => Math.max(a,b), v), 0) || 1;
+  const height = 64, w = root.clientWidth, small = w < 620;
+  if (w < 1) return;
+  const left = small ? 41 : 58, right = small ? 76 : 246;
+  const plotWidth = w - left - right, pitch = plotWidth / Math.max(1,n-1);
+  const x = (i) => left + pitch * i;
+  const y = (v) => height - 5 - v / max * (height - 14);
+  const axis = Array.from({length:n}, (_,i) =>
+    (i === 0 || i === n-1 || pitch >= 27 || ((i+1)%5 === 0 && i * pitch > 27 && (n-1-i)*pitch > 27)) ?
+      `<text x="${x(i)}" y="14" text-anchor="middle">${i+1}</text>` : "").join("");
+  const header = `<svg height="21" width="100%"><text y="14">Call</text>${axis}
+    <text class="call-index" x="${w - (small ? 1 : 155)}" y="14" text-anchor="end"></text>
+    ${small ? "" : `<text x="${w-77}" y="14" text-anchor="end">Median</text><text x="${w-1}" y="14" text-anchor="end">P95</text>`}
+    </svg>`;
+  const grid = Array.from({length:n}, (_,i) => pitch >= 14 || i%Math.ceil(20/pitch)===0
+    ? `<path class="grid" d="M${x(i)} 0V${height}"/>` : "").join("");
+  root.innerHTML = header + peers.map((run, j) => {
+    const t = run.latency, values = t.samples_ms;
+    const trace = values.map((v,i) => x(i)+","+y(v)).join(" ");
+    const peaks = values.map((v,i) => {
+      if (!t.p50_ms || v < t.p50_ms * 2) return "";
+      return (i ? `<path d="M${x(i-1)} ${y(values[i-1])}L${x(i)} ${y(v)}" stroke="var(--red)" stroke-width="2"/>` : "")
+        + `<circle cx="${x(i)}" cy="${y(v)}" r="2.6" fill="var(--red)"/>`;
+    }).join("");
+    return `<svg class="trace-row" width="100%" height="${height}" aria-hidden="true">
+      <text class="${run === active ? "active-label" : ""}" x="0" y="36">${small ? "R" : "Run "}${j+1}</text>
+      ${grid}
+      <path d="M${trace} V${height-1} H${left}Z" fill="var(--blue)" opacity=".09"/>
+      <polyline stroke="var(--blue)" stroke-width="2" stroke-linejoin="round" points="${trace}" fill="none"/>
+      ${peaks}<g class="marker"></g>
+      <text class="call-value" x="${w - (small ? 1 : 155)}" y="36" text-anchor="end"></text>
+      ${small ? "" : `<text x="${w-77}" y="36" text-anchor="end">${fmt(t.p50_ms,3)}</text>
+        <text x="${w-1}" y="36" text-anchor="end">${fmt(t.p95_ms,3)}</text>`}
+    </svg>`;
+  }).join("");
+  function inspect(i) {
+    selected = Math.min(n - 1, Math.max(0, i));
+    choose(selected);
+    const values = [];
+    root.querySelector(".call-index").textContent = `Call ${selected+1}`;
+    root.querySelectorAll(".trace-row").forEach((svg,j) => {
+      const t = peers[j].latency, v = t.samples_ms[selected], px = x(selected);
+      const highlight = t.p50_ms > 0 && v >= t.p50_ms * 2;
+      svg.querySelector(".marker").innerHTML = `<path d="M${px} 0V${height}" stroke="currentColor" opacity=".6"/>
+        <circle r="4.5" stroke="var(--panel)" stroke-width="1.6" cx="${px}" cy="${y(v)}" fill="${highlight ? "var(--red)" : "var(--blue)"}"/>`;
+      const cell = svg.querySelector(".call-value");
+      cell.style.fill = highlight ? "var(--red)" : "var(--ink)";
+      cell.textContent = fmt(v,3);
+      values.push(`Run ${j+1}, ${latencyMs(v)}`);
+    });
+    root.setAttribute("aria-valuenow",selected+1);
+    root.setAttribute("aria-valuetext",`Call ${selected+1}. ${values.join(". ")}`);
   }
-  if (state?.throttled) notes.push("Частота GPU снижалась. Проверьте охлаждение и питание.");
-  return notes.length ? `<div class="gpu-warning">${notes.join(" ")}</div>` : "";
+  root.onpointerdown = root.onpointermove = (e) => {
+    const delta = e.clientX - root.getBoundingClientRect().left - left;
+    if (delta >= -10 && delta <= plotWidth+10) inspect(Math.round(delta / pitch));
+  };
+  root.onkeydown = (e) => {
+    const next = {ArrowLeft:selected-1, ArrowRight:selected+1, Home:0, End:n-1}[e.key];
+    if (Number.isInteger(next)) {e.preventDefault(); inspect(next);}
+  };
+  inspect(selected);
+}
+
+
+function latencyView(r, peers) {
+  const t = r.latency;
+  const plot = t.samples_ms?.length;
+  return `<section class="timeline">
+    <div class="section-head"><div class="chart-title"><h2>Call latency (ms)</h2>
+      <span class="single-stat">Median <b>${latencyMs(t.p50_ms)}</b></span>
+      <span class="single-stat" title="95th percentile">P95 <b>${latencyMs(t.p95_ms)}</b></span></div>
+      ${plot ? `<div class="switch" id="plot-mode">${peers.length > 1 ? "<button>Compare</button>" : ""}<button>Line</button><button>Bars</button></div>` : ""}
+    </div>
+    ${plot ? `<div id="latency-chart" tabindex="0" role="slider" aria-label="Latency by call"
+      aria-valuemin="1" aria-valuemax="${plot}" aria-describedby="chart-help"></div>
+      <span class="sr-only" id="chart-help">Use arrow keys to inspect calls. Home and End jump to the first and last call.</span>`
+      : '<p class="note">This file only contains summary statistics.</p>'}
+    ${plot ? '<div class="plot-key"><span>Time per call</span><span>At least 2× the run median</span></div>' : ""}
+    ${conditionNote(r.gpu_state)}
+  </section>`;
+}
+
+function conditionNote(state) {
+  const messages = [];
+  const n = state?.other_process_count;
+  if (!Number.isInteger(n)) messages.push("GPU process information was unavailable.");
+  else if (n > 0) messages.push(`${count(n)} other ${n === 1 ? "process was" : "processes were"} on this GPU. Repeat on an idle GPU before comparing speeds.`);
+  if (state?.throttled) messages.push("GPU clocks were throttled. Check power and cooling.");
+  if (!messages.length) return "";
+  return `<div class="condition"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+    <circle cx="10" cy="10" r="8"/><path d="M10 9v5m0-9v2"/></svg>${messages.join(" ")}</div>`;
+}
+
+function latencyChart(r, story, peers) {
+  const t = r.latency;
+  const root = byId("latency-chart"), samples = t.samples_ms;
+  const max = samples.reduce((a, b) => Math.max(a, b));
+  const count = samples.length;
+  const unit = max < 0.1 ? 1000 : 1;
+  const order = 10 ** Math.floor(Math.log10((max * unit || 1) / 4));
+  const step = order * [1, 2, 2.5, 5, 10].find((v) => v * order >= max * unit / 4);
+  const levels = Math.max(1, Math.ceil(max * unit / step));
+  const markers = Math.max(0, Math.min(5, 1 - Math.floor(Math.log10(step))));
+  const slow = (i) => t.p50_ms > 0 && samples[i] >= 2 * t.p50_ms;
+  const color = (i) => slow(i) ? "var(--red)" : "var(--blue)";
+  let selected = story.index ?? samples.indexOf(max), mode = 0;
+  function paint() {
+    root.classList.toggle("compare", mode === -1);
+    if (mode === -1) {
+      drawRuns(root, peers, r, selected, (i) => selected = i);
+      return;
+    }
+    const w = root.clientWidth, h = root.clientHeight;
+    if (!w || !h) return;
+    const top = 16, bottom = h - 27, left = 47, right = w - 16;
+    const pitch = (right - left) / count;
+    const x = (i) => left + (i + 0.5) * pitch;
+    const y = (v) => bottom - v * unit / (levels * step) * (bottom - top);
+    const points = samples.map((v, i) => [x(i), y(v)]);
+    const hit = (e) => {
+      const dx = e.clientX - root.getBoundingClientRect().left;
+      inspect(Math.floor((dx - left) / pitch));
+    };
+    root.onpointermove = root.onpointerdown = hit;
+    const grid = Array.from({length: levels + 1}, (_, i) => {
+      const py = y(i * step / unit);
+      const label = Number((step * i).toFixed(markers)) + (i === levels ? (unit > 1 ? " µs" : " ms") : "");
+      return `<path class="grid" d="M${left} ${py}H${right}"/><text x="${left - 9}" y="${py + 4}" text-anchor="end">${label}</text>`;
+    }).join("");
+    const stride = Math.ceil(42 / pitch);
+    const axis = points.map(([px], i) => i === 0 || i === count - 1 || ((i + 1) % stride === 0 && i * pitch >= 29 && count - 1 - i >= stride)
+      ? `<text x="${px}" y="${h - 5}" text-anchor="middle">${i + 1}</text>` : "").join("");
+    let graph = "";
+    if (mode === 0) {
+      graph = `<defs><linearGradient id="fill" x2="0" y2="100%">
+         <stop stop-color="var(--blue)" stop-opacity=".26"/><stop offset="1" stop-color="var(--blue)" stop-opacity=".015"/>
+        </linearGradient></defs>
+        <path fill="url(#fill)" d="M${points.join(" L")} V${bottom} H${x(0)} Z"/>`;
+      graph += points.map(([px, py], i) =>
+        (i ? `<path d="M${points[i-1]} L${px} ${py}" stroke="${color(i)}" stroke-width="2.4"/>` : "") +
+        (pitch > 9 ? `<circle cx="${px}" cy="${py}" r="3" fill="${color(i)}"/>` : "")).join("");
+    } else {
+      const width = Math.min(40, pitch * 0.7);
+      graph = points.map(([px, py], i) => `<rect x="${px-width/2}" y="${py}" width="${width}" height="${bottom-py}" rx="2" fill="${color(i)}"/>`).join("");
+    }
+    root.innerHTML = `<svg width="100%" height="100%" aria-hidden="true">${grid}${axis}
+       <text x="0" y="${h-5}">Call</text>
+       ${graph}<g id="cursor"></g></svg><div id="sample-time"></div>`;
+    function inspect(i) {
+      selected = Math.max(0, Math.min(count - 1, i));
+      const [px, py] = points[selected], v = samples[selected];
+      const label = `Call ${selected + 1} of ${count}, ${latencyMs(v)}`;
+      byId("cursor").innerHTML = `<path d="M${px} ${top}V${bottom}" stroke="currentColor" opacity=".55" stroke-dasharray="3 3"/>
+        <circle cx="${px}" cy="${py}" r="5" fill="${color(selected)}" stroke="var(--panel)" stroke-width="2"/>`;
+      const tip = byId("sample-time");
+      tip.innerHTML = `Call ${selected+1}<b>${latencyMs(v)}</b>`;
+      tip.style.left = Math.min(w - tip.offsetWidth, Math.max(0, px + (px > w * .55 ? -tip.offsetWidth - 14 : 14))) + "px";
+      tip.style.top = Math.max(0, Math.min(bottom - tip.offsetHeight, py - tip.offsetHeight / 2)) + "px";
+      root.setAttribute("aria-valuenow", selected + 1);
+      root.setAttribute("aria-valuetext", label);
+    }
+    root.onkeydown = (e) => {
+      const target = {ArrowLeft: selected - 1, ArrowRight: selected + 1, Home: 0, End: count - 1}[e.key];
+      if (Number.isInteger(target)) { e.preventDefault(); inspect(target); }
+    };
+    inspect(selected);
+  }
+  const lead = document.querySelector(".lead");
+  const comparison = lead.innerHTML;
+  resizeChart = paint;
+  bindRows(byId("plot-mode"), (i) => {
+    mode = peers.length > 1 ? i-1 : i;
+    lead.innerHTML = mode === -1 ? comparison : `<h1>${story.title}</h1><p>${story.text}</p>`;
+    paint();
+  });
+}
+
+const gpuViews = {
+  kernels: ["GPU kernels", "CUDA events can overlap. Their share of GPU time does not tell us how much faster the whole model could run."],
+  ops: ["PyTorch", "GPU time includes nested PyTorch operations. Adding these rows would double-count work."],
+  cpu_ops: ["CPU", "CPU time excludes nested operations and can overlap with GPU work."],
+  stages: ["Stages", "GPU time includes nested stages. These timings may overlap."],
+};
+
+function gpuStep(key, row) {
+  if (key === "cpu_ops") return "Check the timeline for gaps in GPU activity while this CPU operation runs.";
+  if (key === "ops") return "Time this operation with the same input shapes, then check the full model.";
+  if (key === "stages") return "Break this stage down by operation to find the most expensive part.";
+  if (/memcpy|memset/i.test(row.name)) return "Check whether compute waits for this memory operation in Nsight Systems.";
+  return "Use Nsight Compute to check whether memory traffic or arithmetic limits this kernel.";
+}
+
+function gpuBreakdown(profile, key) {
+  const field = key === "cpu_ops" ? "self_cpu_time_us" : "device_time_us";
+  const steps = profile.profiled_calls > 0 ? profile.profiled_calls : 1;
+  const per = profile.profiled_calls > 0 ? "Per model call" : "Total time";
+  const rows = profile[key].filter((r) => Number.isFinite(r[field]) && r[field] > 0)
+    .sort((a, b) => b[field] - a[field]);
+  const share = key === "kernels" && rows.length && rows.every((r) => Number.isFinite(r.pct) && r.pct >= 0 && r.pct <= 100);
+  const mm = rows.filter((r) => /gemm/i.test(r.name));
+  const fraction = mm.reduce((total, r) => total + r.pct, 0);
+  const title = share && mm.length && fraction >= 50 && fraction <= 100
+    ? `Matrix multiplication accounts for <em>${pct(fraction)}</em> of CUDA time`
+    : {kernels:"GPU kernel time", ops:"PyTorch operations on the GPU", cpu_ops:"CPU time by operation", stages:"GPU time by stage"}[key];
+  byId("gpu-title").innerHTML = title;
+  byId("gpu-note").textContent = gpuViews[key][1];
+  const root = byId("gpu-rows");
+  root.classList.toggle("duration-only", !share);
+  const focus = byId("gpu-focus");
+  if (!rows.length) {
+    root.textContent = "No positive durations were recorded.";
+    focus.textContent = "";
+    return;
+  }
+  const label = (r) => esc(r.label || r.name || "Unnamed operation");
+  root.innerHTML = `<div class="gpu-row columns"><span>${key === "kernels" ? "Kernel" : "Operation"}</span>
+      <span>${share ? "Share of CUDA time" : "Relative duration"}</span><span>${per}</span></div>` +
+    rows.map((r) => {
+      const fraction = share ? r.pct : 100 * r[field] / rows[0][field];
+      return `<button class="gpu-row">
+        <span>${label(r)}</span>
+        <span class="gpu-share"><i><i style="width:${fraction}%"></i></i>${share ? pct(fraction) : ""}</span>
+        <span>${fmt(r[field] / steps, 2)} µs</span>
+      </button>`;
+    }).join("");
+  bindRows(root, (i) => {
+    const r = rows[i];
+    const measures = [];
+    if (Number.isInteger(r.calls)) measures.push(["Events in profile", count(r.calls)]);
+    if (r.calls > 0) measures.push(["Mean per event", fmt(r[field] / r.calls, 2) + " µs"]);
+    focus.innerHTML = `<h3>${label(r)}</h3>${facts(measures)}
+      ${nextStep(gpuStep(key, r))}
+      ${detail("Profiler details", `<pre>${esc(r.name)}${r.input_shapes ? "\n" + esc(r.input_shapes) : ""}</pre>`)}`;
+  });
 }
 
 function modelTrial(trial, title) {
@@ -45,100 +288,34 @@ function modelTrial(trial, title) {
   const valid = !trial.error && ["faster", "slower", "inconclusive"].includes(pair?.verdict)
     && Number.isFinite(pair.speedup) && pair.speedup > 0;
   const text = valid
-    ? `<h3>${verdict(pair)} · ${scale(pair.speedup)}</h3>
-      <p class="small">Среднее время вызова всей модели</p>
+    ? `<h3>${verdict(pair)} · ${scale(pair.speedup)}</h3><p class="note">Mean time for the whole model</p>
       ${bars(pair.baseline?.mean_ms, pair.candidate?.mean_ms)}`
-    : `<p class="no">${esc(trial.error || pair?.reason || "Нет надёжного сравнения")}</p>`;
-  return `<section class="card diag"><div><h2>${title}</h2></div><div>${text}</div></section>`;
-}
-
-const gpuViews = {
-  kernels: ["Ядра GPU", "Доля суммарного времени событий CUDA. Они могут перекрываться, поэтому доля не показывает, насколько ускорится модель."],
-  ops: ["PyTorch", "Время GPU с учётом вложенных операций. Строки нельзя складывать."],
-  cpu_ops: ["CPU", "Собственное время операций на CPU без вложенных вызовов. Оно может совпадать по времени с работой GPU."],
-  stages: ["Этапы", "Время GPU на отмеченных в коде этапах. Вложенные этапы могут пересекаться."],
-};
-function gpuStep(key, row) {
-  if (key === "cpu_ops") return "Проверьте на временной шкале, простаивает ли GPU во время этой операции.";
-  if (key === "ops") return "Измерьте эту операцию отдельно с теми же размерами входа. Затем проверьте время всей модели.";
-  if (key === "stages") return "Разбейте этап на операции и повторите профиль, чтобы найти самую затратную часть.";
-  if (/memcpy|memset/i.test(row.name))
-    return "В Nsight Systems проверьте, ждут ли вычисления завершения работы с памятью.";
-  return "В Nsight Compute сравните загрузку вычислительных блоков и пропускной способности памяти у этого ядра.";
-}
-
-function showGpuRows(profile, key) {
-  const data = profile[key];
-  const steps = profile.profiled_calls > 0 ? profile.profiled_calls : 1;
-  const units = profile.profiled_calls > 0 ? "на вызов модели" : "за весь профиль";
-  const field = key === "cpu_ops" ? "self_cpu_time_us" : "device_time_us";
-  const ranked = data.filter((row) => Number.isFinite(row[field]) && row[field] >= 0)
-    .sort((a, b) => b[field] - a[field]);
-  const shares = key === "kernels" && ranked.every((r) => Number.isFinite(r.pct) && r.pct >= 0 && r.pct <= 100);
-  const rows = ranked.map((row) => {
-    const name = key === "kernels" ? row.label : row.name;
-    const us = fmt(row[field] / steps, 2) + " мкс";
-    const width = shares ? row.pct : 100 * row[field] / (ranked[0][field] || 1);
-    return {row, name: esc(name), us, width, value: shares ? pct(row.pct) : us};
-  });
-  byId("gpu-note").textContent = gpuViews[key][1] + (shares ? "" : " Длительность " + units + ".");
-  byId("gpu-rows").innerHTML = rows.map(({name, width, value}) =>
-    `<button><span class="name">${name}</span><span class="rail">
-      <i class="bar" style="width:${width}%"></i></span><b>${value}</b></button>`).join("");
-  const buttons = [...byId("gpu-rows").children];
-  function select(index) {
-    buttons.forEach((btn, i) => btn.setAttribute("aria-pressed", i === index));
-    const {row, name, us, value} = rows[index];
-    const count = Number.isInteger(row.calls) ? ` · событий за профиль — ${row.calls}` : "";
-    byId("gpu-focus").innerHTML = `
-      <span class="eyebrow">${index === 0 ? "Основные затраты" : "Выбрано в профиле"}</span>
-      <h3>${name}</h3><div class="effect"><strong>${value}</strong>
-      ${shares ? "суммарного времени CUDA" : units}</div>
-      <p>${us} ${units}${count}</p>
-      <div class="hint">${gpuStep(key, row)}</div>
-      <details><summary>Имя в профиле и параметры</summary><pre>${esc(row.name)}${row.input_shapes ? "\n" + esc(row.input_shapes) : ""}</pre></details>`;
-  }
-  buttons.forEach((button, i) => (button.onclick = () => select(i)));
-  if (rows.length) select(0);
-  else byId("gpu-focus").textContent = "В профиле нет длительностей.";
+    : `<p class="caution">${esc(trial.error || pair?.reason || "No valid comparison")}</p>`;
+  return `<section class="split"><h2>${title}</h2><div>${text}</div></section>`;
 }
 
 function showModel(r, index) {
   const {latency, profile} = r;
+  const story = latencyStory(r);
+  const peers = comparableModels(r);
+  const changes = peers.map(latencyStory).filter((s) => s.index != null);
+  const compare = peers.length > 1 && changes.length > 0;
+  const summary = compare ? `Latency spiked near the end of <em class="spike">${changes.length} of ${peers.length}</em> runs` : story.title;
+  const explanation = compare ? `Run ${peers.indexOf(r)+1} · ${story.text}` : story.text;
   profile.kernels.forEach((row, i) => {
-    row.label = gpuLabels[index][i] || row.short_name || row.name || "Без имени";
+    row.label = gpuLabels[index][i] || row.short_name || row.name;
   });
   const keys = Object.keys(gpuViews).filter((key) => profile[key]?.length);
-  const info = [
-    r.torch && "PyTorch " + r.torch, r.cuda && "CUDA " + r.cuda,
-    Number.isFinite(r.peak_allocated_mib) && "Пик памяти PyTorch · " + fmt(r.peak_allocated_mib) + " МиБ",
-  ].filter(Boolean).join(" · ");
-  byId("dashboard").innerHTML = `
-    <section class="intro gpu-intro"><div>
-      <span class="eyebrow">Модель целиком · замеров — ${fmt(latency.n, 0)}</span>
-      <h1>${esc(modelName(r))}</h1>
-      <div class="gpu-stats"><div><strong>${gpuMs(latency.p50_ms)}</strong><small>Медиана</small></div>
-      <div><strong>${gpuMs(latency.p95_ms)}</strong><small>95-й процентиль</small></div></div>
-      <small>${esc(info)}</small>
-    </div><div>${latencyPlot(latency)}</div></section>
-    ${gpuWarnings(r.gpu_state)}
-    ${modelTrial(r.candidate, "Изменённая модель") + modelTrial(r.compile, "torch.compile")}
-    ${!profile.kernels.length ? '<p class="findings">Нет замеров ядер CUDA. Проверьте, что модель запущена на GPU и профилировщик имеет доступ к CUPTI.</p>' : ""}
-    ${keys.length ? `<section class="card diag"><div>
-      <div class="between"><h2>Куда уходит время</h2>
-      <div class="toggle" id="gpu-controls">${keys.map((key) => `<button>${gpuViews[key][0]}</button>`).join("")}</div></div>
-      <p class="small graphNote" id="gpu-note"></p>
-      <div id="gpu-rows"></div>
-      <small>Выберите строку, чтобы увидеть подробности.</small>
-    </div><div class="advice" id="gpu-focus" aria-live="polite"></div></section>` : ""}`;
-  document.querySelectorAll(".gpu-series button").forEach((button) => {
-    const inspect = () => (byId("sample-time").textContent = button.getAttribute("aria-label"));
-    button.onfocus = button.onpointerenter = button.onclick = inspect;
-  });
-  const controls = [...document.querySelectorAll("#gpu-controls button")];
-  controls.forEach((btn, index) => (btn.onclick = () => {
-    controls.forEach((item) => item.setAttribute("aria-pressed", item === btn));
-    showGpuRows(profile, keys[index]);
-  }));
-  controls[0]?.click();
+
+  byId("dashboard").innerHTML = lead(summary, explanation) + latencyView(r, peers) +
+    modelTrial(r.candidate, "Candidate model") + modelTrial(r.compile, "torch.compile") +
+    (!profile.kernels.length ? '<p>No CUDA events recorded. Check that the model runs on the GPU and CUPTI is available.</p>' : "") +
+    (keys.length ? `<section class="breakdown">
+      <div class="section-head"><h2 id="gpu-title"></h2>
+        <div class="switch" id="gpu-controls">${keys.map((key) => `<button>${gpuViews[key][0]}</button>`).join("")}</div></div>
+      <p id="gpu-note"></p>
+      <div class="split"><div id="gpu-rows"></div><aside id="gpu-focus" aria-live="polite"></aside></div>
+    </section>` : "");
+  if (latency.samples_ms?.length) latencyChart(r, story, peers);
+  if (keys.length) bindRows(byId("gpu-controls"), (i) => gpuBreakdown(profile, keys[i]));
 }

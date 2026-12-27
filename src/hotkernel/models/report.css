@@ -1,141 +1,123 @@
-.gpu-stats {
-  display: flex;
-  gap: 8%;
-  margin: 18px 0 12px;
+h2 em { font-style: normal; color: var(--blue) }
+.lead em.spike { color: var(--red) }
+.lead b { color: var(--ink); font-weight: 550 }
+.lead + .timeline {
+  background: var(--panel);
+  border-radius: 10px;
+  border: 1px solid var(--rule);
+  padding: 16px 21px 0;
+  margin-bottom: 6px;
+  break-inside: avoid;
 }
-.gpu-stats strong {
-  font-size: clamp(21px, 2.6vw, 32px);
-  letter-spacing: -1px;
-  display: block;
-  line-height: 1.15;
-}
-.gpu-stats div:first-child strong {
-  color: var(--green);
-}
-.gpu-plot {
-  margin: 12px 0;
-  overflow-x: auto;
-}
-.gpu-series {
-  height: 104px;
-  display: flex;
-  gap: 0;
+.timeline .chart-title { margin: 0; align-items: center; gap: 8px 20px }
+.timeline .chart-title h2 { font-size: 1rem }
+.timeline .chart-title span { font-size: .81rem }
+.timeline .chart-title b { font: 500 .82rem var(--mono); color: var(--ink); margin-left: 4px }
+#latency-chart {
   position: relative;
-  min-width: max-content;
-  border-bottom: 1px solid #a6b5ae;
-  background: repeating-linear-gradient(to top, transparent 0 calc(25% - 1px), #dfe6e2 calc(25% - 1px) 25%);
+  height: 216px;
+  margin: 9px 0 14px;
+  cursor: crosshair;
+  user-select: none;
+  touch-action: pan-y;
 }
-.gpu-series button {
-  flex: 1;
-  min-width: 7px;
-  display: flex;
-  align-items: end;
-  justify-content: center;
-}
-.gpu-series button i {
-  width: 78%;
-  max-width: 40px;
-  min-height: 1px;
-  background: #22836f;
-  border-radius: 3px 3px 0 0;
-}
-.gpu-series button.slow i {
-  background: #cd652d;
-}
-.gpu-series button:focus-visible {
-  outline-offset: -2px;
-}
-.gpu-series button:is(:hover, :focus) i {
-  background: var(--blue);
-}
-.midline {
-  width: 100%;
+#latency-chart svg { overflow: visible }
+#latency-chart text { font: 500 11px var(--mono); fill: var(--muted) }
+#latency-chart .grid { stroke: var(--rule); stroke-dasharray: 3 3 }
+#sample-time {
   position: absolute;
-  border-top: 1px dashed var(--fg);
-  pointer-events: none;
-}
-.gpu-key span::before {
-  content: "";
-  width: 22px;
-  display: inline-block;
-  vertical-align: middle;
-  margin-right: 7px;
-  border-top: 1px dashed var(--fg);
-}
-.gpu-key span + span::before {
-  width: 10px;
-  border-top: 10px solid #cd652d;
-}
-.gpu-warning {
-  border-left: 3px solid #d97333;
-  background: #fbeedf;
-  color: #7d4014;
-  font-size: 14px;
-  padding: 12px 16px;
-  margin-bottom: 22px;
-}
-#gpu-note {
-  margin: 10px 0 14px;
-}
-#gpu-rows {
+  font-size: .8rem;
+  line-height: 1.4;
   display: grid;
   gap: 3px;
-  margin: 0 -8px 8px;
+  padding: 8px 12px;
+  background: var(--soft);
+  border: 1px solid #42444e;
+  border-radius: 7px;
+  color: var(--muted);
+  pointer-events: none;
 }
-#gpu-rows button {
-  border-radius: 6px;
-  display: grid;
-  grid-template-columns: 1.15fr 1fr auto;
-  gap: 14px;
-  padding: 11px 8px;
+#sample-time b { color: var(--ink); font: 500 .91rem var(--mono) }
+.sr-only { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden }
+.condition {
+  border-top: 1px solid var(--rule);
+  margin: 0 -21px;
+  padding: 11px 21px;
+  color: #c2c4cd;
+  font-size: .83rem;
+  display: flex;
   align-items: center;
+  gap: 9px;
+}
+.condition svg { flex-shrink: 0; color: var(--red) }
+.timeline + .breakdown { border: none }
+.breakdown .section-head + p { max-width: none; font-size: .866rem; margin: 4px 0 17px }
+.gpu-row {
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0, 1.02fr) minmax(0, 1fr) 107px;
+  gap: 12px;
+  padding: 10px 11px;
   text-align: left;
-  font-size: 14px;
+  align-items: center;
+  border-bottom: 1px solid var(--rule);
+  font-size: .87rem;
 }
-#gpu-rows b {
-  min-width: 64px;
-  text-align: right;
+.gpu-row span:last-child { text-align: right }
+.gpu-row.columns { font-size: .78rem; color: var(--muted); padding-top: 0 }
+button.gpu-row:hover { background: var(--soft); color: var(--ink) }
+.gpu-row[aria-pressed=true] { background: #202436; color: #c8d0ff }
+.gpu-row:not(.columns) span:not(:first-child) { font: 500 .815rem var(--mono) }
+.gpu-share { display: flex; align-items: center; gap: 13px; justify-content: space-between }
+.gpu-share > i { background: #292b33; border-radius: 2px; height: 10px; flex-basis: calc(100% - 64px); flex-grow: 0 }
+.gpu-share i i { display: block; height: 100%; background: var(--blue-light); border-radius: 2px; min-width: 1px }
+.gpu-row[aria-pressed=true] i i { background: var(--blue) }
+#gpu-focus h3 { font-size: .96rem; overflow-wrap: anywhere }
+#gpu-focus .next p, #gpu-focus dl > div, #gpu-focus summary { font-size: .84rem }
+#gpu-focus .next, #gpu-focus details { margin-top: 10px }
+#gpu-focus .next h3 { font-size: .9rem }
+#gpu-focus summary { color: var(--blue) }
+@media(max-width: 950px) {
+  .gpu-row { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) 88px; gap: 8px; padding-inline: 7px }
 }
-#gpu-rows .bar {
-  background: #7994c4;
+@media(max-width: 760px) {
+  .timeline .chart-title { gap: 5px 15px }
+  .timeline .chart-title h2 { flex-basis: 100% }
+  .lead + .timeline { padding: 13px 12px 0 }
+  .condition { padding: 10px 12px; margin: 0 -12px; align-items: start }
+  #latency-chart { height: 180px }
+  #sample-time { padding: 4px 6px }
+  .timeline .section-head { gap: 10px; align-items: start }
+  .timeline .switch { margin-left: auto }
+  .gpu-row { grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; font-size: .84rem }
+  .gpu-row .gpu-share { grid-column: 1 / -1; grid-row: 2 }
+  .gpu-row.columns span:nth-child(2) { display: none }
+  .gpu-share > i { flex-grow: 1 }
 }
-#gpu-rows button:hover {
-  background: #f2f5f3;
+@media(max-width: 540px) {
+  .timeline .section-head { display: grid; grid-template-columns: 1fr auto }
+  .timeline .chart-title { display: grid; gap: 3px }
+  .timeline .chart-title b { font-size: .78rem }
+  .timeline .switch button { padding: 0 7px }
+  .condition { font-size: .78rem }
+  .condition svg { margin-top: 2px }
 }
-#gpu-rows button[aria-pressed="true"] {
-  background: #e4f2eb;
-  color: #075e4e;
-  font-weight: 600;
+@media print {
+  .condition, .gpu-row[aria-pressed=true] { color: var(--ink) }
+  .gpu-row[aria-pressed=true], .gpu-share > i { background: var(--soft) }
 }
-#gpu-rows button[aria-pressed="true"] .bar {
-  background: var(--green);
-}
-#gpu-focus .effect {
-  margin: 10px 0;
-}
-#gpu-focus .effect strong {
-  font-size: 32px;
-}
-@media (max-width: 1000px) {
-  #gpu-rows button {
-    grid-template-columns: 1fr auto;
-    gap: 5px;
-    padding: 7px 8px;
-  }
-  #gpu-rows .rail {
-    grid-column: 1 / 3;
-    grid-row: 2;
-    height: 8px;
-  }
-}
-@media (max-width: 760px) {
-  .gpu-stats strong {
-    font-size: 24px;
-  }
-  .gpu-intro .between {
-    gap: 4px;
-  }
-  .gpu-intro h3 {
-    font-size: 15px;
-  }
+#latency-chart.compare { display: flex; flex-direction: column; height: auto; margin-top: 15px }
+#latency-chart.compare svg { flex-shrink: 0 }
+#latency-chart .trace-row { border-bottom: 1px solid var(--rule) }
+#latency-chart .trace-row text { font-size: 12px }
+#latency-chart .trace-row .active-label { fill: var(--ink) }
+.timeline:has(.compare) .single-stat { display: none }
+.plot-key { display: flex; flex-wrap: wrap; gap: 5px 20px; font-size: .77rem; color: var(--muted); margin: 4px 0 14px }
+.plot-key span { display: flex; align-items: center; gap: 7px }
+.plot-key span::before { content: ""; height: 2px; width: 14px; background: var(--blue) }
+.plot-key span + span::before { background: var(--red) }
+.duration-only .gpu-share > i { flex-basis: 100% }
+@media(max-width: 380px) {
+  .timeline .section-head { display: flex; align-items: center }
+  .timeline .switch { margin: 0 }
 }

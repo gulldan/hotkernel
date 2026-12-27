@@ -28,17 +28,19 @@ or throttled, repeat on an idle card before drawing a speed conclusion.
 
 ## Give the user a local report
 
-When asked for a report, link the local HTML with charts and summarize the main finding.
-Keep the source JSON for replay. If the user already has saved measurements, use
+When asked for a report, lead with the main finding and link to the local HTML chart.
+Explain in plain language what the data leaves uncertain and what to measure next.
+The charts use English labels. Describe them in the user's language and keep the source
+JSON for replay. If the user already has saved measurements, use
 `report_results(results=["model.json", "results/run/search.json"], output="results/overview.html")`
 or `hotkernel --offline report model.json results/run/search.json --output results/overview.html`.
-Each file opens in a separate tab. Supply the original JSON from `analyze`, `cpu-profile`
+Select a run in the sidebar or menu. Supply the original JSON from `analyze`, `cpu-profile`
 or `cpu-verify`, or the `search.json` file from `cpu-search`. Choose an unused `.html`
 path and return the path in `report`. The HTML embeds measurements, commands and paths.
 
 For a live run, use `--html PATH` with `analyze`, `cpu-profile` or `cpu-verify`.
 `cpu-search` already writes `report.html`. These commands, `explain`, `report` and
-`cpu-report` default to a Russian terminal view when interactive and JSON when redirected.
+`cpu-report` default to an English terminal view when interactive and JSON when redirected.
 Use `--json` for parsing or `--visual` for the terminal view. Set `NO_COLOR=1` to disable
 color. The four measurement commands and `explain` also support `--summary`.
 
@@ -117,7 +119,7 @@ given prebuilt `build/ref` and `build/simd` accepting a block size and a file, u
 - Give the user `report.html` and retain `search.json`, sources, flags and input hashes.
   Combine runs with `report_cpu(results=["results/run/search.json", "results/other/search.json"],
   output="results/cpu.html")` or `hotkernel cpu-report results/*/search.json --output results/cpu.html`.
-  Use a fresh HTML path. Switch tasks with the tabs, compare baseline and candidate stages,
+  Use a fresh HTML path. Switch tasks in the sidebar or menu, compare baseline and candidate stages,
   then select a costly stage for a suggested experiment. Label slider savings as projections.
   Check the effect on the full command and keep CPU results separate from GPU `record`.
 

@@ -1,35 +1,56 @@
 function cpuCommand(argv) {
   if (!Array.isArray(argv)) return "—";
   const skip = /(^|\/)taskset$/.test(argv[0]) && argv[1] === "-c" ? 3 : 0;
-  return esc(argv.slice(skip).join(" "));
+  return argv.slice(skip).map((v) => /\s/.test(v) ? JSON.stringify(v) : v).join(" ");
+}
+
+const cpuSpots = (r) => Array.isArray(r.hotspots)
+  ? r.hotspots.filter((h) => Number.isFinite(h?.cycles_pct) && h.cycles_pct >= 0 && h.cycles_pct <= 100)
+  : [];
+const cycleShare = (v) => v > 0 && v < 0.01 ? "&lt;0.01%" : fmt(v, 2) + "%";
+const unresolved = (symbol) => !symbol || /^(?:0x|\[unknown\]$|\?\?$)/i.test(symbol);
+
+function cpuSpotInfo(row, r) {
+  let step = "Inspect this function for repeated work, then time the full command with cpu-verify.";
+  if (unresolved(row.symbol)) step = "Keep function names in the executable and libraries, then profile again.";
+  if (row.samples === 1 || r.samples === 1) {
+    step = "One sample is too little to locate a stable hotspot. Profile a longer run.";
+  }
+  return `<h3>Selected location</h3><p><code>${esc(row.symbol || "Unknown")}</code></p>` +
+    facts([["Binary", esc(row.dso || "Unknown")], ["Cycle share", cycleShare(row.cycles_pct)],
+      ["Samples here", count(row.samples)]]) + nextStep(step);
 }
 
 function cpuProfileView(r) {
-  const rows = Array.isArray(r.hotspots)
-    ? r.hotspots.filter((h) => Number.isFinite(h?.cycles_pct) && h.cycles_pct >= 0 && h.cycles_pct <= 100)
-    : [];
-  const lead = rows[0];
-  const unknown = !lead?.symbol || /^(?:0x|\[unknown\]$|\?\?$)/i.test(lead.symbol);
-  const samples = Number.isSafeInteger(r.samples) && r.samples > 0 ? r.samples : 0;
-  let step = "Проверьте, какие вычисления повторяются в первой функции. Сравните всю команду через cpu-verify.";
-  if (unknown) step = "Сохраните имена функций при сборке и повторите профилирование.";
-  if (samples < 2) step = "Слишком мало наблюдений. Повторите замер на более длительной нагрузке.";
-  if (r.error) step = "Проверьте ошибку второго запуска под perf stat.";
-  if (!lead) step = "Проверьте доступ к perf или измерьте этапы программы отдельно.";
-  return `<section class="intro"><div><h1>Профиль CPU</h1>
-    <p><code>${cpuCommand(r.cmd)}</code></p>
-    <small>CPU ${esc(r.core)} · наблюдений perf — ${samples ? fmt(samples, 0) : "—"}</small></div>
-    <div>${lead ? `<div class="metric"><strong>${pct(lead.cycles_pct)}</strong>
-      <span class="tag name">${unknown ? "Адрес без имени функции" : esc(lead.symbol)}</span></div>
-      <p>Доля тактов пользовательского кода в выборке perf</p>` : "<h2>Нет данных о функциях</h2>"}</div></section>
-    ${lead ? `<section class="card"><h2>На какие функции уходят такты CPU</h2>
-    <p class="small graphNote">Включён запуск программы. Ожидание и работа ядра ОС в выборку не входят.</p>
-    ${rows.map((h, i) => `<div class="cpu-location">
-      <div><code>${esc(h.symbol || "Без имени")}</code> <small>${esc(h.dso)}</small></div>
-      <div class="rail"><i class="bar ${i ? "" : "after"}" style="width:${h.cycles_pct}%"></i></div>
-      <b>${fmt(h.cycles_pct, 2)} %</b></div>`).join("")}</section>` : ""}
-    <section class="findings"><h2>Что проверить</h2>
-    ${r.error ? `<p class="no">${esc(r.error)}</p>` : ""}<p>${step}</p></section>`;
+  const rows = cpuSpots(r), top = rows[0];
+  if (!top) return lead("No CPU samples to inspect", esc(r.error || "The profile has no usable locations.")) +
+    nextStep("Check perf access or measure individual stages of the program.");
+  const place = unresolved(top.symbol) ? "An unresolved address" : esc(top.symbol);
+  const headline = r.samples === 1 || top.samples === 1 ? "Collect more samples before tuning"
+    : `${place} accounts for ${cycleShare(top.cycles_pct)} of sampled cycles`;
+  const text = `<code>${esc(cpuCommand(r.cmd))}</code> · CPU ${esc(r.core)} · ${count(r.samples)} perf samples.
+    Samples include startup and exclude time in the kernel or waiting off CPU.`;
+  const counters = Object.entries(r.counters || {}).map(([key, n]) => [esc(key), count(n)]);
+  return lead(headline, text) +
+    `<section class="split"><figure>
+      <div class="chart-title"><h2>CPU cycles by location</h2><span>Share of all sampled cycles</span></div>
+      <div id="cpu-spots" role="group" aria-label="Select a CPU location">
+      ${rows.map((h) => `<button type="button" aria-controls="cpu-selection">
+        <code>${esc(h.symbol || "Unknown")}</code>
+        <span class="track"><i style="width:${h.cycles_pct}%"></i></span>
+        <b>${cycleShare(h.cycles_pct)}</b></button>`).join("")}</div>
+      <figcaption class="note">Select a row for details. Samples can represent different numbers of cycles.</figcaption>
+      </figure><aside id="cpu-selection" aria-live="polite"></aside></section>` +
+    (r.error ? `<p class="caution">${esc(r.error)}</p>` : "") +
+    (counters.length ? detail("Performance counters from a separate run", table(["Event", "Count"], counters)) : "");
+}
+
+function cpuPairInfo(r, i) {
+  const a = r.baseline.samples_ms[i], b = r.candidate.samples_ms[i];
+  return `<h3>Pair ${i + 1} of ${count(r.baseline.samples_ms.length)}</h3>` +
+    facts([["Baseline", fmt(a, 5) + " ms"], ["Candidate", fmt(b, 5) + " ms"],
+      ["Time change", delta(a / b)], ["Baseline / candidate", scale(a / b)]]) +
+    `<p>The overall result uses the median of all paired ratios.</p>`;
 }
 
 function cpuPairChart(r) {
@@ -37,21 +58,40 @@ function cpuPairChart(r) {
   if (!Array.isArray(a) || !Array.isArray(b) || !a.length || a.length !== b.length ||
       a.length > 1000 || ![...a, ...b].every((v) => Number.isFinite(v) && v > 0)) return "";
   const max = Math.max(...a, ...b);
-  return `<section class="card"><div class="between"><h2>Время в каждой паре</h2>
-    <div class="cpu-key"><span>Исходный</span><span>Кандидат</span></div></div>
-    <p class="small graphNote">Высота столбцов от 0 до ${time(max)}. Сверху — отношение времени исходной команды ко времени кандидата.</p>
-    <div class="cpu-pairs" tabindex="0" aria-label="Пары запусков по порядку">
-    ${a.map((ms, i) => {
-      const label = `Пара ${i + 1} · исходный ${time(ms)} · кандидат ${time(b[i])}`;
-      return `<div role="img" title="${label}" aria-label="${label}">
-        <b>${scale(ms / b[i])}</b><div><i style="height:${100 * ms / max}%"></i><i style="height:${100 * b[i] / max}%"></i></div>
-        <small>${i + 1}</small></div>`;
-    }).join("")}</div></section>`;
+  const [unit, factor] = max < 1 ? ["µs", 1000] : max >= 1000 ? ["s", 0.001] : ["ms", 1];
+  const digits = Math.floor(Math.log10(max * factor / 5));
+  const step = Math.ceil(max * factor / 5 / 10 ** digits) * 10 ** digits;
+  const ceiling = 5 * step / factor;
+  const axis = Array.from({ length: 6 }, (_, i) =>
+    `<span>${fmt((5 - i) * step, Math.max(0, -digits))}</span>`).join("");
+  return `<section class="split"><figure class="${r.candidate.median_ms > r.baseline.median_ms ? "cpu-loss" : ""}">
+    <div class="chart-title"><h2>Elapsed time (${unit})</h2>
+      <div class="cpu-key"><span>Baseline</span><span>Candidate</span></div></div>
+    <div class="cpu-chart"><div class="cpu-axis" aria-hidden="true">${axis}</div>
+      <div id="cpu-pairs" role="group" aria-label="Select a measured pair">
+      ${a.map((ms, i) => {
+        const label = `Pair ${i + 1}, baseline ${time(ms)}, candidate ${time(b[i])}`;
+        return `<button type="button" aria-label="${label}" title="${label}" aria-controls="cpu-selection">
+          <span><i style="height:${100 * ms / ceiling}%"></i><i style="height:${100 * b[i] / ceiling}%"></i></span>
+          ${i + 1}</button>`;
+      }).join("")}</div>
+    </div>
+    <figcaption class="note">Select a pair or use the arrow keys to compare runs. Lower is faster.</figcaption>
+    </figure><aside id="cpu-selection" aria-live="polite"></aside></section>`;
+}
+
+function cpuVariants({ baseline, candidate } = {}) {
+  if (!Array.isArray(baseline) || !Array.isArray(candidate) || baseline.length !== candidate.length) return null;
+  const differences = baseline.flatMap((arg, i) => arg !== candidate[i] ? [i] : []);
+  if (differences.length !== 1) return null;
+  const names = [baseline[differences[0]], candidate[differences[0]]];
+  if (!names.every((v) => typeof v === "string" && /^[a-z][\w.-]{0,22}$/i.test(v))) return null;
+  const labels = {asm:"Assembly", avx2:"AVX2", unrolled:"unrolled AVX2"};
+  return names.map((v) => labels[v] || v);
 }
 
 function cpuVerifyView(r) {
-  const commands = `<p>Исходный · <code>${cpuCommand(r.cmds?.baseline)}</code></p>
-    <p>Кандидат · <code>${cpuCommand(r.cmds?.candidate)}</code></p>`;
+  const commands = ["baseline", "candidate"].map((k) => cpuCommand(r.cmds?.[k]));
   const [lo, hi] = Array.isArray(r.speedup_ci95) ? r.speedup_ci95 : [];
   const a = r.baseline?.median_ms, b = r.candidate?.median_ms;
   const valid = !r.error && ["faster", "slower", "inconclusive"].includes(r.verdict)
@@ -59,19 +99,44 @@ function cpuVerifyView(r) {
     && [a, b, lo, hi, r.speedup].every((x) => Number.isFinite(x) && x > 0)
     && lo <= r.speedup && r.speedup <= hi;
   if (!valid) {
-    const reason = r.error || r.reason || "Для сравнения нужны совпадающий непустой вывод и полные замеры.";
-    return `<section class="intro"><div><h1>Проверка CPU</h1>${commands}</div>
-      <div><h2>Сравнение не прошло проверку</h2><p>${esc(reason)}</p></div></section>
-      <p class="hint">Сохраните исходный вариант. Проверьте вывод обеих команд на одном входе.</p>`;
+    const reason = r.error || r.reason || "A comparison needs matching nonempty output and complete timings.";
+    return lead("No reliable speed comparison", esc(reason)) +
+      nextStep("Keep the baseline and compare the full output on the same input.") +
+      detail("Commands", `<pre>${esc(commands.join("\n"))}</pre>`);
   }
   const win = r.verdict === "faster", loss = r.verdict === "slower";
-  return `<section class="intro"><div><h1>Сравнение команд</h1>${commands}
-    <small>CPU ${esc(r.cpu?.core)} · пар запусков — ${esc(r.baseline.n)} · вывод совпал, ${fmt(r.output.bytes, 0)} байт за запуск</small></div>
-    <div><div class="metric"><strong>${scale(r.speedup)}</strong>
-      <span class="tag ${win ? "yes" : loss ? "no" : ""}">${win ? "Кандидат быстрее" : loss ? "Кандидат медленнее" : "Различие не доказано"}</span></div>
-    <p>95%-й доверительный интервал · ${scale(lo)} — ${scale(hi)}</p>
-    ${bars(a, b)}<p>Медианы времени всей команды</p></div></section>
-    ${cpuPairChart(r)}
-    <section class="findings"><h2>${win ? "Повторите проверку ещё в двух сериях" : "Оставьте исходную команду"}</h2>
-    <p>Итог — медиана отношений внутри пар. Время включает запуск, вычисления и запись вывода.</p></section>`;
+  const change = pct(Math.abs(100 / r.speedup - 100));
+  const [base, test] = cpuVariants(r.cmds) || ["the baseline", "The candidate"];
+  const headline = win ? `${esc(test)} took <span class="positive">${change}</span> less time than ${esc(base)}`
+    : loss ? `${esc(test)} took <span class="caution">${change}</span> longer than ${esc(base)}` : "No clear difference in speed";
+  const text = `Median speedup across ${count(r.baseline.n)} pairs was ${scale(r.speedup)}
+    (95% confidence interval ${scale(lo)}–${scale(hi)}). All ${count(r.output.bytes)} output bytes matched on every run.`;
+  const step = win ? "Repeat the comparison twice on representative inputs before keeping the change."
+    : "Keep the baseline. Profile the command to choose a different change to test.";
+  return lead(headline, text) + cpuPairChart(r) +
+    `<section class="split"><div>
+      <div class="chart-title"><h2>Median time per command</h2><span>CPU ${esc(r.cpu?.core)}</span></div>
+      ${bars(a, b, Math.max(a, b), commands.map((cmd, i) => (i ? "Candidate" : "Baseline") + " · " + cmd))}
+      <p class="note">Includes process startup, computation and output. Validation runs outside the timer.</p>
+    </div><aside>${nextStep(step)}</aside></section>` +
+    detail("Commands and verified output", `<pre>${esc(commands.join("\n"))}\n\nSHA-256  ${esc(r.output.sha256)}</pre>`);
+}
+
+function bindCpuComparison(r) {
+  const pairs = byId("cpu-pairs"), chart = pairs || byId("cpu-spots");
+  if (!chart) return;
+  const buttons = [...chart.querySelectorAll("button")], rows = cpuSpots(r);
+  bindRows(chart, (i) => {
+    buttons.forEach((b, j) => b.tabIndex = j === i ? 0 : -1);
+    byId("cpu-selection").innerHTML = pairs ? cpuPairInfo(r, i) : cpuSpotInfo(rows[i], r);
+  });
+  chart.onkeydown = (event) => {
+    const i = buttons.indexOf(event.target);
+    const next = { ArrowRight: i + 1, ArrowDown: i + 1, ArrowLeft: i - 1, ArrowUp: i - 1,
+      Home: 0, End: buttons.length - 1 }[event.key];
+    if (i < 0 || !Number.isInteger(next)) return;
+    event.preventDefault();
+    buttons[next]?.focus();
+    buttons[next]?.click();
+  };
 }

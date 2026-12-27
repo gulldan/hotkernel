@@ -27,13 +27,18 @@ The last command combines the model with the [CPU search below](#search-cpu-sett
 
 `analyze`, `cpu-profile` and `cpu-verify` can save a chart during measurement with
 `--html PATH`. `cpu-search` writes `report.html` and `search.json` in its output directory.
-`explain` reads one saved result. `report` combines saved results in tabs. Both read the
+`explain` reads one saved result. `report` combines saved results in one file. Both read the
 original JSON from the three commands above or the search directory's `search.json`
 without rerunning the workloads. Use an unused `.html` path. The file embeds measurements,
 commands and paths.
 
-In an interactive terminal these commands and `cpu-report` use a Russian display with
-charts for measurements and a file path for generated reports. Redirecting stdout or
+For repeated GPU measurements, supply several JSON files to `report`. **Compare** aligns
+calls from the same script path and GPU model with equal sample counts. Move the pointer
+or use the arrow keys to inspect a call across runs. Orange marks calls at least twice as
+slow as their run median. Check that inputs and model weights match before drawing conclusions.
+
+The interactive terminal and HTML reports use English labels. These commands and
+`cpu-report` show charts for measurements and a path for generated reports. Redirecting stdout or
 piping it to another program gives JSON. Force a format with `--visual` or `--json`.
 Set `NO_COLOR=1` to disable color. The four measurement commands and `explain` also
 accept `--summary` for plain text.
@@ -56,7 +61,9 @@ PyTorch script. Paths are local to the server. Tools return JSON as both `struct
 and text. Look for `diagnosis` with the finding, scope, limitations and next measurement.
 Subscribe to progress for CPU searches, or call `explain_result` on the saved snapshot.
 For a visual report, call `report_results(results=["model.json", "results/energy/search.json"],
-output="results/review.html")` and give the user the local path in `report`.
+output="results/review.html")`. Lead with the main finding and link to the local chart
+using the path in `report`. Explain in plain language what the measurements leave
+uncertain and what to measure next.
 
 `--offline` or `HOTKERNEL_OFFLINE=1` disables the Hub integration and sets `HF_HUB_OFFLINE=1`
 and `UV_OFFLINE=1` for subprocesses. The Claude Code plugin starts the installed copy
@@ -117,9 +124,9 @@ uv run hotkernel cpu-report results/*/search.json --output results/cpu.html
 
 Open `results/energy/report.html` locally. Reload it during a search to see progress.
 `cpu-report` combines one or more saved searches into a fresh offline HTML file without
-running the programs again. Switch workloads using the tabs. Check the verdict and
+running the programs again. Choose a measurement in the sidebar or menu. Check the verdict and
 whole-command times first, then the three confirmation runs. With stage data, switch
-between baseline and candidate under **Куда уходит время**. Select a stage to see a
+between baseline and candidate in the stage chart. Select a stage to see a
 suggested experiment. The slider estimates savings across the stages shown. Doubling
 the speed of a stage that takes 20% of the total would save 10% if other stages stay
 unchanged. Test the whole command to verify that projection. `perf` reports the share of
@@ -273,7 +280,7 @@ On a shared GPU, point `HOTKERNEL_LOCK` at a common lock file for all participat
 | `search_cpu(plan_file, out_dir)` | `cpu-search` | Explore a trusted plan, confirm one configuration and save JSON and HTML. |
 | `report_cpu(results, output)` | `cpu-report` | Render one or more `search.json` paths as an offline HTML report. |
 | `explain_result(result_file)` | `explain` | Summarize a saved CPU or model result. |
-| `report_results(results, output)` | `report` | Combine CPU and model results in a tabbed offline HTML report. |
+| `report_results(results, output)` | `report` | Combine CPU and model results in an offline HTML report. |
 | `analyze_model` | `analyze` | Time a model, rank operations and compare variants. |
 | `profile_tensorrt` | `tensorrt` | Run `trtexec` or read saved timing and layer exports. |
 | `new_target` | `new` | Generate baseline, candidate and contract files. |
