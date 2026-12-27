@@ -326,6 +326,19 @@ class Target:
         wide = torch.float64 if ref.dtype == torch.float64 else torch.float32
         return bool(torch.allclose(out.to(wide), ref.to(wide), rtol=self.rtol, atol=self.atol))
 
+    @staticmethod
+    def _checked_call(
+        fn: Callable[..., torch.Tensor], args: tuple[torch.Tensor, ...]
+    ) -> torch.Tensor:
+        """Separate correctness from the timer's detection of work on other CUDA streams."""
+        device = next((x.device for x in args if x.is_cuda), None)
+        if device is None:
+            return fn(*args)
+        torch.cuda.synchronize(device)
+        out = fn(*args)
+        torch.cuda.synchronize(device)
+        return out
+
     def first_failing_case(self, fn: Callable[..., torch.Tensor]) -> int | None:
         """Return the index of the first input tuple from cases() that fn gets wrong, or None."""
         cases = () if self.cases is None else self.cases()
@@ -333,7 +346,7 @@ class Target:
             (
                 i
                 for i, args in enumerate(cases)
-                if not self._matches(fn(*args), self.reference(*args))
+                if not self._matches(self._checked_call(fn, args), self.reference(*args))
             ),
             None,
         )
@@ -389,7 +402,7 @@ class Target:
         sets = self.input_sets()
         inputs = [next(sets), next(sets)]
 
-        out = fn(*inputs[0])
+        out = self._checked_call(fn, inputs[0])
         failed_case = self.first_failing_case(fn)
         ref0 = self.reference(*inputs[0])  # set 0's timed output is checked against it again
         ok = self._matches(out, ref0) and failed_case is None
