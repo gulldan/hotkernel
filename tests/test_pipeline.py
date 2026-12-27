@@ -98,3 +98,22 @@ def test_saved_model_evidence_matches_escaped_html(tmp_path: Path) -> None:
     assert "postprocess: </script>" not in html
     assert idea["title"] in html
     assert "GPU → CPU" in html or r"GPU \u2192 CPU" in html
+
+
+def test_short_epilogue_does_not_outrank_the_expensive_producer(pipeline: str) -> None:
+    with closing(sqlite3.connect(pipeline)) as db, db:
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET end=start+500 WHERE name='sigmoid'")
+    report = inspect_nsight(pipeline, view="opportunities")
+    first = report["opportunities"][0]
+    assert first["kind"] == "kernel"
+    assert "Matmul" in first["title"]
+    tips = inspect_nsight(pipeline, view="pipeline")["pipeline"]
+    activation = next(row for row in tips if row["kind"] == "fusion")
+    assert activation["measurements"]["epilogue_us"] == 1
+
+
+def test_small_shared_copy_groups_leave_the_direction_open(pipeline: str) -> None:
+    report = inspect_nsight(pipeline, view="opportunities")
+    copy = next(row for row in report["opportunities"] if row["kind"] == "copy")
+    assert copy["target_us"] == 30
+    assert "measurements" not in copy

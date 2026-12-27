@@ -14,6 +14,7 @@ hotkernel 是一个 MCP server 加一个 skill（`kernel-speedrun`），给 Clau
 
 ```sh
 .venv/bin/hotkernel --offline analyze examples/swiglu_model.py --html results/model.html > model.json
+.venv/bin/hotkernel --offline suggest model.json --summary
 .venv/bin/hotkernel --offline report model.json results/energy/search.json --output results/overview.html
 ```
 
@@ -79,6 +80,23 @@ hotkernel --offline report results/pipeline.json --output results/pipeline.html
 
 在自己的模型中，用 `with torch.profiler.record_function("preprocess"):` 标记 CPU 预处理，用单独的 `"postprocess"` 区间标记 CPU 后处理。若中间结果从 GPU 传到 CPU 再传回 GPU，用同一个 `"roundtrip"` 区间覆盖两次拷贝。查看 `diagnosis.pipeline`，核对输出并比较端到端配对耗时。
 
+**选择下一项实验。** 使用 `suggest` 或 MCP 调用 `suggest_optimizations(result_file="model.json", variant="auto", limit=3)` 读取已保存的 GPU 报告，无需重新运行负载。`--variant auto` 优先选取通过输出检查的 `candidate`，其次为 `compile`，最后为 `baseline`。也可直接指定其中一项。`--limit` 可设为 1–5，默认 3。
+
+```sh
+hotkernel --offline analyze examples/batched_output.py --json > results/labels.json
+hotkernel --offline suggest results/labels.json --variant baseline --limit 1 --summary
+```
+
+[示例](examples/batched_output.py)对比 64 次单独的 `.item()` 读取与一次批量下载。HotKernel 仅统计触发 GPU 下载的标量读取。`roundtrip` 要求同一次标记调用中先从 GPU 下载再上传至同一 GPU。请核实两次拷贝的数据是否相关。若阶段标签是唯一的字符串字面量，建议中可显示标记所在的文件和行号。
+
+`diagnosis.pipeline` 提供实验建议，`diagnosis.trials` 记录通过输出检查的实测对比。整模型的结论依据调用耗时的**均值**和噪声阈值。对于 6–1000 对计时，`median_saved_ci95_ms` 表示配对耗时差（基线减去测试版本，单位为毫秒）**中位数**的 95% 置信区间。正差值表示节省了时间。
+
+在离线报告中，**Pairs** 显示每组的两次计时，**Saved** 显示两者的差值。按方向键查看每一组。若脚本提供 `prepare_candidate()` 且启用了 `--try-compile`，可在 **Candidate** 和 **torch.compile** 间切换。每组实验都有独立的基线。**Agent brief** 可复制与 `suggest` 一致的建议。
+
+`assert_output(actual, expected)` 可在不匹配时抛出异常，成功时返回 `None`，也可返回 Python 布尔值。若返回 `False` 或不明确的值，程序会在计时前停止该项比较。
+
+Systems 的 `exposed_us` 不含内核运行时间。估算单方向传输的改善时使用 `exclusive_us`，进一步排除其他传输和内存填充。融合建议中的 `epilogue_us` 仅统计匹配到的矩阵乘法或卷积之后的操作。若占比很小，替换高效的矩阵乘法可能得不偿失。请测量完整步骤。
+
 **验证 CUDA Graph 回放。** 在 GPU 主机上，将 `HOTKERNEL_PYTHON` 设为装有 CUDA 版 PyTorch 的 Python 路径。关闭性能分析器后运行 `"$HOTKERNEL_PYTHON" examples/launch_overhead.py --mode compare`。[示例](examples/launch_overhead.py)先更换输入检查输出是否一致，再以固定形状进行 21 组配对计时。若要分别采集轨迹，调用 `profile(cmd=["python", "examples/launch_overhead.py", "--mode", "eager"], tool="nsys", capture_range=True)`，然后将 `"eager"` 换成 `"graph"` 再采集一次。使用 `patterns` 查看两个 `sqlite_file`。
 
 ## 工作流程
@@ -139,6 +157,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 | `search_cpu(plan_file, out_dir)` | `hotkernel cpu-search` | 自动筛选 CPU 参数，在独立输入上复核一个候选，保存 JSON 和 HTML |
 | `report_cpu(results, output)` | `hotkernel cpu-report` | 将一个或多个 `search.json` 整理为离线 HTML 报告 |
 | `explain_result(result_file)` | `hotkernel explain` | 解读已保存的 CPU、模型或 Nsight 测量结果 |
+| `suggest_optimizations` | `hotkernel suggest` | 从已保存的模型或 Nsight 报告中选择优化实验 |
 | `report_results(results, output)` | `hotkernel report` | 将 CPU、模型和 Nsight 结果整理为离线 HTML 报告 |
 | `inspect_nsight` | `hotkernel nsight` | 查找 kernel，查看时间轴或比较两次采集结果 |
 | `analyze_model` | `hotkernel analyze` | 测量完整模型调用，剖析 CPU 和 CUDA 活动，并将有效吞吐量与 GPU 峰值对比。为热点算子给出现成的 `new_target` 参数，对 `prepare_candidate()` 相对原模型给出裁决，可选文本摘要和 `torch.compile` 对比 |

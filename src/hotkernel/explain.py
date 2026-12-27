@@ -8,6 +8,7 @@ from hotkernel.cpu.profile import diagnose_profile, render_profile_summary
 from hotkernel.cpu.summary import render_search_summary, render_verify_summary, summarize_search
 from hotkernel.diagnosis import diagnosis_lines
 from hotkernel.models.diagnosis import diagnose_model
+from hotkernel.models.review import trial_error
 from hotkernel.profiling.benchmark import summarize_graph
 from hotkernel.profiling.insights import brief
 from hotkernel.results import INPUT_ERRORS, load_result, normalize
@@ -15,7 +16,11 @@ from hotkernel.results import INPUT_ERRORS, load_result, normalize
 
 def _model_summary(data: dict[str, Any]) -> dict[str, Any]:
     latency = data["latency"]
-    diagnosis = diagnose_model(data)
+    diagnosis = (
+        data["diagnosis"]
+        if data.get("source") == "analyze_model" and isinstance(data.get("diagnosis"), dict)
+        else diagnose_model(data)
+    )
     lines = [
         (
             f"{data['device']['name']}  Whole model  p50 {latency['p50_ms']:g} ms"
@@ -26,14 +31,18 @@ def _model_summary(data: dict[str, Any]) -> dict[str, Any]:
     trials = {}
     for key in ("candidate", "compile"):
         if trial := data.get(key):
-            if "error" in trial:
-                trials[key] = {"error": trial["error"]}
-                lines.append(f"{key}  {trial['error']}")
+            if (error := trial_error(trial)) is not None:
+                trials[key] = {"error": error}
+                lines.append(f"{key}  {error}")
             else:
                 pair = trial["comparison"]
                 comparison = {k: pair[k] for k in ("speedup", "verdict", "reason") if k in pair}
                 trials[key] = {"comparison": comparison}
-                ratio = f"  ({pair['speedup']:g}x whole model)" if pair.get("speedup") else ""
+                ratio = (
+                    f"  ({pair['speedup']:g}x whole model)"
+                    if pair.get("speedup") and pair["verdict"] != "inconclusive"
+                    else ""
+                )
                 lines.append(f"{key}  {pair['verdict']}{ratio}")
     return {
         "source": "analyze_model",

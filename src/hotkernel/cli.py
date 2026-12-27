@@ -23,6 +23,7 @@ from hotkernel.models.summary import render_summary
 from hotkernel.profiling.insights import Order, View, inspect_nsight
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.report import check_output, render_report, report_results
+from hotkernel.suggestions import Variant, suggest_optimizations
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
 from hotkernel.terminal import render_terminal
@@ -220,6 +221,13 @@ def _parser() -> argparse.ArgumentParser:
         "result_file", help="CPU or model JSON, Nsight CSV, SQLite or native report."
     )
     _output_options(explain, lambda result: result["summary"])
+    suggest = command(
+        "suggest", suggest_optimizations, "Choose experiments from a saved GPU profile."
+    )
+    suggest.add_argument("result_file", help="Model analysis JSON or Nsight capture.")
+    suggest.add_argument("--variant", choices=get_args(Variant), default="auto")
+    suggest.add_argument("--limit", type=int, default=3)
+    _output_options(suggest, lambda result: result["summary"])
     _nsight_command(command)
     hub = command("hub", compare_hub, "Compare pinned Hub kernels with a HotKernel target.")
     hub.add_argument("baseline")

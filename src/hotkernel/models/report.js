@@ -8,6 +8,8 @@ function modelName(r) {
   return name
     .replace(/_model$/, "")
     .replaceAll("_", " ")
+    .replace(/\b(cpu|gpu)\b/gi, (s) => s.toUpperCase())
+    .replace(/\btopk\b/i, "top-k")
     .replace(/^./, (c) => c.toUpperCase());
 }
 
@@ -156,18 +158,24 @@ function drawRuns(root, peers, active, selected, choose) {
   inspect(selected);
 }
 
-function latencyView(r, peers, story) {
+function latencyView(r, peers, story, trial) {
   const t = r.latency;
   const plot = t.samples_ms?.length;
+  const modes = [
+    ...(trial ? ["Pairs", "Saved"] : []),
+    ...(peers.length > 1 ? ["Compare"] : []),
+    "Line",
+    "Bars",
+  ];
   return `<section class="timeline">
-    <div class="section-head"><div class="chart-title"><h2>Latency</h2>${
+    <div class="section-head"><div class="chart-title"><h2 id="plot-title">Latency</h2>${
       story.showsStats
         ? ""
         : `
       <span class="single-stat">Median <b>${latencyMs(t.p50_ms)}</b></span>
       <span class="single-stat" title="95th percentile">P95 <b>${latencyMs(t.p95_ms)}</b></span>`
     }</div>
-      ${plot ? `<div class="switch" id="plot-mode">${peers.length > 1 ? "<button>Compare</button>" : ""}<button>Line</button><button>Bars</button></div>` : ""}
+      ${plot ? `<div class="switch" id="plot-mode">${modes.map((mode) => `<button>${mode}</button>`).join("")}</div>` : ""}
     </div>
     ${
       plot
@@ -193,7 +201,7 @@ function conditionNote(state) {
     <circle cx="10" cy="10" r="8"/><path d="M10 9v5m0-9v2"/></svg>${messages.join(" ")}</div>`;
 }
 
-function latencyChart(r, story, peers) {
+function latencyChart(r, story, peers, trial) {
   const t = r.latency;
   const root = byId("latency-chart"),
     samples = t.samples_ms;
@@ -207,10 +215,20 @@ function latencyChart(r, story, peers) {
   const slow = (i) => t.p50_ms > 0 && samples[i] >= 2 * t.p50_ms;
   const color = (i) => (slow(i) ? "var(--red)" : "var(--blue)");
   let selected = story.index ?? samples.indexOf(max),
-    mode = 0;
+    pairIndex = 0,
+    mode = "Line";
   function paint() {
-    root.classList.toggle("compare", mode === -1);
-    if (mode === -1) {
+    root.classList.toggle("compare", mode === "Compare");
+    const paired = mode === "Pairs" || mode === "Saved";
+    root.classList.toggle("paired", paired);
+    root.classList.toggle("savings", mode === "Saved");
+    if (paired) {
+      pairedChart(root, trial, mode === "Saved", pairIndex, (i) => (pairIndex = i));
+      return;
+    }
+    root.setAttribute("aria-valuemax", count);
+    root.setAttribute("aria-label", "Latency by call");
+    if (mode === "Compare") {
       drawRuns(root, peers, r, selected, (i) => (selected = i));
       return;
     }
@@ -247,7 +265,7 @@ function latencyChart(r, story, peers) {
       )
       .join("");
     let graph = "";
-    if (mode === 0) {
+    if (mode === "Line") {
       graph = `<defs><linearGradient id="fill" x2="0" y2="100%">
          <stop stop-color="var(--blue)" stop-opacity=".26"/><stop offset="1" stop-color="var(--blue)" stop-opacity=".015"/>
         </linearGradient></defs>
@@ -305,10 +323,31 @@ function latencyChart(r, story, peers) {
   }
   const lead = document.querySelector(".lead");
   const comparison = lead.innerHTML;
+  const key = document.querySelector(".plot-key");
+  const singleKey = key.innerHTML;
   resizeChart = paint;
-  bindRows(byId("plot-mode"), (i) => {
-    mode = peers.length > 1 ? i - 1 : i;
-    lead.innerHTML = mode === -1 ? comparison : `<h1>${story.title}</h1><p>${story.text}</p>`;
+  const controls = byId("plot-mode");
+  bindRows(controls, (i) => {
+    mode = controls.children[i].textContent;
+    const baseline = mode === "Line" || mode === "Bars";
+    key.innerHTML =
+      mode === "Saved"
+        ? `<span>${trial.label} faster</span><span>Slower</span>`
+        : mode === "Pairs"
+          ? `<span>Baseline</span><span>${trial.label}</span>`
+          : singleKey;
+    byId("plot-title").textContent =
+      mode === "Pairs"
+        ? "Paired latency"
+        : mode === "Saved"
+          ? "Time saved per pair"
+          : trial && mode === "Compare"
+            ? "Baseline by run"
+            : trial && baseline
+              ? "Baseline latency"
+              : "Latency";
+    if (trial || !baseline) lead.innerHTML = comparison;
+    else lead.innerHTML = `<h1>${story.title}</h1><p>${story.text}</p>`;
     paint();
   });
 }
@@ -364,6 +403,25 @@ function gpuBreakdown(profile, key) {
   byId("gpu-note").textContent = gpuViews[key][1];
   const root = byId("gpu-rows");
   root.classList.toggle("duration-only", !share);
+  if (key === "stages" && profile.cpu_stages?.length) {
+    const stages = new Map(
+      [...profile.cpu_stages, ...profile.stages].map((stage) => [stage.name, stage]),
+    );
+    const timed = Array.from(stages.values()).filter(
+      (stage) => Number.isFinite(stage.cpu_time_us) && Number.isFinite(stage.device_time_us),
+    );
+    if (timed.length) {
+      root.innerHTML =
+        changeTable(
+          per,
+          "Host",
+          "CUDA",
+          timed.map((s) => [s.name, s.cpu_time_us / steps, s.device_time_us / steps, pipelineTime]),
+        ) +
+        '<p class="stage-note">Host time includes waits. Nested stages and GPU activity can overlap.</p>';
+      return;
+    }
+  }
   if (!rows.length) {
     root.textContent = "No durations recorded.";
     return;
@@ -408,27 +466,34 @@ function gpuBreakdown(profile, key) {
   });
 }
 
-function modelTrial(trial, title) {
-  if (!trial) return "";
-  const pair = trial.comparison;
-  const valid =
-    !trial.error &&
-    ["faster", "slower", "inconclusive"].includes(pair?.verdict) &&
-    Number.isFinite(pair.speedup) &&
-    pair.speedup > 0;
-  if (!valid)
-    return `<section><h2>${title}</h2><p class="caution">${esc(trial.error || pair?.reason || "No valid comparison")}</p></section>`;
-  return `<section class="trial">
-    <div><h2>${title} · ${verdict(pair)} · ${scale(pair.speedup)}</h2>
-      <p>Mean latency per model call</p></div>
-    ${bars(pair.baseline?.mean_ms, pair.candidate?.mean_ms)}
-  </section>`;
+function bindProfiles(r, view) {
+  const picker = byId("profile-picker"),
+    controls = byId("gpu-controls");
+  const paint = () => {
+    const key = picker.value;
+    const profile = key === "baseline" ? r.profile : r[key].profile;
+    const selected = controls.querySelector('[aria-pressed="true"]')?.dataset.key;
+    const keys = Object.keys(gpuViews).filter((name) => profile[name]?.length);
+    for (const [i, row] of profile.kernels.entries())
+      row.label = view.labels[key][i] || row.short_name || row.name;
+    controls.innerHTML = keys
+      .map((name) => `<button data-key="${name}">${gpuViews[name][0]}</button>`)
+      .join("");
+    bindRows(controls, (i) => gpuBreakdown(profile, keys[i]));
+    if (selected && keys.includes(selected)) controls.children[keys.indexOf(selected)].click();
+  };
+  picker.onchange = paint;
+  paint();
 }
 
-function showModel(r, index) {
+function showModel(r, index, active) {
   const { latency, profile } = r;
   const story = latencyStory(r);
   const peers = comparableModels(r);
+  const view = modelViews[index];
+  const checked = ["candidate", "compile"].map((key) => pairedTrial(r, view, key)).filter(Boolean);
+  const trial = checked.find((item) => item.key === active) ?? checked[0];
+  const multiple = checked.length > 1;
   const changes = peers.map(latencyStory).filter((s) => s.index != null);
   const compare = peers.length > 1 && changes.length > 0;
   const summary = compare
@@ -440,9 +505,10 @@ function showModel(r, index) {
     (compare && story.index != null
       ? `Median latency rose <b>${fmt(story.ratio)}×</b> at <b>call&nbsp;${story.index + 1}</b>`
       : story.text);
-  profile.kernels.forEach((row, i) => {
-    row.label = modelViews[index].labels[i] || row.short_name || row.name;
-  });
+  const profiles = Object.keys(view.labels).filter(
+    (key) => !multiple || key === "baseline" || key === trial.key,
+  );
+  const labels = { baseline: "Baseline", candidate: "Candidate", compile: "torch.compile" };
   const keys = Object.keys(gpuViews).filter((key) => profile[key]?.length);
   const environment = [
     ["GPU", esc(r.device.name)],
@@ -451,23 +517,67 @@ function showModel(r, index) {
     ["Peak memory", Number.isFinite(r.peak_allocated_mib) && fmt(r.peak_allocated_mib) + " MiB"],
   ].filter(([, value]) => value);
 
+  const switcher = multiple
+    ? `<div id="trial-mode" class="switch" role="group" aria-label="Compare against baseline">
+        ${checked.map((item) => `<button aria-pressed="${trial === item}">${item.label}</button>`).join("")}</div>`
+    : "";
+  const results = (multiple ? [trial.key] : ["candidate", "compile"])
+    .map((key) =>
+      modelTrial(
+        r[key],
+        labels[key],
+        view.trials?.[key],
+        trial?.key === key ? repeatResults(r, trial, peers) : "",
+      ),
+    )
+    .join("");
   byId("dashboard").innerHTML =
-    lead(summary, explanation) +
-    modelTrial(r.candidate, "Candidate model") +
-    modelTrial(r.compile, "torch.compile") +
-    pipelineIdeas(modelViews[index].pipeline, true) +
-    latencyView(r, peers, story) +
+    switcher +
+    (trial ? trialLead(trial) : lead(summary, explanation)) +
+    results +
+    (trial ? "" : pipelineIdeas(view.pipeline, "What to test")) +
+    latencyView(r, peers, story, trial) +
+    (trial ? pipelineIdeas(view.pipeline, "Baseline findings", trial) : "") +
     (!profile.kernels.length
       ? "<p>No CUDA events recorded. Check that the model runs on the GPU and CUPTI is available.</p>"
       : "") +
     (keys.length
       ? `<section class="breakdown">
       <div class="section-head"><h2 id="gpu-title"></h2>
-        <div class="switch" id="gpu-controls">${keys.map((key) => `<button>${gpuViews[key][0]}</button>`).join("")}</div></div>
+        <div class="profile-options"><select id="profile-picker" aria-label="Profile to inspect" ${profiles.length > 1 ? "" : "hidden"}>${profiles.map((key) => `<option value="${key}">${labels[key]}</option>`).join("")}</select>
+        <div class="switch" id="gpu-controls"></div></div></div>
       <div id="gpu-rows"></div>
     </section>`
       : "") +
+    `<details class="model-brief"><summary>Agent brief</summary>
+      <div class="brief-controls">
+        <select aria-label="Advice for" id="advice-variant" ${Object.keys(view.briefs).length < 2 ? "hidden" : ""}>
+           ${Object.keys(view.briefs)
+             .map((key) => `<option value="${key}">${labels[key]}</option>`)
+             .join("")}
+        </select>
+        <button id="advice-copy">Copy text</button>
+      </div>
+      <pre id="advice-text"></pre></details>` +
     detail("Measurement details", `<p id="gpu-note"></p>` + facts(environment));
-  if (latency.samples_ms?.length) latencyChart(r, story, peers);
-  if (keys.length) bindRows(byId("gpu-controls"), (i) => gpuBreakdown(profile, keys[i]));
+  const brief = byId("advice-variant"),
+    advice = byId("advice-text");
+  brief.value = trial?.key ?? Object.keys(view.trials || {})[0] ?? "baseline";
+  brief.onchange = () => {
+    advice.textContent = view.briefs[brief.value];
+  };
+  brief.onchange();
+  bindBriefCopy(byId("advice-copy"), advice);
+  if (multiple) {
+    const selector = "#trial-mode button";
+    document.querySelectorAll(selector).forEach((button, i) => {
+      button.onclick = () => {
+        if (trial === checked[i]) return;
+        showModel(r, index, checked[i].key);
+        document.querySelectorAll(selector)[i].focus({ preventScroll: true });
+      };
+    });
+  }
+  if (latency.samples_ms?.length) latencyChart(r, story, peers, trial);
+  if (keys.length) bindProfiles(r, view);
 }

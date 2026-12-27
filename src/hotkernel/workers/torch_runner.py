@@ -16,7 +16,7 @@ import torch
 from torch.profiler import ProfilerActivity, profile
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     # The GEMM call, its arguments and the fp32 reference its output is checked against.
     Gemm = tuple[Callable[..., torch.Tensor], tuple[torch.Tensor, ...], torch.Tensor | None]
@@ -57,75 +57,186 @@ _FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _STAGE_LIMIT = 10
 _OP_LIMIT = 8
 _ROUNDTRIP = re.compile(r"round[ _-]?trip(?:$|[:/ ._-])", re.IGNORECASE)
+_DOWNLOAD = re.compile(r"(?:download|post[ _-]?process(?:ing)?)(?:$|[:/ ._-])", re.IGNORECASE)
+_MEMORY_EVENT = re.compile(r"\[?(?:CUDA )?(?:memcpy|memset)\b", re.IGNORECASE)
 _HOST_COPY = re.compile(r"\[?(?:CUDA )?memcpy (DtoH|HtoD)\b", re.IGNORECASE)
 
 
-def _copy_pairs(stage: Any) -> list[tuple[float, float]]:  # noqa: ANN401 -- profiler event
-    """Match transfers attached to CPU operations in one invocation of a marked region."""
-    pending: dict[int, float] = {}
-    pairs: list[tuple[float, float]] = []
+def _linked_kernels(event: Any) -> Iterator[Any]:  # noqa: ANN401 -- profiler event
+    """Walk a CPU operation's CUDA launches, leaving nested scalar reads separate."""
+    stack = [event]
+    while stack:
+        current = stack.pop()
+        if current is not event and current.key == "aten::item":
+            continue
+        for kernel in getattr(current, "kernels", ()):
+            if kernel.device >= 0 and 0 < kernel.duration < math.inf:
+                yield kernel
+        stack.extend(reversed(current.cpu_children))
+
+
+def _copy_direction(name: str) -> str | None:
+    match = _HOST_COPY.match(name)
+    if not match:
+        return None
+    return "DtoH" if match[1].lower() == "dtoh" else "HtoD"
+
+
+def _record_copy(totals: dict[str, dict[str, Any]], name: str, calls: int, us: float) -> None:
+    if (direction := _copy_direction(name)) is not None:
+        row = totals.setdefault(direction, {"calls": 0, "device_time_us": 0.0})
+        row["calls"] += calls
+        row["device_time_us"] += us
+
+
+def _append_operation(names: list[str], key: str) -> None:
+    if len(names) >= _OP_LIMIT or not key.startswith("aten::"):
+        return
+    name = key.removeprefix("aten::").partition(".")[0][:48]
+    if name and name not in names:
+        names.append(name)
+
+
+def _outer_calls(stage: Any) -> Iterator[Any]:  # noqa: ANN401 -- profiler event
+    """Keep outer ATen calls in execution order, excluding their implementation details."""
     children = list(reversed(stage.cpu_children))
     while children:
         event = children.pop()
-        if event.is_user_annotation and _ROUNDTRIP.match(event.key):
-            continue
-        children.extend(reversed(event.cpu_children))
-        for kernel in event.kernels:
-            direction = _HOST_COPY.match(kernel.name)
-            if not direction or kernel.duration <= 0 or kernel.device < 0:
-                continue
-            if direction[1].lower() == "dtoh":
-                pending[kernel.device] = kernel.duration
-            elif kernel.device in pending:
-                pairs.append((pending.pop(kernel.device), kernel.duration))
-    return pairs
+        if event.is_user_annotation:
+            if not _ROUNDTRIP.match(event.key) and not _DOWNLOAD.match(event.key):
+                children.extend(reversed(event.cpu_children))
+        else:
+            yield event
 
 
-def _stage_operations(stage: Any, names: list[str]) -> None:  # noqa: ANN401 -- profiler event
-    """Keep outer ATen calls in execution order, excluding their implementation details."""
-    children = list(reversed(stage.cpu_children))
-    while children and len(names) < _OP_LIMIT:
-        event = children.pop()
-        if event.is_user_annotation or not event.key.startswith("aten::"):
-            children.extend(reversed(event.cpu_children))
+def _stage_operations(stage: Any, row: dict[str, Any]) -> None:  # noqa: ANN401 -- profiler event
+    gpu = row["device_time_us"] > 0
+    field = "gpu_operations" if gpu else "operations"
+    names = row.get(field, [])
+    for event in _outer_calls(stage):
+        if len(names) >= _OP_LIMIT:
+            break
+        if gpu and not any(not _MEMORY_EVENT.match(k.name) for k in _linked_kernels(event)):
             continue
-        name = event.key.removeprefix("aten::").partition(".")[0][:48]
-        if name and name not in names:
-            names.append(name)
+        _append_operation(names, event.key)
+    if names:
+        row[field] = names
+
+
+def _roundtrip(stage: Any) -> dict[str, Any] | None:  # noqa: ANN401 -- profiler event
+    """Pair transfers inside one annotation on one device. Tensor identity is unknown."""
+    pending: dict[int, tuple[float, list[str]]] = {}
+    pairs = 0
+    dtoh = htod = 0.0
+    operations: list[str] = []
+    for event in _outer_calls(stage):
+        key = getattr(event, "key", "")
+        if key == "aten::item":
+            continue
+        if len(pending) == 1 and getattr(event, "device_time_total", None) == 0:
+            _, names = next(iter(pending.values()))
+            _append_operation(names, key)
+        for kernel in _linked_kernels(event):
+            direction = _copy_direction(kernel.name)
+            if direction == "DtoH":
+                pending[kernel.device] = kernel.duration, []
+            elif direction == "HtoD" and kernel.device in pending:
+                down, names = pending.pop(kernel.device)
+                pairs += 1
+                dtoh += down
+                htod += kernel.duration
+                for name in names:
+                    _append_operation(operations, "aten::" + name)
+    if not pairs:
+        return None
+    row = {"pairs": pairs, "dtoh_us": dtoh, "htod_us": htod}
+    if operations:
+        row["operations"] = operations
+    return row
+
+
+def _downloads(stage: Any) -> dict[str, Any] | None:  # noqa: ANN401 -- profiler event
+    """Separate output downloads from individual scalar reads and bidirectional regions."""
+    calls = 0
+    total = 0.0
+    for event in _outer_calls(stage):
+        if event.key == "aten::item":
+            continue
+        for kernel in _linked_kernels(event):
+            direction = _copy_direction(kernel.name)
+            if direction == "HtoD":
+                return None
+            if direction == "DtoH":
+                total += kernel.duration
+                calls += 1
+    return {"copies": calls, "dtoh_us": total} if calls else None
+
+
+def _annotation_name(event: Any) -> str | None:  # noqa: ANN401 -- profiler event
+    parent = getattr(event, "cpu_parent", None)
+    while parent is not None:
+        if parent.is_user_annotation:
+            return str(parent.key)
+        parent = parent.cpu_parent
+    return None
+
+
+def _record_stage(
+    groups: dict[str | None, dict[str, Any]],
+    name: str | None,
+    host_us: float,
+    sample: dict[str, Any],
+) -> None:
+    row = groups.setdefault(name, {"name": name, "cpu_time_us": 0.0})
+    row["cpu_time_us"] += host_us
+    for key, value in sample.items():
+        if key == "operations":
+            row.setdefault(key, value)
+        else:
+            row[key] = row.get(key, 0) + value
 
 
 def _pipeline_stages(
     prof: profile, stages: list[dict[str, Any]], top: int
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Attach operations and transfer pairs only to the annotations that contain them."""
+) -> dict[str, list[dict[str, Any]]]:
+    """Collect linked CPU, CUDA and transfer evidence before truncating each ranking."""
     limit = min(top, _STAGE_LIMIT)
-    host = sorted(stages, key=lambda row: -row["cpu_time_us"])[:limit]
-    operations: dict[str, list[str]] = {s["name"]: [] for s in host if s["device_time_us"] == 0}
-    if not operations and not any(_ROUNDTRIP.match(s["name"]) for s in stages):
-        return host, []
-    groups: dict[str, dict[str, Any]] = {}
-    for stage in prof.events():
-        if not stage.is_user_annotation or str(stage.device_type).endswith("CUDA"):
+    host = [dict(s) for s in sorted(stages, key=lambda row: -row["cpu_time_us"])[:limit]]
+    annotated = {s["name"]: s for s in host}
+    groups: dict[str, dict[str | None, dict[str, Any]]] = {
+        "roundtrips": {},
+        "downloads": {},
+        "scalar_reads": {},
+    }
+    for event in prof.events():
+        if str(event.device_type).endswith("CUDA"):
             continue
-        if stage.key in operations:
-            _stage_operations(stage, operations[stage.key])
-        if not _ROUNDTRIP.match(stage.key):
+        if event.key == "aten::item" and not event.is_user_annotation:
+            us = sum(
+                k.duration for k in _linked_kernels(event) if _copy_direction(k.name) == "DtoH"
+            )
+            if us > 0:
+                _record_stage(
+                    groups["scalar_reads"],
+                    _annotation_name(event),
+                    event.cpu_time_total,
+                    {"reads": 1, "dtoh_us": us},
+                )
+        if not event.is_user_annotation:
             continue
-        pairs = _copy_pairs(stage)
-        if not pairs:
-            continue
-        group = groups.setdefault(
-            stage.key,
-            {"name": stage.key, "pairs": 0, "dtoh_us": 0.0, "htod_us": 0.0, "cpu_time_us": 0.0},
-        )
-        group["pairs"] += len(pairs)
-        group["dtoh_us"] += sum(a for a, _ in pairs)
-        group["htod_us"] += sum(b for _, b in pairs)
-        group["cpu_time_us"] += stage.cpu_time_total
-    for i, row in enumerate(host):
-        if names := operations.get(row["name"], []):
-            host[i] = {**row, "operations": names}
-    return host, sorted(groups.values(), key=lambda row: -row["cpu_time_us"])[:limit]
+        if event.key in annotated:
+            _stage_operations(event, annotated[event.key])
+        if _ROUNDTRIP.match(event.key) and (pair := _roundtrip(event)) is not None:
+            _record_stage(groups["roundtrips"], event.key, event.cpu_time_total, pair)
+        elif _DOWNLOAD.match(event.key) and (copies := _downloads(event)) is not None:
+            _record_stage(groups["downloads"], event.key, event.cpu_time_total, copies)
+    return {
+        "cpu_stages": host,
+        **{
+            key: sorted(rows.values(), key=lambda row: -row["cpu_time_us"])[:limit]
+            for key, rows in groups.items()
+        },
+    }
 
 
 def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler row
@@ -140,6 +251,7 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
             call()
         torch.cuda.synchronize()
     kernels, ops, cpu, stages = [], [], [], []
+    host_copies: dict[str, dict[str, Any]] = {}
     aten_ops = set()
     flops = 0
     for event in prof.key_averages(group_by_input_shape=steps is not None):
@@ -157,6 +269,8 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
         if str(event.device_type).endswith("CUDA"):
             if us > 0 and not is_annotation:
                 kernels.append(row)
+                if model:
+                    _record_copy(host_copies, event.key, int(event.count), us)
             continue
         if event.key.startswith(_RUNTIME_ROWS):
             continue
@@ -195,12 +309,11 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
         _add_new_targets(prof, ops[:top])
         cpu.sort(key=lambda row: -row["self_cpu_time_us"])
         stages.sort(key=lambda row: -row["device_time_us"])
-        host_stages, roundtrips = _pipeline_stages(prof, stages, top)
         result.update(
             cpu_ops=cpu[:top],
             stages=stages[:top],
-            cpu_stages=host_stages,
-            roundtrips=roundtrips,
+            host_copies=host_copies,
+            **_pipeline_stages(prof, stages, top),
             aten_ops=sorted(aten_ops),
             stages_note="User annotations include child operations and may overlap.",
             estimated_flops_per_call=int(flops / (steps or 1)),
@@ -337,6 +450,16 @@ def _elapsed_ms(call: Callable[[], object]) -> float:
     return (time.perf_counter() - start) * 1000
 
 
+def _require_output_match(result: object) -> None:
+    """Support assertion-style checks and explicit booleans without coercing tensors."""
+    if result is False:
+        msg = "assert_output returned False. The candidate failed the output check."
+        raise AssertionError(msg)
+    if result is not None and result is not True:
+        msg = "assert_output must raise on mismatch and return None, or return a Python bool."
+        raise TypeError(msg)
+
+
 def _compare(  # noqa: PLR0913, PLR0917 -- the two workloads, the check and the report sizes
     call: Callable[[], object],
     make_candidate: Callable[[], Callable[[], object]],
@@ -355,7 +478,7 @@ def _compare(  # noqa: PLR0913, PLR0917 -- the two workloads, the check and the 
         actual = candidate()
         torch.cuda.synchronize(device)
         trial["setup_s"] = round(time.perf_counter() - start, 4)
-        check_output(actual, expected)
+        _require_output_match(check_output(actual, expected))
         del expected, actual
         trial["correct"] = True
         _warm(candidate)

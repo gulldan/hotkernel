@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from hotkernel.models.pipeline import pipeline_checks
+from hotkernel.models.review import model_review
 
 _TRANSFER = re.compile(r"\[?(?:CUDA )?(memcpy|memset)\b", re.IGNORECASE)
 
@@ -47,8 +47,7 @@ def _evidence(trace: dict[str, Any], steps: int, first: dict[str, Any]) -> list[
 def diagnose_model(report: dict[str, Any]) -> dict[str, Any]:
     """Keep annotated CPU experiments separate from the model's largest CUDA event."""
     diagnosis = _cuda_diagnosis(report)
-    if checks := pipeline_checks(report["profile"]):
-        diagnosis["pipeline"] = checks
+    diagnosis.update(model_review(report))
     return diagnosis
 
 
@@ -62,7 +61,7 @@ def _cuda_diagnosis(report: dict[str, Any]) -> dict[str, Any]:
     if steps:
         scope += f", {steps} profiled calls"
         evidence = _evidence(trace, steps, first)
-    if not first.get("device_time_us"):
+    if not first.get("device_time_us") or not (first.get("name") or first.get("short_name")):
         return {
             "kind": "unknown",
             "status": "unavailable",
@@ -81,7 +80,7 @@ def _cuda_diagnosis(report: dict[str, Any]) -> dict[str, Any]:
             "next_tool": "analyze_model",
         }
 
-    name = first.get("short_name") or first["name"]
+    name = first.get("short_name") or first.get("name") or "Unnamed CUDA event"
     share = f" ({first['pct']:g}% of summed CUDA time)" if "pct" in first else ""
     limitations.append(
         "CUDA events may overlap. Their shares cannot predict a change in model latency."
@@ -96,7 +95,7 @@ def _cuda_diagnosis(report: dict[str, Any]) -> dict[str, Any]:
             f"memory traffic and {compute:g} ms for computation considered separately."
         )
         limitations.append("These estimates cannot identify what limits an individual CUDA event.")
-    if transfer := _TRANSFER.match(first["name"]):
+    if transfer := _TRANSFER.match(str(first.get("name") or name)):
         kind = "cuda_copy" if transfer[1].lower() == "memcpy" else "cuda_memset"
         next_step = (
             f"Use Nsight Systems (nsys) on the warmed model to check whether {name} overlaps work "

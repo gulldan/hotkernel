@@ -22,6 +22,7 @@ The last command combines the model with the [CPU search below](#search-cpu-sett
 ```sh
 .venv/bin/hotkernel --offline analyze examples/swiglu_model.py --html results/model.html > model.json
 .venv/bin/hotkernel --offline explain model.json
+.venv/bin/hotkernel --offline suggest model.json --summary
 .venv/bin/hotkernel --offline report model.json results/energy/search.json --output results/overview.html
 ```
 
@@ -177,6 +178,39 @@ In your model, wrap CPU input preparation in `with torch.profiler.record_functio
 and CPU output processing in a separate `"postprocess"` block. Use `"roundtrip"` around an
 intermediate GPU → CPU → GPU transfer, including both copies. Check `diagnosis.pipeline`,
 output agreement and paired end-to-end timing.
+
+**Choose the next experiment.** `suggest` reads a saved GPU profile without running the workload.
+In MCP, use `suggest_optimizations(result_file="model.json", variant="auto", limit=3)`.
+`--variant auto` prefers a checked `candidate`, then `compile`, then `baseline`.
+Select any of these explicitly. `--limit` accepts 1–5 actions (default 3).
+
+```sh
+hotkernel --offline analyze examples/batched_output.py --json > results/labels.json
+hotkernel --offline suggest results/labels.json --variant baseline --limit 1 --summary
+```
+
+The [example](examples/batched_output.py) compares 64 individual `.item()` reads with one
+download. HotKernel counts scalar reads linked to GPU copies. A `roundtrip` requires a
+download followed by an upload on the same GPU in one marked call. Check whether they
+share data. A unique literal stage label can point to the file and line of its annotation.
+
+`diagnosis.pipeline` proposes experiments. `diagnosis.trials` reports checked comparisons.
+The whole-model verdict uses **mean** call times and a noise threshold. For 6–1,000 pairs,
+`median_saved_ci95_ms` gives a 95% interval for the **median** paired difference in milliseconds
+(baseline minus variant). Positive differences mean time saved.
+
+In the offline report, **Pairs** shows both timings. **Saved** plots their difference.
+Use the arrow keys to inspect a pair. If the workload supplies `prepare_candidate()` and
+you pass `--try-compile`, switch between **Candidate** and **torch.compile**. Each has its
+own baseline. **Agent brief** copies the same advice as `suggest` for the selected profile.
+
+An `assert_output(actual, expected)` hook can raise on mismatch and return `None` on success,
+or return a Python boolean. A false or ambiguous result stops that comparison before timing.
+
+For Systems traces, `exposed_us` excludes kernels. The directional what-if calculation uses
+`exclusive_us`, which also excludes other transfers and memory fills. For a fused epilogue,
+`epilogue_us` counts only the operations after the matched matmul or convolution. A small
+fraction can make replacing a tuned matmul a poor trade. Time the entire step to decide.
 
 **Test CUDA Graph replay.** On a GPU host, set `HOTKERNEL_PYTHON` to a CUDA-enabled
 PyTorch interpreter. Collect timings outside the profiler and open the local report.
@@ -428,6 +462,7 @@ On a shared GPU, point `HOTKERNEL_LOCK` at a common lock file for all participat
 | `search_cpu(plan_file, out_dir)` | `cpu-search` | Explore a trusted plan, confirm one configuration and save JSON and HTML. |
 | `report_cpu(results, output)` | `cpu-report` | Render one or more `search.json` paths as an offline HTML report. |
 | `explain_result(result_file)` | `explain` | Summarize a saved CPU, model or Nsight result. |
+| `suggest_optimizations` | `suggest` | Rank experiments from a saved model or Nsight profile. |
 | `report_results(results, output)` | `report` | Combine CPU, model and Nsight results in an offline HTML report. |
 | `inspect_nsight` | `nsight` | Inspect recorded launches, select a time window or compare matching kernel groups. |
 | `analyze_model` | `analyze` | Time a model, rank operations and compare variants. |

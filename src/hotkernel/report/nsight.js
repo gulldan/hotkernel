@@ -71,17 +71,7 @@ function nsAgent(brief) {
     e.currentTarget.setAttribute("aria-expanded", open);
     e.currentTarget.textContent = open ? "View charts" : "Agent brief";
   };
-  byId("ns-copy").onclick = async (e) => {
-    const button = e.currentTarget;
-    try {
-      await navigator.clipboard.writeText(text);
-      button.textContent = "Copied";
-    } catch {
-      getSelection().selectAllChildren(byId("ns-text"));
-      button.textContent = "Text selected";
-    }
-    setTimeout(() => (button.textContent = "Copy text"), 1600);
-  };
+  bindBriefCopy(byId("ns-copy"), byId("ns-text"));
   byId("ns-save").onclick = () => saveJson(json, "nsight-brief.json");
 }
 
@@ -512,12 +502,28 @@ function nsDiff(c) {
     `<span class="${row.before_calls !== row.after_calls || row.delta_us === 0 ? "" : row.delta_us > 0 ? "caution" : "positive"}">${row.delta_us > 0 ? "+" : row.delta_us < 0 ? "−" : ""}${nsTime(Math.abs(row.delta_us))}</span>`,
     row.change_pct == null ? "—" : fmt(row.change_pct) + "%",
   ]);
+  const changes = (c.transfers || []).flatMap(({ direction, before, after }) => {
+    const rows = [[direction, before.bytes, after.bytes, pipelineBytes]];
+    if (before.events !== after.events)
+      rows.push([
+        direction === "GPU → CPU" ? "Downloads" : "Uploads",
+        before.events,
+        after.events,
+        pipelineCount,
+      ]);
+    return rows;
+  });
+  const copyTable = changes.length ? changeTable("Transfers", "Before", "After", changes) : "";
   const list = rows.length
     ? table(["Kernel", "Launches", "Before", "After", "Change", "Delta"], rows)
     : "";
   return detail(
     heading,
-    compareWindows(c.windows) + note + warning + `<div class="ns-comparison">${list}</div>`,
+    compareWindows(c.windows) +
+      copyTable +
+      note +
+      warning +
+      `<div class="ns-comparison">${list}</div>`,
   );
 }
 

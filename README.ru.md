@@ -23,6 +23,7 @@
 ```sh
 .venv/bin/hotkernel --offline analyze examples/swiglu_model.py --html results/model.html > model.json
 .venv/bin/hotkernel --offline explain model.json
+.venv/bin/hotkernel --offline suggest model.json --summary
 .venv/bin/hotkernel --offline report model.json results/energy/search.json --output results/overview.html
 ```
 
@@ -161,6 +162,43 @@ hotkernel --offline report results/pipeline.json --output results/pipeline.html
 а обработку результата на CPU в отдельный блок `"postprocess"`. Меткой `"roundtrip"` охватите
 обе пересылки промежуточного результата GPU → CPU → GPU. Проверьте подсказки в `diagnosis.pipeline`,
 совпадение результатов и парные замеры полного вызова.
+
+**Выбор эксперимента.** Команда `suggest` читает сохранённый профиль GPU без запуска программы.
+В MCP вызовите `suggest_optimizations(result_file="model.json", variant="auto", limit=3)`.
+`--variant auto` выбирает первый доступный проверенный вариант в порядке `candidate`,
+`compile`, `baseline`. Вариант можно указать явно. Флаг `--limit` задаёт от 1 до 5 советов,
+по умолчанию 3.
+
+```sh
+hotkernel --offline analyze examples/batched_output.py --json > results/labels.json
+hotkernel --offline suggest results/labels.json --variant baseline --limit 1 --summary
+```
+
+[Пример](examples/batched_output.py) сравнивает 64 чтения через `.item()` с одной выгрузкой.
+HotKernel учитывает чтения, связанные с копированием с GPU. Для `roundtrip` нужны выгрузка
+и последующая загрузка на тот же GPU в одном размеченном вызове. Проверьте, связаны ли
+данные. Если строковая метка уникальна, подсказка может указать её файл и номер строки.
+
+`diagnosis.pipeline` содержит гипотезы, а `diagnosis.trials` — результаты проверенных
+сравнений. Итог для всей модели зависит от **среднего** времени вызова и порога шума.
+При 6–1000 парах `median_saved_ci95_ms` даёт 95%-й доверительный интервал для **медианы**
+парных разностей в мс (исходное время минус время варианта). Положительная разность
+означает экономию времени.
+
+В отчёте **Pairs** показывает оба замера, **Saved** — разность внутри пары.
+Стрелками можно выбрать пару. Если есть `prepare_candidate()` и задан `--try-compile`,
+переключайтесь между **Candidate** и **torch.compile**. У каждой серии свой исходный
+замер. В **Agent brief** можно скопировать те же рекомендации, что выдаёт `suggest`.
+
+В `assert_output(actual, expected)` при несовпадении выбросьте исключение, а при успехе
+верните `None`. Можно также вернуть обычное логическое значение Python. При `False`
+или неоднозначном ответе сравнение остановится до замеров.
+
+В Systems поле `exposed_us` исключает работу ядер. Для расчёта возможной экономии
+по направлению используется `exclusive_us`, где также исключены другие передачи
+и заполнение памяти. В цепочке ядер `epilogue_us` учитывает только операции после
+матричного умножения или свёртки. Если их доля мала, замена быстрого умножения
+может замедлить модель. Проверьте время всего шага.
 
 **Проверка CUDA Graphs.** На GPU-машине укажите в `HOTKERNEL_PYTHON` путь к Python
 с PyTorch и CUDA. Без профилировщика запустите
@@ -379,6 +417,7 @@ claude plugin install hotkernel --marketplace gulldan/hotkernel --config hotkern
 | `search_cpu(plan_file, out_dir)` | `cpu-search` | Подбор настроек по доверенному плану, проверка финалиста, JSON и HTML. |
 | `report_cpu(results, output)` | `cpu-report` | Объединение одного или нескольких файлов `search.json` в автономный HTML. |
 | `explain_result(result_file)` | `explain` | Разбор сохранённого результата CPU, модели или Nsight. |
+| `suggest_optimizations` | `suggest` | Выбор экспериментов по сохранённому профилю модели или Nsight. |
 | `report_results(results, output)` | `report` | Объединение замеров CPU, модели и Nsight в автономный HTML. |
 | `inspect_nsight` | `nsight` | Поиск ядер, просмотр временной шкалы и сравнение профилей. |
 | `analyze_model` | `analyze` | Замер времени модели, поиск дорогих операций и сравнение вариантов. |

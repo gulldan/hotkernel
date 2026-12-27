@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from hotkernel.models.pipeline import pipeline_checks
+from hotkernel.models.diagnosis import diagnose_model
 from hotkernel.profiling import insights
 from hotkernel.profiling.benchmark import summarize_graph
 from hotkernel.profiling.labels import kernel_label
@@ -22,6 +22,7 @@ from hotkernel.results import (
     normalize,
     read_json,
 )
+from hotkernel.suggestions import rank_optimizations
 
 Result = dict[str, Any]
 _ASSETS = Path(__file__).parent
@@ -88,6 +89,30 @@ def _font_css() -> str:
     return "\n".join(faces)
 
 
+def _model_view(run: Result) -> Result:
+    diagnosis = diagnose_model(run)
+    review = {k: diagnosis[k] for k in ("pipeline", "recommendation", "trials") if k in diagnosis}
+    source = {**run, "source": "analyze_model", "diagnosis": diagnosis}
+    briefs = {
+        key: rank_optimizations(source, key)["summary"]
+        for key in ("baseline", "candidate", "compile")
+        if key == "baseline" or key in review.get("trials", {})
+    }
+    profiles = {"baseline": run["profile"]}
+    for key in review.get("trials", {}):
+        profile = run[key]["profile"]
+        if _rows(profile.get("kernels")):
+            profiles[key] = profile
+    labels = {
+        key: [
+            kernel_label(str(row.get("name") or row.get("short_name") or ""), compact=True)
+            for row in profile["kernels"]
+        ]
+        for key, profile in profiles.items()
+    }
+    return {**review, "labels": labels, "briefs": briefs}
+
+
 def _page(runs: list[Result], kinds: list[str]) -> str:
     styles = [_ASSETS / "report.css"]
     scripts = [_ASSETS / "format.js"]
@@ -107,7 +132,8 @@ def _page(runs: list[Result], kinds: list[str]) -> str:
         styles.append(_ASSETS.parent / "cpu/report.css")
     if "model" in kinds:
         scripts.append(_ASSETS.parent / "models/report.js")
-        styles.append(_ASSETS.parent / "models/report.css")
+        styles.extend([_ASSETS.parent / "models/report.css", _ASSETS.parent / "models/trials.css"])
+        scripts.append(_ASSETS.parent / "models/trials.js")
     if {"profile", "verify"}.intersection(kinds):
         scripts.append(_ASSETS.parent / "cpu/comparison.js")
         styles.append(_ASSETS.parent / "cpu/comparison.css")
@@ -120,15 +146,7 @@ def _page(runs: list[Result], kinds: list[str]) -> str:
     template = template.replace("__HOTKERNEL_KINDS__", json.dumps(kinds))
     if "model" in kinds:
         models = [
-            {
-                "labels": [
-                    kernel_label(str(row.get("name")), compact=True)
-                    for row in run["profile"]["kernels"]
-                ],
-                "pipeline": pipeline_checks(run["profile"]),
-            }
-            if kind == "model"
-            else None
+            _model_view(run) if kind == "model" else None
             for run, kind in zip(runs, kinds, strict=True)
         ]
         metadata = json.dumps(models, allow_nan=False).replace("<", "\\u003c")

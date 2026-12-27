@@ -6,6 +6,7 @@ from typing import Any
 
 from hotkernel.diagnosis import diagnosis_lines
 from hotkernel.models.diagnosis import diagnose_model
+from hotkernel.models.review import trial_error
 
 
 def _rate_lines(roofline: dict[str, Any]) -> list[str]:
@@ -93,8 +94,8 @@ def render_summary(report: dict[str, Any]) -> str:
     for key, label in (("candidate", "prepare_candidate()"), ("compile", "torch.compile")):
         if trial := report.get(key):
             lines.append("")
-            if "error" in trial:
-                lines.append(f"{label}  {trial['error']}")
+            if (error := trial_error(trial)) is not None:
+                lines.append(f"{label}  {error}")
             else:
                 pair = trial["comparison"]
                 lines.append(

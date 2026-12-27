@@ -7,7 +7,7 @@ import sqlite3
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import accumulate
 from pathlib import Path
@@ -18,6 +18,7 @@ from typing_extensions import override
 from hotkernel.profiling.host import Activity, Gaps
 from hotkernel.profiling.labels import short_kernel_name
 from hotkernel.profiling.patterns import Coverage, Patterns
+from hotkernel.profiling.transfer_advice import DOWNLOADS, UPLOADS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -39,6 +40,8 @@ _OPTIONAL = (
     "correlationId",
     "graphId",
     "graphNodeId",
+    "srcKind",
+    "dstKind",
     "demangledName",
     "name",
     "mangledName",
@@ -97,6 +100,63 @@ class _Copies:
             self.size = None
         elif self.size is not None:
             self.size += size
+
+
+@dataclass
+class _Direction:
+    with_kernels: Coverage
+    other_work: Coverage
+    active: Coverage = field(default_factory=Coverage)
+    pageable: int = 0
+    pinned: int = 0
+
+    def summary(self, kernels: Coverage, busy: int) -> Result:
+        return {
+            "active_us": self.active.total / 1000,
+            "exclusive_us": (busy - self.other_work.total) / 1000,
+            "exposed_us": (self.with_kernels.total - kernels.total) / 1000,
+            "pageable_events": self.pageable,
+            "pinned_events": self.pinned,
+        }
+
+
+def _enum_labels(db: sqlite3.Connection, table: str) -> dict[int, str]:
+    fields = {r[0] for r in db.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+    if not {"id", "label"} <= fields:
+        return {}
+    return dict(
+        db.execute(
+            f"SELECT id, label FROM {table} WHERE typeof(label) = 'text'"  # noqa: S608
+        )
+    )
+
+
+@dataclass
+class _TransferWindow:
+    labels: dict[int, str]
+    memory: dict[int, str]
+    directions: dict[str, _Direction] = field(default_factory=dict)
+
+    def copy(
+        self,
+        direction: str,
+        interval: tuple[int, int],
+        endpoints: tuple[int | None, int | None],
+        kernels: Coverage,
+        busy: Coverage,
+    ) -> None:
+        if direction not in (*UPLOADS, *DOWNLOADS):
+            return
+        if direction not in self.directions:
+            # Include kernels that started before the first copy, even if still active.
+            self.directions[direction] = _Direction(replace(kernels), replace(busy))
+        group = self.directions[direction]
+        group.active.add(*interval)
+        group.with_kernels.add(*interval)
+        host = endpoints[0] if direction in UPLOADS else endpoints[1]
+        kind = self.memory.get(host) if host is not None else None
+        group.pageable += kind == "Pageable"
+        group.pinned += kind == "Pinned"
 
 
 def _kernel_stats(name: str, counts: Counter[int]) -> Result:
@@ -177,7 +237,10 @@ class _Window:
     offset: int
 
     def collect(
-        self, cursor: sqlite3.Cursor, lookup: Callable[[int], str | None], labels: dict[int, str]
+        self,
+        cursor: sqlite3.Cursor,
+        lookup: Callable[[int], str | None],
+        transfers: _TransferWindow,
     ) -> Result:
         totals = defaultdict(Coverage)
         active = Coverage(last=self.start)
@@ -201,6 +264,8 @@ class _Window:
             correlation,
             graph,
             node,
+            src_kind,
+            dst_kind,
             *ids,
         ) in cursor:
             if not all(isinstance(v, int | None) for v in (stream, op, pid, context)):
@@ -216,11 +281,17 @@ class _Window:
                 name = _kernel_name(ids, lookup)
                 durations[name][end - start] += 1
                 coverage[name].add(start, end)
+                for direction in transfers.directions.values():
+                    direction.with_kernels.add(start, end)
             elif kind == "copy":
-                name = labels.get(op) or "Memcpy"
+                name = transfers.labels.get(op) or "Memcpy"
                 copies[op].add(end - start, size if finish - begin == end - start else None)
+                transfers.copy(name, (start, end), (src_kind, dst_kind), totals["kernel"], active)
             else:
                 name = "Memset"
+            for route, timing in transfers.directions.items():
+                if kind != "copy" or name != route:
+                    timing.other_work.add(start, end)
             patterns.add(
                 start,
                 end,
@@ -271,11 +342,15 @@ class _Window:
                 ),
             },
             "memory_transfers": {
+                "timings": {
+                    route: timing.summary(totals["kernel"], busy)
+                    for route, timing in transfers.directions.items()
+                },
                 "copies": [
                     {
                         "device_id": self.device,
                         "kind": op,
-                        "direction": labels.get(op),
+                        "direction": transfers.labels.get(op),
                         "events": group.count,
                         "bytes": group.size,
                         "sum_duration_ms": group.duration / 1e6,
@@ -300,7 +375,9 @@ def read_timeline(  # noqa: PLR0913, PLR0917
     [start_us, end_us) defaults to the full span and stops at the last event. Durations
     are clipped to the window. Each kernel's active_us counts concurrent launches of
     that name once. Different names may overlap. Copy groups have null bytes if a copy
-    is clipped or lacks a byte count. Offset (zero-based) and limit (1..100000) affect displayed
+    is clipped or lacks a byte count. Each direction's exposed_us counts only copy activity
+    outside all kernels. exclusive_us also excludes other transfers and memsets.
+    Offset and limit affect displayed
     events only. Follow timeline.next_offset until it is null.
     """
     try:
@@ -339,14 +416,9 @@ def read_timeline(  # noqa: PLR0913, PLR0917
                     "error": "The window must have positive duration within the recording",
                     "source": sqlite_file,
                 }
-            labels = (
-                dict(
-                    db.execute(
-                        "SELECT id, label FROM ENUM_CUDA_MEMCPY_OPER WHERE typeof(label) = 'text'"
-                    )
-                )
-                if "ENUM_CUDA_MEMCPY_OPER" in tables
-                else {}
+            transfers = _TransferWindow(
+                _enum_labels(db, "ENUM_CUDA_MEMCPY_OPER"),
+                _enum_labels(db, "ENUM_CUDA_MEM_KIND"),
             )
             rows = db.execute(
                 f"SELECT * FROM ({activity}) "  # noqa: S608 -- fixed projections
@@ -356,7 +428,7 @@ def read_timeline(  # noqa: PLR0913, PLR0917
                 {"device": device, "start": origin + start, "end": origin + end},
             )
             window = _Window(device, origin, start, end, limit, offset)
-            result = window.collect(rows, _name_lookup(db, tables), labels)
+            result = window.collect(rows, _name_lookup(db, tables), transfers)
     except (OSError, RuntimeError, sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
         return {"error": str(exc), "source": sqlite_file}
     result["memory_transfers"]["sqlite_file"] = str(path)

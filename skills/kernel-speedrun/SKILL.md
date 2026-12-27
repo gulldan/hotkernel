@@ -94,6 +94,28 @@ For the CUDA classifier example, run `mkdir -p results`, then
 Check `diagnosis.pipeline`, output agreement and paired call latency. In a model, use
 `torch.profiler.record_function` with `"preprocess"` and `"postprocess"` for CPU stages.
 Use one `"roundtrip"` block around both copies of an intermediate GPU → CPU → GPU transfer.
+Require a linked download and a later upload on the same GPU in one marked call.
+Verify the data flow before recommending a rewrite. Count `.item()` reads only when
+linked to GPU downloads. `examples/batched_output.py` compares 64 such reads with one
+download and checks every label in order.
+
+For a saved model or Nsight profile use `hotkernel --offline suggest model.json --summary`
+or `suggest_optimizations(result_file="model.json", variant="auto", limit=3)`.
+`--variant auto` prefers a checked `candidate`, then `compile`, then `baseline`.
+Use `--variant baseline` to revisit the original stages. Set `--limit` to 1–5 (default 3).
+Use `location` to find a unique literal stage annotation in the original script.
+Keep `diagnosis.pipeline` proposals separate from checked `diagnosis.trials` results.
+The whole-model verdict compares means against a noise threshold. With 6–1,000 pairs,
+`median_saved_ci95_ms` gives the 95% interval for the median paired difference
+(baseline minus variant, in milliseconds). Keep an inconclusive verdict even if the median is positive.
+
+Use **Pairs** and **Saved** in the offline report to inspect individual measurements.
+For a manual candidate and torch.compile, compare each with its own interleaved baseline.
+Use the matching **Agent brief** for the next check. A model's `model_copy` describes the
+whole call. It cannot attribute all transfers to a single stage. In Systems, `exclusive_us`
+excludes kernels, other directions and fills. Treat `epilogue_us` as measured time in the
+matched tail of the chain. A replacement can also change the cost of the producer.
+Include CPU staging when testing a pinned buffer.
 
 To test the CUDA Graph example on a GPU, run
 `"$HOTKERNEL_PYTHON" examples/launch_overhead.py --mode compare` without profiling.

@@ -1,20 +1,21 @@
 const nsText = (value) =>
   esc(value)
-    .replace(/(\d) (µs|ms|×|GB|MB)\b/g, "$1&nbsp;$2")
+    .replace(/(\d) (µs|ms|×|GB|MB|MiB|KiB|GiB|B)\b/g, "$1&nbsp;$2")
     .replace(/Matmul (\d+×\d+)/g, "Matmul&nbsp;$1");
 
 function nsExperiments(r) {
   const [first, ...others] = r.brief.opportunities;
-  const rest = others.filter((item) => item.view !== "pipeline");
+  const pipeline = r.brief.diagnosis.pipeline || [];
+  const rest = others.filter((item) => !pipeline.some((tip) => tip.evidence === item.evidence));
   if (!first) return "";
-  const showChange = ["copy", "kernel", "outlier", "compute", "memory", "measure"].includes(
-    first.kind,
-  );
+  const showChange =
+    !first.measurements?.direction &&
+    ["copy", "kernel", "outlier", "compute", "memory", "measure"].includes(first.kind);
   function plan(item) {
     const slider =
       item.target_us > 0 && r.timeline?.duration_us
         ? `
-      <div class="ns-model">
+      <div class="ns-model" data-target-us="${item.target_us}">
         <label>What if <b>${esc(item.target)}</b> shrank by <output></output>?
           <input aria-label="Hypothetical reduction in ${esc(item.target)}" type="range" min="0" max="100" value="50">
         </label>
@@ -24,9 +25,7 @@ function nsExperiments(r) {
     const action = item === first && showChange ? "" : nsText(item.change) + " ";
     return `<p>${action}${nsText(item.verify)}</p>${slider}`;
   }
-  const ideas = (r.brief.diagnosis.pipeline || []).filter(
-    (item) => item.evidence !== first.evidence,
-  );
+  const ideas = pipeline.filter((item) => item.evidence !== first.evidence);
   return (
     `<details class="ns-plan">
     <summary><span><strong>${nsText(first.title)}</strong>${nsText(showChange ? first.change : first.evidence)}</span>
@@ -38,13 +37,12 @@ function nsExperiments(r) {
 
 function bindScenarios(r) {
   const windowUs = r.timeline?.duration_us;
-  const models = r.brief.opportunities.filter((item) => item.target_us > 0);
   byId("ns-charts")
     .querySelectorAll(".ns-model")
-    .forEach((el, i) => {
+    .forEach((el) => {
       const slider = el.querySelector("input");
       slider.oninput = () => {
-        const saved = (models[i].target_us * Number(slider.value)) / 100;
+        const saved = (Number(el.dataset.targetUs) * Number(slider.value)) / 100;
         el.querySelector("output").value = slider.value + "%";
         el.querySelector("strong").textContent =
           `${nsTime(windowUs - saved)} window · ${fmt((saved * 100) / windowUs)}% shorter`;

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import os
 import shutil
 import statistics
@@ -12,27 +11,13 @@ from tempfile import TemporaryFile
 from typing import Any
 
 from hotkernel.cpu.host import THREADS, cpu_env, cpu_info, prepare
+from hotkernel.measurement.verdict import MAX_INTERVAL_PAIRS as _MAX_PAIRS
+from hotkernel.measurement.verdict import MIN_INTERVAL_PAIRS as _MIN_PAIRS
+from hotkernel.measurement.verdict import median_interval as _interval
 from hotkernel.measurement.verdict import stats
 from hotkernel.runtime import process
 
-_MIN_PAIRS = 6
-_MAX_PAIRS = 1000
 _MARGIN = 1.01
-
-
-def _interval(ratios: list[float]) -> tuple[float, float]:
-    """Two-sided distribution-free 95% CI for the median from the binomial tails."""
-    ordered = sorted(ratios)
-    n = len(ordered)
-    tails = 0
-    # Reject the next narrower interval if its two tails exceed 5% in total.
-    trim = 0
-    for rank in range(n // 2):
-        tails += math.comb(n, rank)
-        if tails * 40 > 2**n:
-            break
-        trim = rank
-    return ordered[trim], ordered[-trim - 1]
 
 
 def _summary(samples: list[float]) -> dict[str, Any]:

@@ -312,6 +312,41 @@ def test_analyze_model_resolves_gb10_peaks(monkeypatch: pytest.MonkeyPatch, gb10
     )
 
 
+@pytest.mark.parametrize("result", [False, 0, 1, [False], "ok"])
+def test_failed_or_ambiguous_output_check_stops_before_timing(
+    worker: Any,  # noqa: ANN401 -- the worker module
+    result: object,
+) -> None:
+    def check(actual: int, expected: int) -> object:
+        assert (actual, expected) == (2, 1)
+        return result
+
+    trial = worker._compare(lambda: 1, lambda: lambda: 2, check, 2, 1, 0)
+    assert "assert_output" in trial["error"]
+    assert ("returned False" in trial["error"]) is (result is False)
+    assert "correct" not in trial
+    assert "candidate_ms" not in trial
+    worker.torch.cuda.reset_peak_memory_stats.assert_not_called()
+
+
+@pytest.mark.parametrize("result", [None, True])
+def test_successful_assertion_or_boolean_check_allows_timing(
+    worker: Any,  # noqa: ANN401 -- the worker module
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    result: bool | None,
+) -> None:
+    def check(actual: int, expected: int) -> bool | None:
+        assert actual == expected
+        return result
+
+    worker.torch.cuda.max_memory_allocated.return_value = 0
+    monkeypatch.setattr(worker, "_collect_trace", lambda *_args, **_kwargs: {})
+    trial = worker._compare(lambda: 1, lambda: lambda: 1, check, 2, 1, 0)
+    assert trial["correct"] is True
+    assert len(trial["baseline_ms"]) == len(trial["candidate_ms"]) == 2
+
+
 def test_hot_ops_get_new_target_arguments_only_when_shapes_suffice() -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

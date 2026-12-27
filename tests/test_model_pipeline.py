@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import math
 import runpy
 import sys
@@ -93,6 +94,7 @@ def _annotation(name: str, cpu: float, cuda: float = 0) -> SimpleNamespace:
         cpu_time_total=cpu,
         self_cpu_time_total=0,
         device_time_total=cuda,
+        flops=0,
         input_shapes=[],
         count=1,
         cpu_children=[],
@@ -101,7 +103,9 @@ def _annotation(name: str, cpu: float, cuda: float = 0) -> SimpleNamespace:
 
 def _copy(name: str, device: int = 0) -> SimpleNamespace:
     kernel = SimpleNamespace(name=name, duration=8.0, device=device)
-    return SimpleNamespace(is_user_annotation=False, cpu_children=[], kernels=[kernel])
+    return SimpleNamespace(
+        key="aten::copy_", is_user_annotation=False, cpu_children=[], kernels=[kernel]
+    )
 
 
 def _worker_trace(
@@ -190,3 +194,152 @@ def test_worker_pairs_transfers_only_in_one_marked_call_on_one_device(
     assert trace["roundtrips"] == [
         {"name": "roundtrip", "pairs": 1, "dtoh_us": 8, "htod_us": 8, "cpu_time_us": 30}
     ]
+
+
+@pytest.mark.parametrize(
+    ("stage", "operations", "title"),
+    [
+        ("preprocess: images", ["upsample_bilinear2d"], "resizing"),
+        ("preprocess", ["_upsample_bicubic2d_aa"], "resizing"),
+        ("preprocess", ["permute", "contiguous"], "layout"),
+        ("postprocess", ["masked_select"], "Filter"),
+    ],
+)
+def test_cpu_experiments_use_measured_operations(
+    stage: str, operations: list[str], title: str
+) -> None:
+    row = {**_stage(stage, 50), "operations": operations}
+    trace = {"cpu_stages": [row], "profiled_calls": 2}
+    (tip,) = pipeline_checks(trace)
+    assert tip["measurements"] == {"stage": stage, "cpu_us_per_call": 25}
+    assert title in tip["title"]
+    row["gpu_operations"] = operations
+    assert not pipeline_checks(trace)
+
+
+def test_gpu_operations_exclude_copies_and_host_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    stage = _annotation("classify on GPU", 80, 41)
+    kernel = _copy("void reduce_kernel(float*)")
+    stage.cpu_children = [
+        _aten("to", _copy("Memcpy HtoD")),
+        _aten("sub_"),
+        _aten("argmax", kernel),
+        _copy("[CUDA memset]"),
+    ]
+    trace = _worker_trace(monkeypatch, [stage], 1)
+    assert trace["cpu_stages"][0]["gpu_operations"] == ["argmax"]
+    assert "gpu_operations" not in trace["stages"][0]
+
+
+def _cuda_event(name: str, duration: float, count: int = 1) -> SimpleNamespace:
+    event = _annotation(name, 0, duration)
+    event.device_type = "CUDA"
+    event.is_user_annotation = False
+    event.count = count
+    return event
+
+
+def test_copy_totals_include_events_below_display_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    events = [
+        _cuda_event("matrix_product", 35),
+        _cuda_event("Memcpy HtoD (Pageable -> Device)", 13.25, 3),
+        _cuda_event("Memcpy HtoD (Pinned -> Device)", 1.125, 2),
+        _cuda_event("[CUDA memcpy DtoH]", 2.5, 2),
+        _cuda_event("Memcpy DtoD", 6),
+        _cuda_event("Memcpy", 4),
+        _cuda_event("memcpy_kernel", 2),
+    ]
+    trace = _worker_trace(monkeypatch, events, 1)
+    assert len(trace["kernels"]) == 1
+    assert trace["host_copies"] == {
+        "HtoD": {"calls": 5, "device_time_us": 14.375},
+        "DtoH": {"calls": 2, "device_time_us": 2.5},
+    }
+    assert not pipeline_checks(trace)
+
+
+def test_roundtrip_only_shows_cpu_ops_between_confirmed_transfers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage = _annotation("roundtrip: offset", 120, 16)
+    before, offset, after = _aten("sin"), _aten("add_"), _aten("tanh")
+    before.device_time_total = offset.device_time_total = after.device_time_total = 0
+    stage.cpu_children = [before, _copy("Memcpy DtoH"), offset, _copy("Memcpy HtoD"), after]
+    trace = _worker_trace(monkeypatch, [stage], 1)
+    (tip,) = pipeline_checks(trace)
+    assert tip["operations"] == ["GPU to CPU", "add_", "CPU to GPU"]
+    assert "add_" in tip["change"]
+    assert tip["measurements"]["stage"] == stage.key
+
+
+def test_item_requires_linked_downloads_and_does_not_inflate_download_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage = _annotation("postprocess: log score", 200, 24)
+    for direction in ("DtoH", "DtoH", "DtoD"):
+        item = _annotation("aten::item", 30, 8)
+        item.is_user_annotation = False
+        item.cpu_children = [_aten("_local_scalar_dense", _copy("Memcpy " + direction))]
+        item.cpu_parent = stage
+        stage.cpu_children.append(item)
+    trace = _worker_trace(monkeypatch, [stage, *stage.cpu_children], 4)
+    (tip,) = pipeline_checks(trace)
+    assert tip["kind"] == "scalar_read"
+    assert tip["measurements"] == {
+        "stage": stage.key,
+        "reads": 2,
+        "reads_per_call": 2,
+        "cpu_us_per_call": 60,
+        "copy_us_per_call": 16,
+    }
+    assert trace["downloads"] == []
+    trace["profiled_calls"] = 2
+    assert not pipeline_checks(trace)
+
+
+def test_download_advice_requires_repeated_output_copies(monkeypatch: pytest.MonkeyPatch) -> None:
+    stage = _annotation("download: scores", 60, 24)
+    stage.cpu_children = [_copy("Memcpy DtoH") for _ in range(3)]
+    trace = _worker_trace(monkeypatch, [stage], 1)
+    (tip,) = pipeline_checks(trace)
+    assert tip["kind"] == "postprocess"
+    assert tip["measurements"] == {
+        "stage": stage.key,
+        "copies": 3,
+        "copies_per_call": 3,
+        "copy_us_per_call": 24,
+        "cpu_us_per_call": 60,
+    }
+    stage.cpu_children.append(_copy("Memcpy HtoD"))
+    assert not pipeline_checks(_worker_trace(monkeypatch, [stage], 1))
+
+
+def test_two_output_tensors_are_not_evidence_for_batching() -> None:
+    trace = {
+        "profiled_calls": 3,
+        "downloads": [{"name": "download: topk", "cpu_time_us": 60, "copies": 6, "dtoh_us": 6}],
+    }
+    assert not pipeline_checks(trace)
+
+
+@pytest.mark.parametrize(
+    ("stage", "operations", "expected"),
+    [
+        ("preprocess", ["to", "sub_", "mul_"], "normalize"),
+        ("preprocess", ["upsample_bilinear2d", "to", "sub", "mul"], None),
+        ("preprocess", ["to", "add", "mul"], None),
+        ("postprocess", ["argmax"], "argmax"),
+        ("postprocess", ["topk"], "topk"),
+        ("postprocess", ["masked_select"], None),
+    ],
+)
+def test_examples_follow_the_detected_transform(
+    stage: str, operations: list[str], expected: str | None
+) -> None:
+    record = {**_stage(stage, 60), "operations": operations}
+    (idea,) = pipeline_checks({"profiled_calls": 1, "cpu_stages": [record]})
+    if expected is None:
+        assert "example" not in idea
+    else:
+        assert expected in idea["example"]
+        ast.parse(idea["example"])

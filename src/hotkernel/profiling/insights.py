@@ -11,6 +11,7 @@ from typing import Any, Literal, get_args
 
 from hotkernel.diagnosis import diagnosis_lines
 from hotkernel.profiling import capture
+from hotkernel.profiling.copy_comparison import compare_copies
 from hotkernel.profiling.labels import nsight_label
 from hotkernel.profiling.opportunities import Analysis, analysis_page, analyze, has_outlier
 from hotkernel.results import (
@@ -338,30 +339,37 @@ def compare_profiles(before: Result, after: Result) -> Result:
     }
     if not systems:
         return result
+    if changes := compare_copies(before, after):
+        result["transfers"] = changes
+    if windows := _windows(before, after):
+        result["windows"] = windows
+    return result
+
+
+def _windows(before: Result, after: Result) -> list[Result]:
     fields = ("duration_us", "busy_us", "idle_us", "event_count")
     windows = []
     for profile in (before, after):
         t = profile.get("timeline")
         if not isinstance(t, dict) or not all(nonnegative(t.get(k)) for k in fields):
-            return result
+            return []
         duration, busy, idle = t["duration_us"], t["busy_us"], t["idle_us"]
         if "start_us" in t or "end_us" in t:
             if not all(nonnegative(t.get(k)) for k in ("start_us", "end_us")):
-                return result
+                return []
             if not isclose(t["start_us"] + duration, t["end_us"]):
-                return result
+                return []
         if (
             type(t["event_count"]) is not int
             or duration <= 0
             or max(busy, idle) > duration
             or not isclose(busy + idle, duration)
         ):
-            return result
+            return []
         window = {k: t[k] for k in fields}
         window["idle_pct"] = round(idle / duration * 100, 3)
         windows.append(window)
-    result["windows"] = windows
-    return result
+    return windows
 
 
 def _page(rows: list[Result], offset: int, limit: int) -> Result:

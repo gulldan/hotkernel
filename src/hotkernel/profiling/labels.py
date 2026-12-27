@@ -1,6 +1,7 @@
 """Plain operation names shared by terminal and browser reports."""
 
 import re
+from functools import lru_cache
 
 _NAMES = {
     "memset": "Memory fill",
@@ -9,6 +10,46 @@ _NAMES = {
     "cudafunctor_add": "Element-wise addition",
     "elementwise_kernel": "Element-wise operation",
 }
+CONVOLUTION = re.compile(r"conv(?:olution|[123]d|_|$|\b)|(?:dgrad|wgrad|fprop)_")
+_POINTWISE = {
+    "bias": "Bias",
+    "biasadd": "Bias",
+    "addbias": "Bias",
+    "add": "Add",
+    "sub": "Subtract",
+    "mul": "Multiply",
+    "div": "Divide",
+    "offset": "Offset",
+    "scale": "Scale",
+    "cast": "Cast",
+    "relu": "ReLU",
+    "silu": "SiLU",
+    "gelu": "GELU",
+    "swish": "Swish",
+    "sigmoid": "Sigmoid",
+    "tanh": "Tanh",
+}
+_OPERATOR = re.compile(
+    r"(?<![a-z0-9])(bias_add|add_bias|"
+    + "|".join(_POINTWISE)
+    + r")(?:kernel|functor|op)?(?![a-z0-9])"
+)
+_UNSAFE = re.compile(
+    r"backward|scatter|gather|atomic|random|dropout|masked|index_put|leaky_relu|hard_?sigmoid|"
+    r"(?<![a-z0-9])(?:bwd|dgrad|wgrad|grad|rng|fill|reduce|sort|compare|argmax)(?![a-z0-9])"
+)
+
+
+@lru_cache(maxsize=4096)
+def pointwise_op(name: str) -> str | None:
+    """Identify a single operation, declining ambiguous or already combined kernels."""
+    lower = name.lower()
+    if _UNSAFE.search(lower):
+        return None
+    if "direct_copy_kernel" in lower:
+        return "Copy or cast"
+    operations = {_POINTWISE[match[1].replace("_", "")] for match in _OPERATOR.finditer(lower)}
+    return operations.pop() if len(operations) == 1 else None
 
 
 def short_kernel_name(name: str) -> str:
@@ -33,6 +74,8 @@ def kernel_label(name: str, *, compact: bool = False) -> str | None:
     name = name.lower()
     if "memcpy" in name:
         return _copy_label(name, compact=compact)
+    if compact and CONVOLUTION.search(name):
+        return "Conv"
     if "gemm" in name:
         tile = re.search(r"(?:_|^)(\d+)x(\d+)(?:_|$)", name)
         if tile and compact:
@@ -54,19 +97,11 @@ def _copy_label(name: str, *, compact: bool) -> str:
 def _compact_label(name: str) -> str | None:
     if "argmaxops" in name:
         return "Argmax"
-    if "elementwise_kernel" in name:
-        for symbol, label in (
-            ("direct_copy_kernel", "Copy or cast"),
-            ("cudafunctoronself_add", "Add"),
-            ("sigmoid_kernel", "Sigmoid"),
-            ("tanh_kernel", "Tanh"),
-            ("mulfunctor", "Multiply"),
-            ("cudafunctor_add", "Add"),
-            ("silu_kernel", "SiLU activation"),
-        ):
-            if symbol in name:
-                return label
-        return "Element-wise"
+    if "elementwise_kernel" in name or "triton_poi_" in name:
+        op = pointwise_op(name)
+        return "SiLU activation" if op == "SiLU" else op or "Element-wise"
+    if "kernel" in name or "functor" in name:
+        return pointwise_op(name)
     return None
 
 

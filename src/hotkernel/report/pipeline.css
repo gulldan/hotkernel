@@ -74,3 +74,97 @@
     margin: 0 2px 14px;
   }
 }
+.idea code {
+  display: block;
+  color: var(--blue);
+  overflow-wrap: anywhere;
+  margin-bottom: 6px;
+}
+.idea pre {
+  padding: 9px 12px;
+  line-height: 1.6;
+  margin: 10px 0;
+}
+.change-table {
+  table-layout: fixed;
+  margin: 0;
+  width: 100%;
+}
+.change-table :is(th, td) {
+  font-size: 0.84rem;
+  min-width: 0;
+  font-weight: 480;
+  padding: 9px 0;
+  line-height: 1.45;
+}
+.change-table th:first-child {
+  width: 25%;
+  text-align: left;
+  min-width: 0;
+}
+.change-table thead th {
+  padding-top: 0;
+  color: var(--muted);
+}
+.change-table tbody th {
+  color: var(--ink);
+}
+.change-table td {
+  position: relative;
+  font: 500 0.82rem var(--mono);
+}
+.change-table td i {
+  position: absolute;
+  top: calc(50% - 3px);
+  left: 20px;
+  right: 100px;
+  height: 6px;
+  background: var(--soft);
+  border-radius: 2px;
+}
+.change-table td i::before {
+  content: "";
+  display: block;
+  width: var(--pct);
+  height: 100%;
+  background: var(--muted);
+  border-radius: inherit;
+}
+.change-table td:last-child i::before {
+  background: var(--blue);
+}
+.change-table tr:hover {
+  background-color: var(--panel);
+}
+@container (max-width: 600px) {
+  .change-table :is(th, td) {
+    padding: 9px 0;
+    font-size: 0.8rem;
+  }
+  .change-table th:first-child {
+    width: 34%;
+    text-wrap: balance;
+  }
+  .change-table td {
+    padding-bottom: 17px;
+  }
+  .change-table td i {
+    top: auto;
+    bottom: 8px;
+    left: 12px;
+    right: 0;
+    height: 4px;
+  }
+}
+@container (max-width: 360px) {
+  .change-table :is(th, td) {
+    font-size: 0.765rem;
+  }
+}
+
+@container (max-width: 360px) {
+  .idea pre {
+    font-size: 0.78rem;
+    padding-inline: 8px;
+  }
+}

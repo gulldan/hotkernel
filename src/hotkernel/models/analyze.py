@@ -11,6 +11,7 @@ from hotkernel.device import calibration, info, specs
 from hotkernel.hub import adapters
 from hotkernel.measurement import verdict
 from hotkernel.models.diagnosis import diagnose_model
+from hotkernel.models.locations import attach_locations, stage_locations
 from hotkernel.profiling import torch_profiler
 from hotkernel.roofline import floors
 from hotkernel.runtime import interpreter, process
@@ -209,16 +210,11 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         p50_ms=statistics.median(samples),
     )
     report["hub_candidates"] = _model_hub_candidates(set(trace.pop("aten_ops")))
-    diagnosis = report["diagnosis"] = diagnose_model(report)
-    checks = [diagnosis["next_step"]]
-    if trace["tensor_copy_calls"]:
-        copies_us = trace.get("tensor_copy_time_us", 0) / (trace.get("profiled_calls") or 1)
-        checks.append(f"Inspect aten::copy_ shapes and strides ({copies_us:g} us per model call).")
-    if diagnosis["kind"] in {"cuda_kernel", "unknown"}:
-        checks.append("Use Nsight Systems to measure CPU launch gaps, transfers and overlap.")
-    report["next_checks"] = checks
+    sources = stage_locations(script, cwd)
+    attach_locations(trace, sources)
     for trial in (report.get("candidate"), report.get("compile")):
         if trial is not None and "error" not in trial:
+            attach_locations(trial["profile"], sources)
             torch_profiler.shorten_profile_names(trial["profile"])
             trial["profile"].pop("aten_ops")
             trial["comparison"] = verdict.decide(
@@ -229,5 +225,13 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
                 [],
                 [],
             )
+    diagnosis = report["diagnosis"] = diagnose_model(report)
+    checks = [diagnosis["next_step"]]
+    if trace["tensor_copy_calls"]:
+        copies_us = trace.get("tensor_copy_time_us", 0) / (trace.get("profiled_calls") or 1)
+        checks.append(f"Inspect aten::copy_ shapes and strides ({copies_us:g} us per model call).")
+    if diagnosis["kind"] in {"cuda_kernel", "unknown"}:
+        checks.append("Use Nsight Systems to measure CPU launch gaps, transfers and overlap.")
+    report["next_checks"] = checks
     report["time_to_report_s"] = round(time.perf_counter() - start, 3)
     return report

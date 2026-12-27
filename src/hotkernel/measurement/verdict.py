@@ -6,7 +6,28 @@ import math
 import statistics
 from typing import Any
 
+MIN_INTERVAL_PAIRS = 6
+MAX_INTERVAL_PAIRS = 1000
 MIN_RUNS = 2  # timed runs a sample std needs
+
+
+def median_interval(samples: list[float]) -> tuple[float, float]:
+    """Central order statistics for a distribution-free 95% CI on the median."""
+    n = len(samples)
+    if not MIN_INTERVAL_PAIRS <= n <= MAX_INTERVAL_PAIRS:
+        msg = f"Expected between {MIN_INTERVAL_PAIRS} and {MAX_INTERVAL_PAIRS} paired samples."
+        raise ValueError(msg)
+    ordered = sorted(samples)
+    tails = 0
+    trim = 0
+    term = 1
+    for rank in range(n // 2):
+        tails += term
+        if tails * 40 > 2**n:
+            break
+        trim = rank
+        term = term * (n - rank) // (rank + 1)
+    return ordered[trim], ordered[-trim - 1]
 
 
 def stats(xs: list[float]) -> dict[str, Any]:

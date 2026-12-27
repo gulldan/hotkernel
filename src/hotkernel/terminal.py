@@ -7,6 +7,8 @@ import re
 import textwrap
 from typing import Any
 
+from hotkernel.diagnosis import location_text, trial_lines
+from hotkernel.models.review import trial_error
 from hotkernel.profiling.labels import kernel_label, nsight_label
 
 Result = dict[str, Any]
@@ -212,13 +214,36 @@ def _gpu_warnings(state: Result) -> list[str]:
     return lines
 
 
+def _model_actions(diag: Result) -> list[str]:
+    lines = []
+    if trials := diag.get("trials"):
+        lines.extend(line for row in trial_lines(trials) for line in textwrap.wrap(row, 76))
+        lines.append("")
+    for tip in diag.get("pipeline", []):
+        if trials:
+            lines.append(f"Baseline  {tip['evidence']}{location_text(tip)}")
+            continue
+        lines.extend(
+            [
+                f"→ {tip['title']}{location_text(tip)}",
+                *textwrap.wrap(tip["evidence"], 76),
+                *textwrap.wrap(tip["change"], 76),
+                *textwrap.wrap(tip["verify"], 76),
+                "",
+            ]
+        )
+    if trials and diag.get("pipeline"):
+        lines.append("")
+    return lines
+
+
 def _model(data: Result) -> list[str]:
     timing, diag = data["latency"], data["diagnosis"]
     lead = diag.get("hotspot")
     lines = []
     for key, label in (("candidate", "Modified model"), ("compile", "torch.compile")):
         if trial := data.get(key):
-            verdict = trial.get("error") or _verdict(trial["comparison"])
+            verdict = trial_error(trial) or _verdict(trial["comparison"])
             lines.append(f"{label}  ·  {verdict}")
     if not lines:
         lines.append(
@@ -232,16 +257,7 @@ def _model(data: Result) -> list[str]:
             "",
         ]
     )
-    for tip in diag.get("pipeline", []):
-        lines.extend(
-            [
-                f"→ {tip['title']}",
-                *textwrap.wrap(tip["evidence"], 76),
-                *textwrap.wrap(tip["change"], 76),
-                *textwrap.wrap(tip["verify"], 76),
-                "",
-            ]
-        )
+    lines.extend(_model_actions(diag))
     if not lead:
         return [*lines, "→ Check GPU execution and access to CUDA profiling tools (CUPTI)."]
     lines.append("Share of total CUDA event time  ·  baseline events can overlap")
@@ -371,6 +387,7 @@ def _nsight_diff(data: Result) -> list[str]:
             f"  Gaps in recorded activity  ·  {before['idle_pct']:.1f}% before"
             f"  →  {after['idle_pct']:.1f}% after"
         )
+    lines.extend(f"  {item['summary']}" for item in data.get("transfers", []))
     if data["only_before"] or data["only_after"]:
         lines.append(f"  Only before  {data['only_before']}  ·  Only after  {data['only_after']}")
     if data.get("count_changes"):
@@ -489,7 +506,7 @@ def _analysis_rows(data: Result) -> list[str]:
         if sync := gap.get("sync"):
             lines.append(f"    {sync['name']} · {_duration(sync['overlap_us'])} overlap")
     if "pipeline" in data and not data["matched"]:
-        lines.append("No repeated fusion chains or large directional transfers in this window.")
+        lines.append("No recurring fusion or transfer patterns in this window.")
     if "gaps" in data:
         lines.append("  Overlap alone cannot establish the cause.")
     if stats := data.get("breakdown"):
@@ -520,8 +537,12 @@ def _nsight(data: Result) -> list[str]:
 def render_terminal(result: Result, *, color: bool = False) -> str:
     """Render a compact local report, allowing only our own terminal escapes."""
     lines = []
-    if result.get("benchmark") == "cuda_graph":
-        lines = textwrap.wrap(result["summary"], width=78)
+    if "actions" in result or result.get("benchmark") == "cuda_graph":
+        lines = [
+            part
+            for row in result["summary"].splitlines()
+            for part in textwrap.wrap(row, 78) or [""]
+        ]
     elif result.get("tool") in ("ncu", "nsys"):
         lines = _nsight(result)
     elif "latency" in result:

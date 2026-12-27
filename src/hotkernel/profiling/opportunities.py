@@ -5,12 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
+from hotkernel.profiling.compute_advice import compute_advice
+from hotkernel.profiling.experiment import Experiment
 from hotkernel.profiling.patterns import kernel_category
-from hotkernel.profiling.pipeline import Experiment, pipeline_experiments
+from hotkernel.profiling.pipeline import pipeline_experiments
 
 Result = dict[str, Any]
-_NEAR_PEAK = 80
-_DOMINANT_STALL = 30
 _SHORT_SHARE = 0.5
 _MATERIAL_SHARE = 0.1
 _MIN_REPEATS = 3
@@ -55,73 +55,6 @@ def _scenario(experiment: Result, window_us: float, reduction_pct: float) -> Res
 
 def _duration(us: float) -> str:
     return f"{us / 1000:,.3f} ms" if us >= _MILLISECOND else f"{us:,.2f} µs"
-
-
-def _compute(row: Result) -> Experiment:
-    m = row.get("metrics", {})
-    dram, sm = m.get("dram_throughput_pct"), m.get("sm_throughput_pct")
-    name = row["label"]
-    if row.get("id") is not None:
-        name += f" #{row['id']}"
-    if dram is not None and dram >= _NEAR_PEAK and (sm is None or dram >= sm):
-        return Experiment(
-            "memory",
-            "Reduce DRAM traffic",
-            f"{name} reached {dram:g}% of peak DRAM throughput.",
-            "Fuse adjacent operations or reuse an intermediate on chip.",
-            "kernels",
-            "Measure DRAM bytes and compute throughput, then time the full step.",
-        )
-    if sm is not None and sm >= _NEAR_PEAK:
-        return Experiment(
-            "compute",
-            "Reduce repeated arithmetic",
-            f"{name} reached {sm:g}% of peak compute throughput.",
-            "Move invariant work outside the loop and benchmark a tuned library implementation.",
-            "kernels",
-        )
-    if (stalls := row.get("top_stalls")) and stalls[0]["share_pct"] >= _DOMINANT_STALL:
-        reason = stalls[0]["reason"]
-        advice = {
-            "long_scoreboard": (
-                "Overlap memory loads with work",
-                "Prefetch the next tile while computing the current one.",
-            ),
-            "short_scoreboard": (
-                "Check shared memory access",
-                "Inspect shared memory conflicts and try a padded tile layout.",
-            ),
-            "math_pipe_throttle": (
-                "Test a different tile shape",
-                "Compare a second tile shape that interleaves independent loads and arithmetic.",
-            ),
-            "barrier": (
-                "Balance work before barriers",
-                "Check for uneven work across warps before the hottest barrier.",
-            ),
-            "wait": (
-                "Shorten dependency chains",
-                "Interleave independent accumulations and check register usage.",
-            ),
-        }.get(reason)
-        if advice:
-            return Experiment(
-                "stalls",
-                advice[0],
-                f"{reason.replace('_', ' ').capitalize()} accounts for "
-                f"{stalls[0]['share_pct']:g}% of stall cycles in {name}.",
-                advice[1],
-                "instructions",
-                "Compare sampled stalls, output accuracy and full step time.",
-            )
-    return Experiment(
-        "measure",
-        "Check how often this kernel runs",
-        f"The Compute capture shows {name} in isolation.",
-        "Check its share of a warmed step in a Systems trace.",
-        "kernels",
-        "Compare its contribution with the longest gaps between launches.",
-    )
 
 
 def _gap(t: Result) -> Experiment:
@@ -256,7 +189,7 @@ def _systems(data: Result, t: Result) -> Analysis:
         (
             "copy",
             "Overlap transfers with compute",
-            "Batch small copies or test asynchronous transfers with pinned buffers.",
+            "Check which copies are independent of the next kernel before changing streams.",
         ),
         (
             "communication",
@@ -280,6 +213,8 @@ def _systems(data: Result, t: Result) -> Analysis:
                     ),
                 )
             )
+    pipeline = pipeline_experiments(data)
+    _prioritize_transfers(options, pipeline, span)
     options.sort(key=lambda item: -item[0])
     ranked = [experiment for _, experiment in options]
     focus = "kernel"
@@ -288,9 +223,40 @@ def _systems(data: Result, t: Result) -> Analysis:
     elif ranked and ranked[0].view == "patterns":
         focus = ranked[0].kind
     ranked = _with_replay(ranked, t)
-    pipeline = pipeline_experiments(data)
     _rank_fusion(ranked, first, t, pipeline)
     return Analysis(first, focus, ranked, pipeline)
+
+
+def _prioritize_transfers(
+    options: list[tuple[float, Experiment]], pipeline: list[Experiment], span: float
+) -> None:
+    """Rank transfer directions by measured coverage. Only model their exclusive time."""
+    copies = [item for item in pipeline if item.kind in ("preprocess", "postprocess")]
+    if not copies:
+        return
+    best = max(copies, key=lambda x: (x.measurements or {}).get("exposed_us", 0))
+    us = (best.measurements or {}).get("exposed_us", 0)
+    exclusive = (best.measurements or {}).get("exclusive_us")
+    for i, (cost, work) in enumerate(options):
+        if work.kind != "copy" or not cost * _HALF < us <= cost:
+            continue
+        options[i] = (
+            us,
+            replace(
+                best,
+                kind="copy",
+                view="patterns",
+                target_us=exclusive or None,
+                target="isolated " + " → ".join(best.operations) + " transfers"
+                if exclusive
+                else None,
+            ),
+        )
+        for other in copies:
+            outside = (other.measurements or {}).get("exclusive_us", 0)
+            if other is not best and outside >= span * _MATERIAL_SHARE:
+                options.append((outside, other))
+        return
 
 
 def _rank_fusion(
@@ -303,6 +269,10 @@ def _rank_fusion(
         ranked.append(fusion)
         return
     seq = t["patterns"]["fusion_candidates"][0]
+    # A long matmul is not time spent running its activation.
+    if seq.get("epilogue_us", seq["total_us"]) < _MATERIAL_SHARE * t["duration_us"]:
+        ranked.append(fusion)
+        return
     leading = bool(first and ranked[0].kind == "kernel" and first["name"] in seq["kernels"])
     short_gaps = (
         ranked[0].kind == "gaps"
@@ -338,7 +308,7 @@ def analyze(data: Result) -> Analysis:
     if t := data.get("timeline"):
         return _systems(data, t)
     first = data["kernels"][0]
-    choice = _compute(first) if data["tool"] == "ncu" else _kernel(first, {})
+    choice = compute_advice(first) if data["tool"] == "ncu" else _kernel(first, {})
     return Analysis(first, "kernel", [choice], [])
 
 

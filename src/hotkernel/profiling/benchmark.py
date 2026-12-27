@@ -6,6 +6,8 @@ import sys
 from statistics import median
 from typing import Any
 
+from hotkernel.measurement.verdict import median_interval
+
 _PAIRS = 21
 
 
@@ -70,7 +72,7 @@ def _times(pairs: object) -> tuple[list[float], list[float], list[float]]:
         eager.append(a)
         graph.append(b)
         ratios.append(_positive(a / b, f"pairs[{i}] timing ratio"))
-    return eager, graph, sorted(ratios)
+    return eager, graph, ratios
 
 
 def summarize_graph(data: dict[str, Any]) -> dict[str, Any]:
@@ -78,9 +80,7 @@ def summarize_graph(data: dict[str, Any]) -> dict[str, Any]:
     _validate(data)
     eager, graph, ratios = _times(data.get("pairs"))
     eager_us, graph_us, speedup = median(eager), median(graph), median(ratios)
-    # For 21 independent pairs the central binomial interval with ranks 6..16
-    # covers the median with at least 95% confidence (97.34% due to discreteness).
-    low, high = ratios[5], ratios[-6]
+    low, high = median_interval(ratios)
     if not data["correct"]:
         verdict, headline = "incorrect", "CUDA Graph replay failed the output check"
     elif low > 1:
