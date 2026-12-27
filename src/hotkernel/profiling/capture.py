@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import csv
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
+from hotkernel.profiling import reports
 from hotkernel.runtime import process, toolchain
 
 if TYPE_CHECKING:
@@ -37,6 +39,59 @@ def import_compute(
     return None
 
 
+def import_source(exe: str, report: str, prefix: str, timeout: int) -> dict[str, Any]:
+    """Read stall samples, optionally annotated with CUDA lines, from one saved report."""
+    sass_csv, lines_csv = f"{prefix}.source.csv", f"{prefix}.lines.csv"
+    try:
+        failed = import_compute(exe, report, sass_csv, "source", timeout)
+        if failed is not None:
+            return {"source_error": failed}
+        if import_compute(exe, report, lines_csv, "lines", timeout) is not None:
+            Path(lines_csv).unlink(missing_ok=True)  # discard incomplete line mappings
+        kernels = reports.hot_instructions(sass_csv, lines_csv)
+    except (OSError, ValueError, csv.Error, OverflowError) as exc:
+        return {"source_error": {"error": str(exc)}}
+    if not kernels:
+        return {"source_error": {"error": "No SASS records. Capture with SourceCounters enabled."}}
+    return {"source_csv": sass_csv, "hot_instructions": kernels}
+
+
+def _failure_reason(result: dict[str, Any], log: Path | None) -> str:
+    detail = result.get("error") or result.get("stderr", "").strip() or result.get("stdout")
+    if not detail and log is not None and log.is_file():
+        with log.open(encoding="utf-8", errors="replace") as stream:
+            detail = stream.read(1000).strip()
+    if bool(detail):
+        return str(detail)
+    return f"exit code {result.get('returncode')}" if result.get("returncode") else "no data"
+
+
+def source_counters(path: Path) -> list[dict[str, Any]]:
+    """Import SASS from a local Compute capture without rerunning its workload."""
+    path = path.expanduser().absolute()
+    if path.suffix.lower() not in {".ncu-rep", ".ncu-repz"}:
+        msg = "Expected an Nsight Compute .ncu-rep or .ncu-repz capture."
+        raise ValueError(msg)
+    if not path.is_file():
+        msg = f"Cannot find Nsight capture file {path}."
+        raise ValueError(msg)
+    exe = toolchain.which_or_error("ncu")
+    if isinstance(exe, dict):
+        raise ValueError(exe["error"])  # noqa: TRY004 -- missing executable
+    try:
+        with TemporaryDirectory(prefix="hotkernel-nsight-") as tmp:
+            prefix = str(Path(tmp) / "capture")
+            result = import_source(exe, str(path), prefix, process.DEFAULT_TIMEOUT)
+            if "source_error" not in result:
+                return result["hot_instructions"]
+            reason = _failure_reason(result["source_error"], Path(f"{prefix}.source.csv"))
+    except OSError as exc:
+        msg = f"Could not export {path.name}: {exc}"
+        raise ValueError(msg) from exc
+    msg = f"ncu could not read SASS from {path.name}: {reason}"
+    raise ValueError(msg)
+
+
 def _export(path: Path, output: Path) -> None:
     tool = "nsys" if output.suffix == ".sqlite" else "ncu"
     exe = toolchain.which_or_error(tool)
@@ -49,11 +104,7 @@ def _export(path: Path, output: Path) -> None:
     else:
         result = import_compute(exe, str(path), str(output), "raw", process.DEFAULT_TIMEOUT)
     if result is not None and result.get("returncode") != 0:
-        detail = result.get("error") or result.get("stderr", "").strip() or result.get("stdout")
-        if not detail and tool == "ncu" and output.is_file():
-            with output.open(encoding="utf-8", errors="replace") as stream:
-                detail = stream.read(1000).strip()
-        reason = detail or f"exit code {result.get('returncode')}"
+        reason = _failure_reason(result, output if tool == "ncu" else None)
         msg = f"{tool} could not export {path.name}: {reason}"
         raise ValueError(msg)
     if not output.is_file() or not output.stat().st_size:

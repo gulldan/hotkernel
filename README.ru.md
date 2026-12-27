@@ -104,6 +104,18 @@ Compute (raw в базовых единицах или details) и Systems (`cud
 другую работу. Флаг `--baseline-file before.sqlite` сравнивает совпавшие группы ядер.
 Сверьте входы и условия записи, затем отдельно проверьте время всей модели.
 
+Чтобы открыть тот же интервал в HTML, передайте `report` параметры `--device`,
+`--start-us` и `--end-us`. Для постраничного чтения используйте `sqlite_file` из
+результата `profile` и передавайте `next_offset` следующему вызову как `offset`.
+
+Для разбора задержек на уровне инструкций запустите `profile` с `tool="ncu"` и
+`ncu_source=True`. Сохраните полный ответ в `profile.json`. Команда
+`hotkernel --offline nsight profile.json --view instructions --summary` покажет
+инструкции с наибольшим числом задержек. В HTML откройте **Instruction stalls**
+и выберите ядро. Проценты относятся к зарегистрированным задержкам первого запуска
+этого ядра. Время выполнения измеряется отдельно. Если есть только `.ncu-rep`,
+передайте `report` флаг `--include-source` на машине с `ncu`.
+
 Агенту доступны шаблон `bottleneck(kind="nsight", target="run.sqlite")` и инструмент
 `inspect_nsight(result_file="run.sqlite", view="timeline")`. Для нового замера
 на GPU вызовите `profile(cmd=["python", "examples/profile_swiglu.py"], tool="nsys", capture_range=True)`.

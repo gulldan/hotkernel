@@ -6,8 +6,7 @@ import math
 import re
 from typing import Any
 
-from hotkernel.profiling.reports import short_kernel_name
-from hotkernel.report.labels import kernel_label
+from hotkernel.profiling.labels import kernel_label, nsight_label
 
 Result = dict[str, Any]
 _VERDICTS = {
@@ -265,17 +264,7 @@ def _traffic(size: float | None) -> str:
 
 def _nsight_label(row: Result, width: int = 18) -> str:
     name = str(row.get("name") or "")
-    if row.get("kind") == "copy":
-        label = name or "Copy"
-    else:
-        label = (
-            row.get("label")
-            or kernel_label(name)
-            or row.get("short_name")
-            or short_kernel_name(name)
-        )
-    label = str(label or row.get("kind") or "Kernel").replace("Matrix multiplication · ", "Matmul ")
-    label = label.replace(f" {_TIMES} ", _TIMES).removesuffix("_kernel")
+    label = str(row.get("label") or (nsight_label(name) if name else row.get("kind")) or "Kernel")
     suffix = f" #{row['id']}" if row.get("id") is not None else ""
     if len(label) + len(suffix) > width:
         label = label[: max(1, width - len(suffix) - 1)] + "…"
@@ -367,6 +356,8 @@ def _nsight_diff(data: Result) -> list[str]:
     lines = [f"{data['scope']}  ·  {data['matched']} matched"]
     if data["only_before"] or data["only_after"]:
         lines.append(f"  Only before  {data['only_before']}  ·  Only after  {data['only_after']}")
+    if data.get("count_changes"):
+        lines.append("  Launch counts differ. Check call counts before comparing times.")
     if not rows:
         return lines
     size = max(abs(row["delta_us"]) for row in rows) or 1
@@ -378,6 +369,26 @@ def _nsight_diff(data: Result) -> list[str]:
             f"  {_nsight_label(row, 22):22} {_duration(row['before_us']):>10}  "
             f"{_duration(row['after_us']):>10}  {change:>8}  {_bar(abs(row['delta_us']) / size)}"
         )
+        if row.get("before_calls") != row.get("after_calls"):
+            lines.append(f"    Launches  {row['before_calls']:,} → {row['after_calls']:,}")
+    return lines
+
+
+def _instruction_table(data: Result) -> list[str]:
+    lines = [f"Nsight Compute  ·  {data['matched']} sampled instructions"]
+    if not data["instructions"]:
+        lines.append("  No rows on this page.")
+    for row in data["instructions"]:
+        share = row["share_pct"]
+        lines.append(
+            f"  {_bar(share / 100)} {share:.1f}%  {row['stall_samples']:,} samples  "
+            f"{_short(row['label'], 32)}"
+        )
+        lines.append(f"    {row.get('address', '')}  {_short(row['sass'], 40)}")
+        if reason := row.get("top_stall"):
+            lines.append(f"    Leading stall  {reason}")
+        if source := row.get("line"):
+            lines.append(f"    {_short(source, 76)}")
     return lines
 
 
@@ -435,7 +446,9 @@ def _nsight_rows(data: Result, title: str) -> list[str]:
 
 def _nsight(data: Result) -> list[str]:
     title = "Nsight Compute" if data["tool"] == "ncu" else "Nsight Systems"
-    if comparison := data.get("comparison"):
+    if "instructions" in data:
+        lines = _instruction_table(data)
+    elif comparison := data.get("comparison"):
         lines = [title, *_nsight_diff(comparison)]
     else:
         lines = _nsight_rows(data, title)

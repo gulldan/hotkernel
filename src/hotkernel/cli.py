@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 from hotkernel import __version__, server
 from hotkernel.cpu.host import cpu_info
@@ -20,7 +20,7 @@ from hotkernel.explain import explain_result
 from hotkernel.hub.compare import compare_hub
 from hotkernel.models.analyze import analyze_model
 from hotkernel.models.summary import render_summary
-from hotkernel.profiling.insights import inspect_nsight
+from hotkernel.profiling.insights import Order, View, inspect_nsight
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.report import check_output, render_report, report_results
 from hotkernel.targets.scaffold import new_target
@@ -155,16 +155,20 @@ def _nsight_command(
 ) -> None:
     nsight = command("nsight", inspect_nsight, "Query Nsight profiles without running workloads.")
     nsight.add_argument("result_file", help="CSV, SQLite, Nsight report or profile JSON.")
-    nsight.add_argument("--view", choices=("summary", "kernels", "timeline"), default="summary")
+    nsight.add_argument("--view", choices=get_args(View), default="summary")
     nsight.add_argument("--baseline-file", help="Compare with a profile from the same tool.")
-    nsight.add_argument("--kernel", default="", help="Name substring in kernels view.")
-    nsight.add_argument("--order-by", choices=("time", "dram", "traffic", "sm"), default="time")
+    nsight.add_argument("--kernel", default="", help="Name substring for kernels or instructions.")
+    nsight.add_argument("--order-by", choices=get_args(Order), default="time")
     nsight.add_argument("--offset", type=int, default=0)
     nsight.add_argument("--limit", type=int, default=5, help="Rows per page (1 to 100).")
-    nsight.add_argument("--device", type=int, default=0)
-    nsight.add_argument("--start-us", type=float, help="From the first recorded device event.")
-    nsight.add_argument("--end-us", type=float, help="Exclusive end of the window.")
-    _output_options(nsight, lambda r: render_terminal(r) if "offset" in r else r["summary"])
+    _window_options(nsight)
+    _output_options(nsight, lambda r: r["summary"])
+
+
+def _window_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--device", type=int, default=0, help="Device index in a Systems timeline.")
+    parser.add_argument("--start-us", type=float, help="From the first recorded device event.")
+    parser.add_argument("--end-us", type=float, help="Exclusive end of the window.")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -188,10 +192,19 @@ def _parser() -> argparse.ArgumentParser:
         return sub
 
     _cpu_commands(command)
-    for report in (
-        command("report", report_results, "Create offline HTML from JSON or Nsight profiles."),
-        command("cpu-report", report_cpu, "Compare CPU searches in a self-contained HTML file."),
-    ):
+    combined = command(
+        "report", report_results, "Create offline HTML from JSON or Nsight profiles."
+    )
+    _window_options(combined)
+    combined.add_argument(
+        "--include-source",
+        action="store_true",
+        help="Read instruction samples from native Compute captures.",
+    )
+    searches = command(
+        "cpu-report", report_cpu, "Compare CPU searches in a self-contained HTML file."
+    )
+    for report in (combined, searches):
         report.add_argument("results", nargs="+", help="One or more saved measurements.")
         report.add_argument("--output", required=True, help="Unused HTML path.")
         _output_options(report)

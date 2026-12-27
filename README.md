@@ -104,6 +104,7 @@ or, for Compute captures with the corresponding metrics, by `dram` (memory throu
 
 ```sh
 hotkernel --offline nsight run.sqlite --view timeline --device 0 --start-us 100 --end-us 600
+hotkernel --offline report run.sqlite --device 0 --start-us 100 --end-us 600 --output window.html
 hotkernel --offline nsight after.ncu-rep --baseline-file before.ncu-rep
 ```
 
@@ -112,13 +113,16 @@ excludes its end. Busy time counts overlapping streams once. Copy overlap counts
 time a kernel and a copy ran together. A gap means no recorded kernel, copy or memory
 fill in that interval. Other work may still be running. Summed kernel durations can
 exceed elapsed time. The HTML chart displays up to 2,000 events. Totals cover the entire
-window. Use `inspect_nsight` for more events and narrow the window beyond the first 100,000.
+window. Follow `next_offset` until it is null to retrieve all events. Reuse `sqlite_file`
+from `profile` for paging. Each native file query would otherwise repeat the export.
 
 Select a kernel row to highlight its longest visible launch. Arrow keys move between
 events. Use + and − to zoom, then drag the slider to pan. In Compute reports, select
 a column to sort launches. Open **Agent brief** for the text summary and JSON download.
+Use `explain` to read a saved brief. For charts and further queries, keep the original
+profile. A filtered page only contains part of the capture.
 
-Use `--baseline-file` in the summary view with the same profiler and range. Systems
+Use `--baseline-file` with the same profiler, device and range. Systems
 compares summed durations by kernel name. Compute compares median replay times for each
 kernel, grid and block combination. Check the GPU, inputs, launch counts and capture
 settings before interpreting the differences. Confirm any speedup with an unprofiled
@@ -135,6 +139,24 @@ on a GPU host with `nsys` and `HOTKERNEL_PYTHON` set up. The [example](examples/
 warms up five calls and captures ten. With `capture_range=True`, your script must call
 `cudaProfilerStart()` after warmup and `cudaProfilerStop()` after synchronization.
 Pass the returned `sqlite_file`, when available, to the timeline view.
+
+### Trace a stall to an instruction
+
+Collect a Compute profile with `tool="ncu", ncu_source=True`. To inspect the result on
+a machine without NVIDIA tools, save the full `profile` response as `profile.json`.
+
+```sh
+hotkernel --offline nsight profile.json --view instructions --limit 5 --summary
+hotkernel --offline report profile.json --output stalls.html
+hotkernel --offline report run.ncu-rep --include-source --output native.html
+```
+
+In **Instruction stalls**, select a kernel and expand a row for its full GPU instruction,
+address, leading stall reason and CUDA line when available. Each share uses the first
+recorded launch of that kernel and includes samples outside the ten displayed instructions
+in the denominator. Shares describe samples, not elapsed time. MCP accepts
+`inspect_nsight(result_file="profile.json", view="instructions", kernel="gemm")`
+and `report_results(results=["run.ncu-rep"], output="native.html", include_source=True)`.
 
 ## Compare Linux CPU programs
 

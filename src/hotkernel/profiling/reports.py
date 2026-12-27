@@ -3,111 +3,138 @@
 from __future__ import annotations
 
 import csv
-import io
+import heapq
 import math
 import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from hotkernel.profiling.instructions import NON_STALL_REASONS, hot_instructions
+from hotkernel.profiling.labels import short_kernel_name
 from hotkernel.runtime import parsing
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
-def short_kernel_name(name: str) -> str:
-    """Shorten a demangled kernel name to the kernel's own identifier.
+__all__ = [
+    "TIMED_RANGE",
+    "hot_instructions",
+    "memory_share",
+    "ncu_details_kernels",
+    "ncu_raw_kernels",
+    "short_kernel_name",
+    "timed_kernels",
+    "top_kernels",
+]
 
-    'void at::native::elementwise_kernel<(int)128, ...>(int, T3)' -> 'elementwise_kernel';
-    Triton names ('rmsnorm_fwd_kernel') come back unchanged.
-    """
-    junk = {"void", "std", "type", "enable_if", "internal", "anonymous", "namespace"}
-    # identifiers (with namespaces) that open a template or call: the first non-junk one is
-    # the kernel; cuBLAS names start with `std::enable_if<...>::type internal::gemvx::kernel<`.
-    for cand in re.findall(r"((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*)\s*[<(]", name):
-        parts = str(cand).split("::")
-        if parts[-1] in junk or parts[0] == "std":
+_Row = dict[str, str]
+_Result = dict[str, Any]
+TIMED_RANGE = "hotkernel:timed"
+
+
+def _header(reader: Iterator[list[str]]) -> tuple[str, list[str]]:
+    """Identify the first Nsight table after any profiler messages."""
+    for record in reader:
+        fields = [cell.strip().lstrip("\ufeff") for cell in record]
+        columns = set(fields)
+        if {"ID", "Kernel Name"} <= columns:
+            if {"Metric Name", "Metric Value"} <= columns:
+                return "details", fields
+            if any("__" in field for field in fields):
+                return "raw", fields
+        if {"NVTX Range", "Kern Inst", "Total Time (ns)", "Kernel Name"} <= columns:
+            return "nvtx", fields
+        if {"Name", "Instances", "Total Time (ns)"} <= columns:
+            return "nsys", fields
+    msg = "No Nsight Compute metrics or Systems kernel summary header found."
+    raise ValueError(msg)
+
+
+def _records(reader: Iterator[list[str]], fields: list[str], *, compute: bool) -> Iterator[_Row]:
+    if len(set(fields)) != len(fields):
+        msg = "Duplicate column in Nsight CSV header."
+        raise ValueError(msg)
+    for number, record in enumerate(reader, 1):
+        if not record:
+            if compute:
+                continue
+            break  # nsys stats separates tables with a blank line
+        if record[0].startswith("==") or record == fields:
             continue
-        return "::".join(parts[-2:]) if parts[-1] == "kernel" and len(parts) > 1 else parts[-1]
-    return name.strip()[:60]
+        if len(record) != len(fields):
+            msg = f"CSV record {number} has {len(record)} fields, expected {len(fields)}."
+            raise ValueError(msg)
+        yield dict(zip(fields, record, strict=True))
 
 
-def _csv_table(text: str, first_column: str) -> list[dict[str, str]] | None:
-    """Rows of the first CSV table whose header starts with first_column, up to a blank line.
-
-    nsys prints free text ('Generating SQLite...') before a table and one table per report.
-    """
-    lines = text.splitlines()
-    start = next((i for i, s in enumerate(lines) if s.lstrip('"').startswith(first_column)), None)
-    if start is None:
-        return None
-    end = next((i for i in range(start, len(lines)) if not lines[i].strip()), len(lines))
-    return list(csv.DictReader(io.StringIO("\n".join(lines[start:end]))))
+def _stat(row: _Row, field: str) -> float:
+    value = parsing.num(row.get(field))
+    if value is None or not math.isfinite(value) or value < 0:
+        msg = f"Invalid or missing {field} in Systems summary."
+        raise ValueError(msg)
+    return value
 
 
-def _nsys_kernels(rows: list[dict[str, str]], n: int, name: str, calls: str) -> dict[str, Any]:
-    """Summarize nsys rows, heaviest first: share of GPU time, calls, avg/med/min/max/std ns."""
-    total_ns = sum(parsing.num(r.get("Total Time (ns)")) or 0.0 for r in rows)
-    out = []
-    for r in rows[:n]:
-        full = r.get(name) or ""
-        ns = parsing.num(r.get("Total Time (ns)")) or 0.0
-        pct = parsing.num(r.get("Time (%)"))
-        if pct is None:
-            pct = round(100 * ns / total_ns, 1) if total_ns else 0.0
-        row = {
-            "name": full,
-            "short_name": short_kernel_name(full),
-            "time_pct": pct,
-            "total_ns": ns,
-            "calls": int(parsing.num(r.get(calls)) or 0),
-            "avg_ns": parsing.num(r.get("Avg (ns)")) or 0.0,
-        }
-        for key, col in (
-            ("med_ns", "Med (ns)"),
-            ("min_ns", "Min (ns)"),
-            ("max_ns", "Max (ns)"),
-            ("std_ns", "StdDev (ns)"),
-        ):
-            v = parsing.num(r.get(col))
-            if v is not None:
-                row[key] = v
-        out.append(row)
-    return {"n_kernels_total": len(rows), "total_gpu_time_ns": total_ns, "kernels": out}
+def _nsys_kernels(rows: Iterator[_Row], n: int, scope: str | None) -> _Result:
+    name, calls = ("Kernel Name", "Kern Inst") if scope is not None else ("Name", "Instances")
+    total = instances = 0.0
+    count = 0
+
+    def measured() -> Iterator[_Result]:
+        nonlocal total, instances, count
+        for row in rows:
+            if scope is not None and row["NVTX Range"].strip().removeprefix(":") != scope:
+                continue
+            ns, launches = _stat(row, "Total Time (ns)"), _stat(row, calls)
+            if not row[name].strip() or launches != int(launches) or launches < 1:
+                msg = "Expected a kernel name and a positive integer launch count."
+                raise ValueError(msg)
+            total += ns
+            count += 1
+            if scope is not None and row.get("NVTX Inst", "").strip():
+                instances = max(instances, _stat(row, "NVTX Inst"))
+            yield _nsys_row(row, row[name], ns, int(launches))
+
+    out = heapq.nlargest(n, measured(), key=lambda k: k["total_ns"])
+    result: _Result = {"n_kernels_total": count, "total_gpu_time_ns": total, "kernels": out}
+    if scope is not None:
+        if not count:
+            msg = f"No {scope} range in the NVTX kernel summary."
+            raise ValueError(msg)
+        result.update(range=scope, range_instances=round(instances))
+    for kernel in out:
+        if "time_pct" not in kernel:
+            kernel["time_pct"] = round(100 * kernel["total_ns"] / total, 1) if total else 0.0
+    return result
 
 
-def _top_kernels_nsys(p: Path, n: int) -> dict[str, Any]:
-    """Parse `nsys stats --report cuda_gpu_kern_sum --format csv` output.
-
-    Verified against nsys 2026.1.3, 2025.3.2 and 2026.5.2:
-    header 'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name'
-    preceded by free-text 'Generating SQLite...' / 'Processing ...' lines.
-    """
-    rows = _csv_table(p.read_text(), "Time (%)")
-    if rows is None:
-        return {
-            "error": "could not find the nsys cuda_gpu_kern_sum header row",
-            "head": p.read_text().splitlines()[:5],
-        }
-    return {"tool": "nsys", "source": str(p), **_nsys_kernels(rows, n, "Name", "Instances")}
-
-
-def timed_kernels(nvtx_csv: str, n: int, range_name: str) -> dict[str, Any] | None:
-    """Kernels launched inside the NVTX range range_name, or None when no such range ran.
-
-    Reads `nsys stats --report nvtx_kern_sum --format csv` (nsys 2025.3.2 and 2026.5.2): header
-    'NVTX Range,Style,PID,TID,NVTX Inst,Kern Inst,Total Time (ns),Avg (ns),...,Kernel Name', a
-    default-domain push/pop range named ':<name>', an empty file without NVTX data. A kernel
-    counts for every range open around its launch call, so ranges nested inside do not hide it.
-    """
-    p = Path(nvtx_csv)
-    rows = _csv_table(p.read_text(), "NVTX Range") if p.exists() else None
-    mine = [r for r in rows or [] if (r.get("NVTX Range") or "").removeprefix(":") == range_name]
-    if not mine:
-        return None
-    mine.sort(key=lambda r: -(parsing.num(r.get("Total Time (ns)")) or 0.0))
-    return {
-        "range": range_name,
-        "range_instances": round(max(parsing.num(r.get("NVTX Inst")) or 0.0 for r in mine)),
-        **_nsys_kernels(mine, n, "Kernel Name", "Kern Inst"),
+def _nsys_row(row: _Row, name: str, ns: float, calls: int) -> _Result:
+    result = {
+        "name": name,
+        "short_name": short_kernel_name(name),
+        "total_ns": ns,
+        "calls": calls,
+        "avg_ns": ns / calls,
     }
+    for field, key in (
+        ("Time (%)", "time_pct"),
+        ("Avg (ns)", "avg_ns"),
+        ("Med (ns)", "med_ns"),
+        ("Min (ns)", "min_ns"),
+        ("Max (ns)", "max_ns"),
+        ("StdDev (ns)", "std_ns"),
+    ):
+        if row.get(field, "").strip() not in ("", "-", "N/A"):
+            result[key] = _stat(row, field)
+    return result
+
+
+def timed_kernels(nvtx_csv: str, n: int, range_name: str) -> _Result | None:
+    """Read an optional nvtx_kern_sum table from a live capture."""
+    result = _read_csv(nvtx_csv, n, "nvtx", range_name=range_name)
+    if "error" in result:
+        return None
+    return {k: v for k, v in result.items() if k not in ("tool", "source")}
 
 
 # Metric names as printed by `ncu --import <rep> --csv --page details` for --set basic.
@@ -131,11 +158,15 @@ _NCU_METRICS = {
 
 
 _DURATION_TO_US = {
+    "nanosecond": 1e-3,
     "nsecond": 1e-3,
     "ns": 1e-3,
+    "microsecond": 1.0,
+    "μsecond": 1.0,
     "usecond": 1.0,
     "us": 1.0,
     "μs": 1.0,
+    "millisecond": 1e3,
     "msecond": 1e3,
     "ms": 1e3,
     "second": 1e6,
@@ -154,7 +185,7 @@ _BYTE_UNITS = {
         ("gi", 1024**3),
         ("ti", 1024**4),
     )
-    for suffix in (prefix + "byte", prefix + "b")
+    for suffix in (prefix + "byte", prefix + "bytes", prefix + "b")
 }
 _FREQUENCY_TO_MHZ = {
     "hz": 1e-6,
@@ -165,7 +196,6 @@ _FREQUENCY_TO_MHZ = {
     "cycle/usecond": 1,
     "cycle/nsecond": 1e3,
 }
-_NCU_HEADER = ("ID,", '"ID",')
 
 
 def _ncu_value(name: str, cell: str | None, unit: str | None) -> float | None:
@@ -174,7 +204,7 @@ def _ncu_value(name: str, cell: str | None, unit: str | None) -> float | None:
     if value is None or not math.isfinite(value):
         return None
     u = (unit or "").strip().casefold()
-    if ".pct" in name and u not in ("", "%"):
+    if ".pct" in name and u not in ("", "%", "percent"):
         return None
     if name in ("gpu__time_duration.sum", "Duration"):
         scale = _DURATION_TO_US.get(u or ("us" if name == "Duration" else "ns"))
@@ -296,7 +326,7 @@ def _bound_hint(m: dict[str, Any]) -> str | None:
 
 def _section_metric(k: dict[str, Any], name: str, unit: str, value: float) -> None:
     key = _NCU_METRICS.get(name)
-    if key is None or (key.endswith("_pct") and unit not in ("", "%")):
+    if key is None or (key.endswith("_pct") and unit.casefold() not in ("", "%", "percent")):
         return
     if key == "duration":
         k["duration_us"] = round(value, 4)
@@ -315,20 +345,15 @@ def ncu_details_kernels(
     Section Name, Metric Name, Metric Unit, Metric Value. min_bytes and measured_gbs give each
     launch without DRAM metrics memory_share(), which bound_hint reads instead of DRAM.
     """
-    p = Path(details_csv)
-    lines = p.read_text(encoding="utf-8-sig").splitlines()
-    start = next((i for i, line in enumerate(lines) if line.startswith(_NCU_HEADER)), None)
-    if start is None or "Metric Name" not in lines[start]:
-        return {
-            "error": "could not find the ncu details CSV header (no 'Metric Name' column)",
-            "head": lines[:5],
-        }
-    rows = csv.DictReader(io.StringIO("\n".join(lines[start:])))
+    return _read_csv(details_csv, n, "details", calibration=(min_bytes, measured_gbs))
+
+
+def _details(
+    rows: Iterator[_Row], min_bytes: float | None, measured_gbs: float | None
+) -> Iterator[_Result]:
     launches: dict[tuple[str, str], dict[str, Any]] = {}
     counters: dict[tuple[str, str], dict[str, float]] = {}
     for r in rows:
-        if not (r.get("ID") or "").strip().isdigit():
-            continue
         lid = (r.get("Process ID") or "", r["ID"].strip())
         if lid not in launches:
             launches[lid] = _launch(r)
@@ -357,18 +382,7 @@ def ncu_details_kernels(
             _section_metric(k, mname, unit, val)
     for lid, k in launches.items():
         _populate_launch(k, counters.get(lid), min_bytes, measured_gbs)
-    out = sorted(launches.values(), key=lambda k: -(k.get("duration_us") or 0.0))[:n]
-    return {
-        "tool": "ncu",
-        "source": str(p),
-        "n_launches": len(launches),
-        "kernels": out,
-        "hints_note": "`hints` are ncu's own rules with its estimated speedups; the estimates "
-        "assume the named limiter is the only one and run high for "
-        "memory-bound kernels (a 'partial last wave' rule can claim 30% on a "
-        "kernel already at 85% of DRAM bandwidth). Treat them as leads, verify() "
-        "decides.",
-    }
+        yield k
 
 
 # Exact metric names in `ncu --import <rep> --csv --page raw --print-units base` (Nsight Compute
@@ -390,7 +404,6 @@ _RAW_METRICS = {
     "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio": "load_bytes_per_sector",
 }
 _STALL = re.compile(r"smsp__average_warps_issue_stalled_(\w+)_per_issue_active\.ratio")
-_ISSUING = ("selected", "not_selected")  # Triage: the warp issued or was eligible, not a stall
 _LOCAL = (
     "l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum",
     "l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum",
@@ -566,7 +579,7 @@ def _triage(m: dict[str, Any], stalls: list[dict[str, Any]], limiter: str | None
 def _top_stalls(v: dict[str, float]) -> list[dict[str, Any]]:
     """Return the three largest warp stall reasons, in warps stalled per issued instruction."""
     found = ((g[1], x) for name, x in v.items() if (g := _STALL.fullmatch(name)))
-    stalls = {reason: x for reason, x in found if reason not in _ISSUING}
+    stalls = {reason: x for reason, x in found if reason not in NON_STALL_REASONS}
     total = sum(stalls.values())
     return [
         {"reason": reason, "warps_per_issue": round(x, 2), "share_pct": round(100 * x / total, 1)}
@@ -661,123 +674,98 @@ def ncu_raw_kernels(
     dram_bytes / min_bytes per launch and, with measured_gbs, memory_share() for a launch
     without DRAM metrics; both mean most when one call of the target is one kernel.
     """
-    text = Path(raw_csv).read_text(encoding="utf-8-sig")
-    rows = _csv_table(text, "ID")
-    if rows is None:
-        return {
-            "error": "could not find the ncu details ('Metric Name') or raw ('ID') CSV header",
-            "head": text.splitlines()[:5],
-        }
-    units = rows[0] if rows and rows[0].get("ID") == "" else {}
-    launches = []
-    for r in rows:
-        if not (r.get("ID") or "").strip().isdigit():
-            continue
-        k = _launch(r)
+    return _read_csv(raw_csv, n, "raw", calibration=(min_bytes, measured_gbs))
+
+
+def _raw(
+    rows: Iterator[_Row], units: _Row, min_bytes: float | None, measured_gbs: float | None
+) -> Iterator[_Result]:
+    for row in rows:
+        k = _launch(row)
         counters = {
             name: x
-            for name, cell in r.items()
-            if name and "__" in name and (x := _ncu_value(name, cell, units.get(name))) is not None
+            for name, cell in row.items()
+            if "__" in name and (x := _ncu_value(name, cell, units.get(name))) is not None
         }
         _populate_launch(k, counters, min_bytes, measured_gbs)
-        launches.append(k)
-    return {
-        "tool": "ncu",
-        "source": raw_csv,
-        "n_launches": len(launches),
-        "kernels": sorted(launches, key=lambda k: -(k.get("duration_us") or 0.0))[:n],
-    }
+        yield k
 
 
-_NOT_ISSUED = " (Not Issued)"
+def _launch_rows(rows: Iterator[_Row], units: _Row | None) -> Iterator[_Row]:
+    for row in rows:
+        if units is not None and not row["ID"].strip() and not row["Kernel Name"].strip():
+            units.update({k: v.strip() for k, v in row.items() if v.strip()})
+            continue
+        if not row["ID"].strip().isdigit() or not row["Kernel Name"].strip():
+            msg = "Expected a numeric launch ID and kernel name in Compute CSV."
+            raise ValueError(msg)
+        yield row
 
 
-def _stall_samples(r: dict[str, str]) -> float:
-    return parsing.num(r.get("Warp Stall Sampling (Not-issued Samples)")) or 0.0
+def _compute_table(launches: Iterator[_Result], n: int, *, details: bool) -> _Result:
+    count = 0
 
+    def duration(launch: _Result) -> float:
+        nonlocal count
+        count += 1
+        return float(launch.get("duration_us", -1))
 
-def _source_lines(p: Path) -> dict[str, str]:
-    """Map each SASS address to 'file:line source' from ncu's `--print-source cuda,sass` view."""
-    where: dict[str, str] = {}
-    if not p.exists():
-        return where
-    file = line = ""
-    for row in csv.reader(p.read_text().splitlines()):
-        match row:
-            case ["File Path", path, *_]:
-                file = Path(path).name
-            case ["Line No", *_]:
-                continue
-            case [number, source, _, *_] if number:
-                line = f"{file}:{number} {source.strip()}"[:160]
-            case [_, _, address, *_] if address not in ("-", "..."):
-                where[address] = line
-    return where
-
-
-def _hot(r: dict[str, str], total: float, where: dict[str, str]) -> dict[str, Any]:
-    samples = _stall_samples(r)
-    reasons = {
-        c.removeprefix("stall_").removesuffix(_NOT_ISSUED): parsing.num(x) or 0.0
-        for c, x in r.items()
-        if c.startswith("stall_") and c.endswith(_NOT_ISSUED)
-    }
-    for issuing in _ISSUING:
-        reasons.pop(issuing, None)
-    address = r.get("Address") or ""
-    item: dict[str, Any] = {
-        "address": address,
-        "sass": (r.get("Source") or "").strip(),
-        "stall_samples": round(samples),
-        "share_pct": round(100 * samples / total, 1),
-    }
-    reason = max(reasons, key=reasons.__getitem__, default=None)
-    if reason is not None and reasons[reason]:
-        item.update(top_stall=reason, top_stall_pct=round(100 * reasons[reason] / samples))
-    if address in where:
-        item["line"] = where[address]
-    return item
-
-
-def hot_instructions(sass_csv: str, lines_csv: str, n: int = 10) -> list[dict[str, Any]]:
-    """Return the n SASS instructions of each profiled kernel with the most stall samples.
-
-    sass_csv is `ncu --import <rep> --csv --page source --print-source sass` (Nsight Compute
-    2025.3.1: per launch a 'Kernel Name' row, then a header 'Address,Source,Warp Stall Sampling
-    (All Samples),Warp Stall Sampling (Not-issued Samples),...,stall_<reason> (Not Issued),...');
-    the first launch of each kernel counts. lines_csv is the same page with `--print-source
-    cuda,sass` ('File Path', 'Function Name', then 'Line No,Source,Address,Source,...' with each
-    source line followed by its SASS rows), read only to name each instruction's source line.
-    Stall samples are the not-issued ones; top_stall is the largest stall_* reason among them.
-    """
-    where = _source_lines(Path(lines_csv))
-    kernels: dict[str, list[dict[str, str]]] = {}
-    rows: list[dict[str, str]] | None = None
-    header: list[str] = []
-    for row in csv.reader(Path(sass_csv).read_text().splitlines()):
-        if row[:1] == ["Kernel Name"] and len(row) > 1:
-            rows = None if row[1] in kernels else kernels.setdefault(row[1], [])
-        elif row[:1] == ["Address"]:
-            header = row
-        elif rows is not None and header and row:
-            rows.append(dict(zip(header, row, strict=False)))
-    out = []
-    for name, launch in kernels.items():
-        total = sum(_stall_samples(r) for r in launch)
-        hot = [r for r in sorted(launch, key=_stall_samples, reverse=True)[:n] if _stall_samples(r)]
-        out.append(
-            {
-                "kernel": short_kernel_name(name),
-                "stall_samples": round(total),
-                "instructions": [_hot(r, total, where) for r in hot],
-            }
+    top = heapq.nlargest(n, launches, key=duration)
+    result: _Result = {"n_launches": count, "kernels": top}
+    if details:
+        result["hints_note"] = (
+            "Nsight estimates assume a single limiter and may overstate gains. "
+            "Check actual runtime with verify()."
         )
-    return out
+    return result
+
+
+def _read_csv(
+    path: str,
+    n: int,
+    expected: str,
+    *,
+    range_name: str = TIMED_RANGE,
+    calibration: tuple[float | None, float | None] = (None, None),
+) -> _Result:
+    if type(n) is not int or n < 1:
+        return {"error": "Expected a positive kernel count."}
+    try:
+        with Path(path).open(encoding="utf-8-sig", newline="") as file:
+            reader = csv.reader(file, skipinitialspace=True, strict=True)
+            layout, fields = _header(reader)
+            compute = layout in ("raw", "details")
+            tool = "ncu" if compute else "nsys"
+            if expected not in ("auto", layout) and not (compute and expected == "ncu"):
+                return {"error": f"Expected {expected} CSV, found {layout}."}
+            units: _Row = {}
+            if layout == "raw":
+                for i, field in enumerate(fields):
+                    if match := re.fullmatch(r"(.+?)\s*\[([^]]+)\]", field):
+                        fields[i] = match[1]
+                        units[match[1]] = match[2]
+            rows = _records(reader, fields, compute=compute)
+            if compute:
+                rows = _launch_rows(rows, units if layout == "raw" else None)
+                launches = (
+                    _raw(rows, units, *calibration)
+                    if layout == "raw"
+                    else _details(rows, *calibration)
+                )
+                result = _compute_table(launches, n, details=layout == "details")
+            else:
+                result = _nsys_kernels(rows, n, range_name if layout == "nvtx" else None)
+    except (OSError, ValueError, csv.Error, OverflowError) as exc:
+        return {"error": f"Cannot read Nsight CSV: {exc}"}
+    if not result["kernels"]:
+        return {"error": "Nsight CSV has a header but no kernel records."}
+    return {"tool": tool, "source": str(path), **result}
 
 
 def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict[str, Any]:
     """Read a saved profile CSV (from profile()) and return the n heaviest kernels.
 
+    tool='auto': recognize Compute, Systems or the hotkernel:timed NVTX kernel summary.
     tool='nsys': cuda_gpu_kern_sum CSV -> share of GPU time, calls, avg/med/min/max/std ns.
     tool='ncu': a details CSV (profile's default) -> per-launch duration, occupancy, DRAM / SM
     throughput %, registers per thread, a bound_hint and ncu's rule hints; a raw CSV
@@ -785,15 +773,6 @@ def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict[str, 
     rate, sectors per request, bank conflicts, local sectors, tensor pipe, occupancy limiter
     and the Compute Triage decision (traffic_ratio needs profile(), which knows min_bytes).
     """
-    p = Path(summary_csv)
-    if not p.exists():
-        return {"error": f"no such file: {summary_csv}"}
-    if tool == "nsys":
-        return _top_kernels_nsys(p, n)
-    if tool == "ncu":
-        with p.open(encoding="utf-8-sig") as f:
-            header = next((line for line in f if line.startswith(_NCU_HEADER)), "")
-        if "Metric Name" in header:
-            return ncu_details_kernels(summary_csv, n)
-        return ncu_raw_kernels(summary_csv, n)
-    return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}
+    if tool not in ("auto", "nsys", "ncu"):
+        return {"error": f"unknown tool '{tool}', use 'auto', 'nsys' or 'ncu'"}
+    return _read_csv(summary_csv, n, tool)

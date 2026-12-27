@@ -93,7 +93,8 @@ _INSTRUCTIONS = (
 _WORKFLOWS = {
     "nsight": (
         "Call inspect_nsight(result_file=target). Use view='kernels' for counters, "
-        "view='timeline' for recorded gaps or overlap. Follow next_offset only when needed. "
+        "view='timeline' on sqlite_file for gaps or overlap. With ncu_source=True use "
+        "view='instructions' for sampled stalls. Follow next_offset only when needed. "
         "Separate kernel replay metrics from end-to-end times. Do not infer GPU-wide idle "
         "time from trace gaps. Use report_results for an offline interactive report."
     ),

@@ -127,3 +127,29 @@
   .ns-row, .ns-detail, #ns-trace { break-inside: avoid }
   #ns-plot { overflow: visible; max-height: none }
 }
+
+#ns-source { margin: 22px 0; max-width: 100% }
+#ns-source .section-head { flex-wrap: wrap; gap: 10px }
+#ns-source h2 { font-size: 1rem }
+#ns-sample { max-width: 100%; background: var(--panel); border: 1px solid var(--rule); padding: 7px; border-radius: 5px; font-size: .82rem }
+#ns-coverage { color: var(--muted); font-size: .82rem; margin: 6px 0 12px }
+.ns-instruction-head { color: var(--muted); font-size: .78rem; border-bottom: 1px solid var(--rule) }
+.ns-instruction-head span:nth-child(3) { text-align: right }
+#ns-instructions summary code { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
+#ns-instructions small { font-size: .72rem; color: var(--muted) }
+.ns-instruction-head, #ns-instructions summary {
+  list-style: none; display: grid; align-items: center; gap: 14px;
+  grid-template-columns: minmax(225px, 1fr) 2fr 65px 14px; padding: 10px;
+}
+#ns-instructions code { overflow-wrap: anywhere; white-space: pre-wrap; font: 500 .8rem var(--mono) }
+#ns-instructions summary span:nth-child(3) { text-align: right; font: 500 .8rem var(--mono) }
+#ns-instructions details[open] svg { transform: rotate(90deg) }
+#ns-instructions details[open] { background: var(--panel) }
+#ns-instructions details > div { padding: 4px 10px 14px; display: grid; gap: 8px }
+#ns-instructions p { font-size: .82rem; margin: 0; color: var(--muted) }
+@container (max-width: 590px) {
+  #ns-instructions summary code { flex-direction: column; align-items: flex-start; gap: 3px }
+  .ns-instruction-head { font-size: .7rem }
+  .ns-instruction-head, #ns-instructions summary { grid-template-columns: minmax(0, 1.7fr) 1fr 48px 12px; gap: 5px; padding: 9px 0 }
+  #ns-instructions code { font-size: .755rem }
+}

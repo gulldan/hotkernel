@@ -8,7 +8,9 @@ function nsLead(r) {
   let text = esc(d.scope);
   if (r.tool === "ncu") {
     const timed = r.kernels.filter(row => row.duration_us != null).length;
-    const scope = timed > 1 ? "Longest of " + count(timed) + " timed launches"
+    const scope = r.brief.recorded_count > r.kernels.length
+      ? count(r.kernels.length) + " of " + nsLaunches(r.brief.recorded_count) + " saved"
+      : timed > 1 ? "Longest of " + count(timed) + " timed launches"
       : timed ? "One timed launch" : "";
     const counters = [["DRAM", m?.dram_throughput_pct], ["SM", m?.sm_throughput_pct]]
       .filter(([,v])=>v!=null).map(([label,v])=>`<b>${label} ${fmt(v,2)}%</b>`);
@@ -284,17 +286,54 @@ function nsTrace(r) {
   };
 }
 
+function nsInstructions(groups) {
+  const samples = groups.filter(g => g.instructions.length).sort((a,b) => b.stall_samples-a.stall_samples);
+  const root = byId("ns-source");
+  const choices = samples.map((group,i) => {
+    const label = group.label || group.kernel;
+    const duplicate = samples.some(other => other !== group && other.label === label);
+    return `<option value="${i}">${esc(label)}${duplicate ? " · " + count(group.stall_samples) + " samples" : ""}</option>`;
+  });
+  root.innerHTML = `<div class="section-head"><h2>Instruction stalls</h2>
+    <select aria-label="Sampled kernel" id="ns-sample">${choices.join("")}</select></div>
+    <p id="ns-coverage"></p><div id="ns-instructions"></div>`;
+  const select = byId("ns-sample");
+  function draw() {
+    const group = samples[select.selectedIndex];
+    select.title = group.name || group.kernel;
+    byId("ns-coverage").textContent = count(group.stall_samples) + " stall samples · First recorded launch";
+    const peak = group.instructions.reduce((max,row)=>Math.max(max,row.stall_samples),1);
+    const heading = '<div class="ns-instruction-head"><span>Instruction</span><span>Share</span><span>Samples</span></div>';
+    byId("ns-instructions").innerHTML = heading + group.instructions.map(row => {
+      const reason = row.top_stall ? String(row.top_stall).replaceAll("_", " ") : "";
+      const reasonShare = row.top_stall_pct == null ? "" : ` · ${pct(row.top_stall_pct)} of these samples`;
+      return `<details><summary>
+        <code>${esc(row.sass.trim().split(/\s+/)[0])}<small title="${esc(row.address)}">…${esc(String(row.address).slice(-5))}</small></code>
+        <span class="ns-cell"><i style="--width:${100*row.stall_samples/peak}%"></i><span>${pct(row.share_pct)}</span></span>
+        <span>${count(row.stall_samples)}</span>${nsArrow}</summary>
+        <div><code>${esc(row.address)}  ${esc(row.sass)}</code>
+        ${reason ? `<p>Leading stall · ${esc(reason)}${reasonShare}</p>` : ""}
+        ${row.line ? `<code>${esc(row.line)}</code>` : ""}</div>
+      </details>`;
+    }).join("");
+  }
+  select.onchange = draw;
+  draw();
+}
+
 function nsDiff(c) {
   if(!c?.matched) return "";
   const heading = "Compare with " + nsFile(c.baseline);
   const note=`<p>${esc(c.scope)} · ${count(c.matched)} matched · ${count(c.only_before)} only before · ${count(c.only_after)} only after</p>`;
+  const warning = c.count_changes ? '<p class="caution">Launch counts differ. A shorter total can come from fewer calls.</p>' : "";
   const rows=c.rows.map(row=>[
     `<span title="${esc(row.name)}">${esc(row.label)}</span>`,
+    `${count(row.before_calls)} → ${count(row.after_calls)}`,
     nsTime(row.before_us),nsTime(row.after_us),
-    `<span class="${row.delta_us>0?"caution":"positive"}">${row.delta_us>0?"+":row.delta_us<0?"−":""}${nsTime(Math.abs(row.delta_us))}</span>`,
+    `<span class="${row.before_calls!==row.after_calls || row.delta_us===0 ? "" : row.delta_us>0?"caution":"positive"}">${row.delta_us>0?"+":row.delta_us<0?"−":""}${nsTime(Math.abs(row.delta_us))}</span>`,
     row.change_pct==null?"—":fmt(row.change_pct)+"%",
   ]);
-  return detail(heading,note+(rows.length?table(["Kernel","Before","After","Change","Delta"],rows):""));
+  return detail(heading,note+warning+(rows.length?table(["Kernel","Launches","Before","After","Change","Delta"],rows):""));
 }
 
 function showNsight(r) {
@@ -309,11 +348,13 @@ function showNsight(r) {
     <div id="ns-charts">
     ${r.timeline?'<div id="ns-trace"></div>':""}
     ${r.kernels.length?'<div id="ns-rows"></div>':""}
-    <div class="ns-next"><h2>Next measurement</h2>${cause}<p>${esc(d.next_step)}</p></div>
+    ${r.brief.instruction_count ? '<section id="ns-source"></section>' : ""}
+    <div class="ns-next"><h2>${r.brief.instruction_count ? "Next step" : "Next measurement"}</h2>${cause}<p>${esc(d.next_step)}</p></div>
     ${nsDiff(r.comparison)}${transfers}
     ${detail("Capture details",`<p>${esc(nsFile(r.source))} · ${esc(d.scope)}</p>`+notes)}
     </div><div id="ns-agent" hidden></div></div>`;
   nsAgent(r.brief);
   const selectKernel = r.timeline ? nsTrace(r) : null;
   if (r.kernels.length) nsTable(r,selectKernel);
+  if (r.brief.instruction_count) nsInstructions(r.hot_instructions);
 }

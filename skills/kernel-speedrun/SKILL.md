@@ -61,7 +61,12 @@ omit launches. Read the original capture when those rows matter.
 - For a Systems SQLite export or native trace, use `view="timeline"`. Set `device`,
   `start_us` and `end_us` relative to the first recorded event on that device. Report
   gaps in recorded work separately from simultaneous kernel and copy activity. Gaps alone
-  cannot establish a CPU bottleneck or device-wide idleness.
+  cannot establish a CPU bottleneck or device-wide idleness. Reuse `sqlite_file` for paging.
+  Pass the same device and bounds to `report_results` to chart this interval.
+- For Compute stall samples captured with `ncu_source=True`, request `view="instructions"`
+  on the native capture or full profile JSON. Match by kernel, then inspect addresses
+  and any available source lines. Shares cover the first recorded launch per kernel.
+  Pass `include_source=True` to `report_results` when charting a native Compute capture.
 - With `view="summary"`, pass `baseline_file` from the same profiler and range.
   Compare Systems totals by kernel or Compute replay medians by kernel, grid and block.
   Check inputs and launch counts, then verify any gain on the unprofiled workload.

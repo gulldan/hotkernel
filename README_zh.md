@@ -43,6 +43,10 @@ hotkernel --offline nsight run.sqlite --view timeline --device 0 --start-us 100 
 
 时间轴从所选 GPU 的首个事件开始，以微秒计。重叠时间表示 kernel 和拷贝同时运行的时长。空白区间表示没有记录到 kernel、拷贝或内存填充，GPU 仍可能在做其他工作。`--baseline-file before.sqlite` 可比较两次记录中匹配的 kernel 组。请核对输入和采集条件，再测量完整模型的耗时。
 
+用 `report --device 0 --start-us 100 --end-us 600` 可生成同一时间段的 HTML。分页时请复用 `profile` 返回的 `sqlite_file`，将 `next_offset` 作为下一次请求的 `offset`。
+
+采集时设置 `tool="ncu", ncu_source=True`，把完整的 `profile` 结果保存为 `profile.json`。使用 `hotkernel --offline nsight profile.json --view instructions --summary`，或在 HTML 的 **Instruction stalls** 中查看每条指令的停顿样本。占比以该 kernel 首次启动时记录的停顿样本为分母。读取原生 Compute 报告时，可在装有 `ncu` 的机器上给 `report` 加上 `--include-source`。
+
 MCP 支持 `bottleneck(kind="nsight", target="run.sqlite")` 和 `inspect_nsight(result_file="run.sqlite", view="timeline")`。在 GPU 主机上调用 `profile(cmd=["python", "examples/profile_swiglu.py"], tool="nsys", capture_range=True)` 可采集新数据。[示例](examples/profile_swiglu.py)在预热后调用 `cudaProfilerStart()`，同步后调用 `cudaProfilerStop()`。
 
 ## 工作流程

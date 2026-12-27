@@ -1,10 +1,11 @@
 """Nsight Compute CSV layouts, units, and partial hardware counters."""
 
+import csv
 from pathlib import Path
 
 import pytest
 
-from hotkernel.profiling.reports import ncu_raw_kernels, top_kernels
+from hotkernel.profiling.reports import hot_instructions, ncu_raw_kernels, top_kernels
 
 _DRAM = "dram__throughput.avg.pct_of_peak_sustained_elapsed"
 _GPU_DRAM = "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed"
@@ -133,3 +134,134 @@ def test_repeated_ids_in_distinct_processes(tmp_path: Path) -> None:
         (k["process_id"], k["id"], k["duration_us"], k["metrics"]["dram_throughput_pct"])
         for k in result["kernels"]
     ] == [("9", "0", 2, 80), ("8", "0", 1, 20)]
+
+
+@pytest.mark.parametrize(
+    ("filename", "tool", "count"),
+    [
+        ("ncu_raw.csv", "ncu", 2),
+        ("nsys_cuda_gpu_kern_sum.csv", "nsys", 3),
+        ("nsys_nvtx_kern_sum.csv", "nsys", 1),
+    ],
+)
+def test_auto_detects_export_and_counts_all_rows(filename: str, tool: str, count: int) -> None:
+    result = top_kernels(str(Path(__file__).parent / "fixtures" / filename), n=1, tool="auto")
+    assert result["tool"] == tool
+    assert result.get("n_launches", result.get("n_kernels_total")) == count
+    assert len(result["kernels"]) == 1
+    if "nvtx" in filename:
+        assert result["range"] == "hotkernel:timed"
+        assert result["range_instances"] == 1
+        assert result["kernels"][0]["calls"] == 50
+
+
+def test_streaming_raw_csv_with_inline_units(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "raw.csv"
+    path.write_text(
+        "==PROF== Profiling\n"
+        f' "Kernel Name", "ID", "{_DURATION} [msecond]", "dram__bytes.sum [MiB]"\n'
+        "a,0,0.5,10\nb,1,2,4\nc,2,2,3\n",
+        encoding="utf-8-sig",
+    )
+    opened = 0
+    original = Path.open
+
+    def open_once(file: Path, *, encoding: str, newline: str) -> object:
+        nonlocal opened
+        opened += 1
+        return original(file, encoding=encoding, newline=newline)
+
+    monkeypatch.setattr(Path, "open", open_once)
+    result = top_kernels(str(path), n=1, tool="auto")
+    assert opened == 1
+    assert result["n_launches"] == 3
+    (kernel,) = result["kernels"]
+    assert kernel["id"] == "1"
+    assert kernel["duration_us"] == 2000
+    assert kernel["metrics"]["dram_bytes"] == 4 * 1024**2
+
+
+def test_auto_details_multiline_rule(tmp_path: Path) -> None:
+    path = tmp_path / "metrics.csv"
+    path.write_text(
+        "Kernel Name,ID,Metric Name,Metric Unit,Metric Value,Rule Name,Rule Description\n"
+        'copy,0,Duration,μs,9,,\ncopy,0,,,,Rate,"line one\nline two"\n'
+    )
+    (kernel,) = top_kernels(str(path), tool="auto")["kernels"]
+    assert kernel["duration_us"] == 9
+    assert kernel["hints"][0]["text"] == "line one\nline two"
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "ID,Kernel Name,Metric Name\n0,copy,Duration\n",
+        f"ID,Kernel Name,{_DURATION},{_DURATION}\n0,copy,1,2\n",
+        f"ID,Kernel Name,{_DURATION}\n0,copy,1\n1,copy\n",
+        f'ID,Kernel Name,{_DURATION}\n0,copy,1\n1,"broken,2\n',
+        _DETAILS + "bad,8,copy,Duration,ns,1\n",
+        "Name,Instances,Total Time (ns)\ncopy,1.5,10\n",
+        "Name,Instances,Total Time (ns)\ncopy,1,NaN\n",
+        "NVTX Range,Kernel Name,Kern Inst,Total Time (ns)\n:other,k,1,1\n",
+    ],
+)
+def test_bad_export_never_returns_partial_rankings(tmp_path: Path, broken: str) -> None:
+    path = tmp_path / "broken.csv"
+    path.write_text(broken)
+    result = top_kernels(str(path), n=1, tool="auto")
+    assert "error" in result
+    assert "kernels" not in result
+
+
+_SASS = "Address,Source,Warp Stall Sampling (Not-issued Samples),stall_wait (Not Issued)\n"
+
+
+def test_sass_matches_source_by_full_name_and_preserves_quoted_lines(tmp_path: Path) -> None:
+    sass, lines = tmp_path / "source.csv", tmp_path / "lines.csv"
+    sass.write_bytes(
+        (
+            f"Kernel Name,first(int)\n{_SASS}"
+            '0x9,unranked,2,2\n0x1,"LDG ""q"",\r\nR1",7,4\n0x2,ignored,7,1\n0x3,missing,n/a,0\n'
+            f"Kernel Name,first(int)\n{_SASS}0x1,repeat,200,100\n"
+            f"Kernel Name,first(float)\n{_SASS}0x1,other,3,-\n"
+        ).encode()
+    )
+    lines.write_bytes(
+        b"File Path,/path/a.cu\nFunction Name,first(int)\nLine No,Source,Address,Source\n"
+        b'1,"a, ""x""\r\nline",-,-\n,,0x1,LDG\n'
+        b"File Path,b.cu\nFunction Name,first(float)\nLine No,Source,Address,Source\n"
+        b'8,b,-,-\n,,0x1,MOV\n"unread tail'
+    )
+    first, other = hot_instructions(str(sass), str(lines), 1)
+    assert first["kernel"] == other["kernel"] == "first"
+    assert first["name"] == "first(int)"
+    assert first["stall_samples"] == 16
+    (hot,) = first["instructions"]
+    assert hot["share_pct"] == 43.8
+    assert hot["line"] == 'a.cu:1 a, "x"\r\nline'
+    assert hot["sass"] == 'LDG "q",\r\nR1'
+    assert other["instructions"][0]["line"] == "b.cu:8 b"
+    assert "top_stall" not in other["instructions"][0]
+
+
+def test_sass_distinguishes_zero_from_unavailable_samples(tmp_path: Path) -> None:
+    sass = tmp_path / "source.csv"
+    sass.write_text(
+        f"Kernel Name,absent\n{_SASS}0x9,load,[N/A],-\n"
+        f"Kernel Name,idle\n{_SASS}0x1,NOP,0,0\n"
+        f"Kernel Name,absent\n{_SASS}0x9,load,9,4\n"
+    )
+    (kernel,) = hot_instructions(str(sass), str(tmp_path / "missing.csv"))
+    assert kernel["name"] == "idle"
+    assert kernel["stall_samples"] == 0
+    assert kernel["instructions"] == []
+
+
+@pytest.mark.parametrize("row", ["0x1,short,2", "0x1,neg,-1,1", "0x1,bad,NaN,1", '0x1,"broken,2,1'])
+def test_bad_sass_rejects_partial_results(tmp_path: Path, row: str) -> None:
+    sass = tmp_path / "source.csv"
+    sass.write_text(f"Kernel Name,copy\n{_SASS}0x2,valid,10,1\n{row}\n")
+    with pytest.raises((ValueError, csv.Error)):
+        hot_instructions(str(sass), str(tmp_path / "lines.csv"), 1)

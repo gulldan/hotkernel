@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
+import statistics
 from contextlib import closing
 from typing import TYPE_CHECKING
 
@@ -12,6 +14,7 @@ import pytest
 
 from hotkernel.profiling.insights import inspect_nsight
 from hotkernel.profiling.timeline import read_timeline
+from hotkernel.report import report_results
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -127,6 +130,85 @@ def test_empty_gap_and_second_device(capture: str) -> None:
     assert second["memory_transfers"]["copies"] == []
 
 
+def test_pages_in_clipped_window_preserve_totals(capture: str) -> None:
+    full = read_timeline(capture, start_us=4, end_us=14)
+    window = full["timeline"]
+    for offset, next_offset in ((0, 2), (2, 4), (4, None), (100_002, None)):
+        result = read_timeline(capture, start_us=4, end_us=14, offset=offset, limit=2)
+        assert result["kernels"] == full["kernels"]
+        assert result["memory_transfers"] == full["memory_transfers"]
+        assert result["timeline"] == {
+            **window,
+            "offset": offset,
+            "next_offset": next_offset,
+            "truncated": True,
+            "events": window["events"][offset : offset + 2],
+        }
+
+
+def test_tied_events_have_stable_page_order(capture: str) -> None:
+    with closing(sqlite3.connect(capture)) as db, db:
+        db.executemany(
+            "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (2, ?, 100, 200, ?, NULL)",
+            [(2, 13), (1, 13), (1, 12)],
+        )
+    pages = [
+        read_timeline(capture, device=2, limit=1, offset=i)["timeline"]["events"][0]
+        for i in range(3)
+    ]
+    assert [(e["stream"], e["name"]) for e in pages] == [
+        (1, "void model::reduce<float>()"),
+        (1, "fill"),
+        (2, "fill"),
+    ]
+
+
+@pytest.mark.parametrize("offset", [-1, True, 1.5])
+def test_invalid_offset(capture: str, offset: int) -> None:
+    assert "offset" in read_timeline(capture, offset=offset)["error"]
+
+
+def test_unused_names_are_never_decoded(capture: str) -> None:
+    with closing(sqlite3.connect(capture)) as db, db:
+        db.execute("INSERT INTO StringIds VALUES (14, CAST(x'ff' AS TEXT))")
+        db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 1, 29000, 30000, 14, NULL)")
+    assert read_timeline(capture, end_us=17)["timeline"]["event_count"] == 7
+    assert "error" in read_timeline(capture)
+
+
+def test_select_window_before_decoding_inline_names(capture: str) -> None:
+    with closing(sqlite3.connect(capture)) as db, db:
+        db.execute(
+            "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL "
+            "VALUES (2, 0, 0, 1000, CAST(x'ff' AS TEXT), NULL)"
+        )
+        db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (2, 0, 1000, 2000, 'x', NULL)")
+    assert read_timeline(capture, device=2, start_us=1)["kernels"][0]["name"] == "x"
+
+
+@pytest.mark.parametrize("samples", [[1, 2, 2, 2, 10], [1, 1, 2, 3, 4, 4], [1, 1, 1]])
+def test_repeated_durations_preserve_sample_statistics(capture: str, samples: list[int]) -> None:
+    durations = [10**14 + n for n in samples]
+    with closing(sqlite3.connect(capture)) as db, db:
+        db.executemany(
+            "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (2, 1, 0, ?, 12, NULL)",
+            [(n,) for n in durations],
+        )
+    row = read_timeline(capture, device=2, offset=1, limit=1)["kernels"][0]
+    assert row["calls"] == len(durations)
+    assert row["total_ns"] == sum(durations)
+    assert row["med_ns"] == statistics.median(durations)
+    assert row["std_ns"] == pytest.approx(statistics.stdev(durations))
+
+
+def test_malformed_stream_is_a_serializable_error(capture: str) -> None:
+    with closing(sqlite3.connect(capture)) as db, db:
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET streamId = x'ff'")
+    result = read_timeline(capture)
+    assert "streamId" in result["error"]
+    json.dumps(result, allow_nan=False)
+
+
 def test_longest_gap_covers_hidden_events_and_window_edges(capture: str) -> None:
     def longest(start: float, end: float) -> object:
         return read_timeline(capture, start_us=start, end_us=end, limit=1)["timeline"][
@@ -219,3 +301,21 @@ def test_missing_and_malformed_files(tmp_path: Path) -> None:
     assert "deviceId" in read_timeline(str(path))["error"]
     path.write_text("invalid SQLite")
     assert "error" in read_timeline(str(path))
+
+
+def test_mcp_paging_and_report_use_identical_windows(capture: str, tmp_path: Path) -> None:
+    file = tmp_path / "trace.html"
+    start, end = 2.0, 10.0
+    page = inspect_nsight(capture, view="timeline", limit=2, start_us=start, end_us=end)
+    assert page["next_offset"] == 2
+    rest = inspect_nsight(capture, view="timeline", offset=2, start_us=start, end_us=end)
+    assert rest["next_offset"] is None
+    assert report_results([capture], str(file), start_us=start, end_us=end)["workloads"] == 1
+    match = re.search(r'id="runs"[^>]*>(.*?)</script>', file.read_text(), re.DOTALL)
+    assert match
+    (profile,) = json.loads(match[1])
+    assert profile["timeline"]["events"] == page["timeline"]["events"] + rest["timeline"]["events"]
+    assert (
+        profile["timeline"]["busy_us"] == rest["timeline"]["busy_us"] == page["timeline"]["busy_us"]
+    )
+    assert inspect_nsight(capture, view="timeline", offset=100001)["timeline"]["events"] == []

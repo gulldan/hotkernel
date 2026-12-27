@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import base64
-import csv
 import json
-import math
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 from hotkernel.profiling import insights
-from hotkernel.report.labels import kernel_label
+from hotkernel.profiling.labels import kernel_label
+from hotkernel.results import (
+    FULL_WINDOW,
+    INPUT_ERRORS,
+    Window,
+    load_result,
+    nonnegative,
+    normalize,
+    read_json,
+)
 
 Result = dict[str, Any]
 _ASSETS = Path(__file__).parent
@@ -22,23 +29,14 @@ def _rows(value: object) -> bool:
     return isinstance(value, list) and all(isinstance(row, dict) for row in value)
 
 
-def _number(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    )
-
-
 def _model(data: Result) -> bool:
     latency, profile = data.get("latency"), data.get("profile")
     return (
         isinstance(data.get("device"), dict)
         and isinstance(latency, dict)
-        and all(_number(latency.get(k)) for k in ("p50_ms", "p95_ms", "n"))
+        and all(nonnegative(latency.get(k)) for k in ("p50_ms", "p95_ms", "n"))
         and isinstance(latency.get("samples_ms", []), list)
-        and all(_number(v) for v in latency.get("samples_ms", []))
+        and all(nonnegative(v) for v in latency.get("samples_ms", []))
         and isinstance(profile, dict)
         and _rows(profile.get("kernels"))
         and all(_rows(profile.get(k, [])) for k in ("ops", "cpu_ops", "stages"))
@@ -141,14 +139,14 @@ def check_output(output: str) -> str | None:
 
 def _nsight_views(runs: list[Result], kinds: list[str]) -> list[Result]:
     views = []
-    first: dict[tuple[str, str], Result] = {}
+    first: dict[tuple[str, str, str], Result] = {}
     for data, kind in zip(runs, kinds, strict=True):
         if kind != "nsight":
             views.append(data)
             continue
-        capture = insights.normalize(data, data.get("source") or data.get("report") or "Profile")
+        capture = normalize(data, data.get("source") or data.get("report") or "Profile")
         capture["brief"] = insights.brief(capture)
-        key = capture["tool"], str(capture.get("range", ""))
+        key = insights.comparison_key(capture)
         if key in first:
             capture["comparison"] = insights.compare_profiles(first[key], capture)
         else:
@@ -172,48 +170,53 @@ def render_report(runs: list[Result], output: str, *, searches_only: bool = Fals
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x", encoding="utf-8") as file:
             file.write(html)
-    except (
-        TypeError,
-        ValueError,
-        ArithmeticError,
-        OSError,
-        RecursionError,
-        LookupError,
-        AttributeError,
-    ) as exc:
+    except INPUT_ERRORS as exc:
         return {"error": str(exc)}
     return {"report": str(path), "workloads": len(runs)}
 
 
-def from_files(results: list[str], output: str, *, searches_only: bool = False) -> Result:
-    """Load all inputs before creating the output file."""
+def from_files(
+    results: list[str],
+    output: str,
+    *,
+    searches_only: bool = False,
+    window: Window = FULL_WINDOW,
+    include_source: bool = False,
+) -> Result:
+    """Check the output before invoking an expensive native export."""
+    if (error := check_output(output)) is not None:
+        return {"error": error}
     try:
         runs = [
-            json.loads(Path(f).read_text(encoding="utf-8"))
+            read_json(Path(file))
             if searches_only
-            else insights.load_result(f)
-            for f in results
+            else load_result(file, window=window, include_source=include_source)
+            for file in results
         ]
-    except (
-        TypeError,
-        ValueError,
-        ArithmeticError,
-        OSError,
-        RecursionError,
-        LookupError,
-        AttributeError,
-        csv.Error,
-    ) as exc:
+    except INPUT_ERRORS as exc:
         return {"error": str(exc)}
     return render_report(runs, output, searches_only=searches_only)
 
 
-def report_results(results: list[str], output: str) -> Result:
+def report_results(  # noqa: PLR0913 -- keyword arguments are exposed as individual MCP fields
+    results: list[str],
+    output: str,
+    *,
+    device: int = 0,
+    start_us: float | None = None,
+    end_us: float | None = None,
+    include_source: bool = False,
+) -> Result:
     """Turn saved results into an offline interactive HTML report without running workloads.
 
     Supply CPU or model JSON, profile/top_kernels JSON, Nsight CSV or SQLite exports,
-    or native reports via local nsys/ncu, in tab order. Compare like captures against
-    the first of their kind. Use an unused .html path. Give the user the local path.
-    The file embeds the supplied measurements and may include paths and commands.
+    or native reports via local nsys/ncu, in tab order. Use device and time bounds
+    only for Systems SQLite or .nsys-rep files. Times start at the device's first
+    event. Set include_source=True to read sampled instructions in native Compute
+    reports. Saved profile JSON already carries any collected samples.
+    Compare similar captures against the first of their kind. Use an unused
+    local .html path. The file may include paths, source snippets and commands.
     """
-    return from_files(results, output)
+    return from_files(
+        results, output, window=Window(device, start_us, end_us), include_source=include_source
+    )

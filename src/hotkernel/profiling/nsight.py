@@ -13,8 +13,6 @@ from hotkernel.device import calibration, info
 from hotkernel.profiling import capture, reports, transfers
 from hotkernel.runtime import interpreter, parsing, process, toolchain
 
-TIMED_RANGE = "hotkernel:timed"  # the NVTX range a hotkernel target opens around its timed loop
-
 # The sections behind Compute Triage decisions 1-5: launch, occupancy, issue, warp stalls,
 # pipes and memory tables, named one by one rather than added to a --set.
 _TRIAGE_SECTIONS = (
@@ -238,7 +236,10 @@ def _nsys(
     }
     if Path(rep + ".sqlite").is_file():
         out["sqlite_file"] = rep + ".sqlite"
-    timed = reports.timed_kernels(rep + "_nvtx_kern_sum.csv", 10, TIMED_RANGE)
+    if "error" in parsed:
+        out["error"] = f"Could not parse nsys kernel summary: {parsed['error']}"
+        return out
+    timed = reports.timed_kernels(rep + "_nvtx_kern_sum.csv", 10, reports.TIMED_RANGE)
     if timed is not None:
         out["timed"] = timed
     return out
@@ -301,6 +302,7 @@ def _ncu(
         "report": report,
         f"{page}_csv": csv_path,
         "top": parsed.get("kernels"),
+        "n_launches": parsed.get("n_launches"),
         "parse_error": parsed.get("error"),
         "note": _NCU_NOTE,
     }
@@ -309,16 +311,7 @@ def _ncu(
         asked = ran[ran.index("--metrics") + 1].split(",") if "--metrics" in ran else []
         out["metrics_absent"] = [m for m in _TRIAGE_METRICS if m not in asked]
     if "source" in pages:
-        sass_csv, lines_csv = f"{rep}.source.csv", f"{rep}.lines.csv"
-        failed = capture.import_compute(exe, report, sass_csv, "source", timeout)
-        if failed is not None:
-            out["source_error"] = failed
-            return out
-        capture.import_compute(
-            exe, report, lines_csv, "lines", timeout
-        )  # no line info: no line names
-        out["source_csv"] = sass_csv
-        out["hot_instructions"] = reports.hot_instructions(sass_csv, lines_csv)
+        out.update(capture.import_source(exe, report, rep, timeout))
     return out
 
 

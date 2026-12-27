@@ -8,8 +8,10 @@ from typing import Any
 import pytest
 
 from hotkernel.profiling import nsight
-from hotkernel.profiling.capture import exported_profile
+from hotkernel.profiling.capture import exported_profile, source_counters
 from hotkernel.runtime import process, toolchain
+
+_FIXTURES = Path(__file__).parent / "fixtures"
 
 
 @pytest.mark.parametrize("suffix", [".nsys-rep", ".ncu-rep", ".ncu-repz"])
@@ -104,7 +106,7 @@ def test_nsys_capture_range_and_sqlite_export(
         assert cmd[1] == "stats"
         if enabled:
             Path(cmd[cmd.index("--output") + 1] + ".sqlite").touch()
-        csv = Path(__file__).parent / "fixtures/nsys_cuda_gpu_kern_sum.csv"
+        csv = _FIXTURES / "nsys_cuda_gpu_kern_sum.csv"
         return {"returncode": 0, "stdout": csv.read_text()}
 
     monkeypatch.setattr(toolchain, "find_tool", lambda name: name)
@@ -134,3 +136,99 @@ def test_ncu_capture_range(
         assert cmd[cmd.index("--profile-from-start") + 1] == "off"
     else:
         assert "--profile-from-start" not in cmd
+
+
+def test_nsys_parse_error_retains_trace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def run(cmd: list[str], **_: object) -> dict[str, Any]:
+        if cmd[1] == "profile":
+            return {"returncode": 0, "wall_s": 1}
+        Path(cmd[cmd.index("--output") + 1] + ".sqlite").touch()
+        return {"returncode": 0, "stdout": "unexpected format"}
+
+    monkeypatch.setattr(toolchain, "find_tool", lambda name: name)
+    monkeypatch.setattr(process, "run", run)
+    result = nsight.profile(["target"], out_dir=str(tmp_path))
+    assert "nsys" in result["error"]
+    assert result["report"].endswith(".nsys-rep")
+    assert Path(result["sqlite_file"]).is_file()
+    assert Path(result["summary_csv"]).read_text() == "unexpected format"
+
+
+def test_ncu_launch_count_covers_full_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def run(cmd: list[str], **_: object) -> dict[str, Any]:
+        if "-o" in cmd:
+            Path(cmd[cmd.index("-o") + 1] + ".ncu-rep").touch()
+        elif "--import" in cmd:
+            fields, units, row = (_FIXTURES / "ncu_raw.csv").read_text().splitlines()[:3]
+            launches = [row.replace('"0"', f'"{i}"', 1) for i in range(12)]
+            Path(cmd[-1]).write_text("\n".join([fields, units, *launches]))
+        return {"returncode": 0, "stdout": "", "stderr": "", "cmd": cmd}
+
+    monkeypatch.setattr(toolchain, "find_tool", lambda name: name)
+    monkeypatch.setattr(process, "run", run)
+    result = nsight.profile(["target"], tool="ncu", out_dir=str(tmp_path), ncu_triage=True)
+    assert result["n_launches"] == 12
+    assert len(result["top"]) == 10
+
+
+@pytest.mark.parametrize("suffix", [".ncu-rep", ".ncu-repz"])
+def test_source_counters_import_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    path = tmp_path / f"saved{suffix}"
+    path.touch()
+    outputs = []
+
+    def run(cmd: list[str], **_: object) -> dict[str, int]:
+        assert cmd[:7] == [
+            "ncu",
+            "--import",
+            str(path),
+            "--csv",
+            "--page",
+            "source",
+            "--print-source",
+        ]
+        out = Path(cmd[-1])
+        outputs.append(out)
+        page = cmd[7].replace(",", "_")
+        if page == "cuda_sass" and suffix == ".ncu-repz":
+            return {"returncode": 1}
+        out.write_bytes((_FIXTURES / f"ncu_source_{page}.csv").read_bytes())
+        return {"returncode": 0}
+
+    monkeypatch.setattr(toolchain, "find_tool", lambda name: name)
+    monkeypatch.setattr(process, "run", run)
+    (kernel,) = source_counters(path)
+    first = kernel["instructions"][0]
+    assert first["stall_samples"] > 0
+    assert ("line" in first) is (suffix == ".ncu-rep")
+    assert len(outputs) == 2
+    assert all(not output.parent.exists() for output in outputs)
+
+
+def test_source_counters_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "model.ncu-rep"
+    monkeypatch.setattr(toolchain, "find_tool", lambda _: None)
+    with pytest.raises(ValueError, match="Nsight Compute"):
+        source_counters(path.with_suffix(".nsys-rep"))
+    with pytest.raises(ValueError, match="Cannot find"):
+        source_counters(path)
+    path.touch()
+    with pytest.raises(ValueError, match=r"ncu.*HOTKERNEL_TOOL_DIRS"):
+        source_counters(path)
+    outputs = []
+
+    def run(cmd: list[str], **_: object) -> dict[str, int]:
+        out = Path(cmd[-1])
+        outputs.append(out)
+        out.write_text("unsupported capture version")
+        return {"returncode": 1}
+
+    monkeypatch.setattr(toolchain, "find_tool", lambda name: name)
+    monkeypatch.setattr(process, "run", run)
+    with pytest.raises(ValueError, match="unsupported capture version"):
+        source_counters(path)
+    assert not outputs[0].parent.exists()

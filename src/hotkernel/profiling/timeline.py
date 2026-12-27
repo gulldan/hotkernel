@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import math
 import sqlite3
-import statistics
-from collections import defaultdict
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
+from functools import lru_cache
+from itertools import accumulate
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from hotkernel.profiling.reports import short_kernel_name
+from hotkernel.profiling.labels import short_kernel_name
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 Result = dict[str, Any]
 _MAX_EVENTS = 100_000
@@ -43,14 +48,15 @@ def _activities(db: sqlite3.Connection, tables: set[str], device: int) -> str:
         if not {"start", "end", "deviceId"} <= columns:
             msg = f"{table} requires start, end and deviceId"
             raise ValueError(msg)
-        fields = ", ".join(col if col in columns else "NULL" for col in _OPTIONAL)
+        fields = ", ".join(col if col in columns else f"NULL AS {col}" for col in _OPTIONAL)
         query = (
-            f"SELECT start, end, '{kind}', {fields} FROM {table} "  # noqa: S608 -- fixed names above
+            f"SELECT start, end, '{kind}' AS kind, {fields} FROM {table} "  # noqa: S608
             "WHERE deviceId = :device AND typeof(start) = 'integer' AND typeof(end) = 'integer' "
             "AND end > start"
         )
         if kind == "kernel":
-            if not db.execute(query + " LIMIT 1", {"device": device}).fetchone():
+            exists = f"SELECT EXISTS ({query})"
+            if not db.execute(exists, {"device": device}).fetchone()[0]:
                 continue
             have_kernel = True
         parts.append(query)
@@ -115,32 +121,54 @@ class _Copies:
             self.size += size
 
 
-def _kernels(durations: dict[str, list[int]]) -> Result:
-    totals = {name: sum(values) for name, values in durations.items()}
-    total = sum(totals.values())
-    rows = []
-    for name, ns in sorted(totals.items(), key=lambda pair: (-pair[1], pair[0])):
-        values = durations[name]
-        rows.append(
-            {
-                "name": name,
-                "short_name": short_kernel_name(name),
-                "calls": len(values),
-                "total_ns": ns,
-                "time_pct": round(100 * ns / total, 3),
-                "avg_ns": ns / len(values),
-                "min_ns": min(values),
-                "max_ns": max(values),
-                "med_ns": statistics.median(values),
-                "std_ns": statistics.stdev(values) if len(values) > 1 else 0,
-            }
-        )
+def _kernel_stats(name: str, counts: Counter[int]) -> Result:
+    """Compute exact median and sample variance without expanding repeated durations."""
+    values = sorted(counts)
+    ranks = list(accumulate(counts[v] for v in values))
+    calls = ranks[-1]
+    low = values[bisect_right(ranks, (calls - 1) // 2)]
+    high = values[bisect_right(ranks, calls // 2)]
+    ns = sum(v * n for v, n in counts.items())
+    squares = sum(v * v * n for v, n in counts.items())
+    variance = (calls * squares - ns * ns) / (calls * (calls - 1)) if calls > 1 else 0
+    return {
+        "name": name,
+        "short_name": short_kernel_name(name),
+        "calls": calls,
+        "total_ns": ns,
+        "avg_ns": ns / calls,
+        "min_ns": values[0],
+        "max_ns": values[-1],
+        "med_ns": low if calls % 2 else (low + high) / 2,
+        "std_ns": math.sqrt(variance),
+    }
+
+
+def _kernels(durations: dict[str, Counter[int]]) -> Result:
+    rows = [_kernel_stats(name, counts) for name, counts in durations.items()]
+    rows.sort(key=lambda row: (-row["total_ns"], row["name"]))
+    total = sum(row["total_ns"] for row in rows)
+    for row in rows:
+        row["time_pct"] = round(100 * row["total_ns"] / total, 3)
     return {"n_kernels_total": len(rows), "total_gpu_time_ns": total, "kernels": rows}
 
 
-def _kernel_name(ids: list[Any], names: dict[int, str]) -> str:
+def _name_lookup(db: sqlite3.Connection, tables: set[str]) -> Callable[[int], str | None]:
+    """Look up only referenced StringIds. A trace also holds unrelated CPU and NVTX names."""
+
+    @lru_cache(maxsize=4096)
+    def lookup(key: int) -> str | None:
+        if "StringIds" not in tables:
+            return None
+        row = db.execute("SELECT value FROM StringIds WHERE id = ?", (key,)).fetchone()
+        return row[0] if row and isinstance(row[0], str) else None
+
+    return lookup
+
+
+def _kernel_name(ids: list[Any], lookup: Callable[[int], str | None]) -> str:
     for key in ids:
-        value = key if isinstance(key, str) else names.get(key)
+        value = lookup(key) if isinstance(key, int) else key
         if isinstance(value, str) and value:
             return value
     key = next((key for key in ids if key is not None), None)
@@ -154,18 +182,23 @@ class _Window:
     start: int
     end: int
     limit: int
+    offset: int
 
     def collect(
-        self, cursor: sqlite3.Cursor, names: dict[int, str], labels: dict[int, str]
+        self, cursor: sqlite3.Cursor, lookup: Callable[[int], str | None], labels: dict[int, str]
     ) -> Result:
         totals = defaultdict(_Coverage)
         active = _Coverage(last=self.start)
         gap = _Gap()
-        durations: dict[str, list[int]] = defaultdict(list)
+        durations: dict[str, Counter[int]] = defaultdict(Counter)
         copies: dict[int | None, _Copies] = defaultdict(_Copies)
         events = []
         count = 0
+        stop = self.offset + self.limit
         for begin, finish, kind, stream, op, size, *ids in cursor:
+            if not isinstance(stream, int | None) or not isinstance(op, int | None):
+                msg = "Expected integer streamId and copyKind when present"
+                raise TypeError(msg)
             start = max(self.start, begin - self.origin)
             end = min(self.end, finish - self.origin)
             gap.consider(active.last, start)
@@ -174,15 +207,15 @@ class _Window:
             if kind != "memset":
                 totals["kernel_or_copy"].add(start, end)
             if kind == "kernel":
-                name = _kernel_name(ids, names)
-                durations[name].append(end - start)
+                name = _kernel_name(ids, lookup)
+                durations[name][end - start] += 1
             elif kind == "copy":
                 name = labels.get(op) or "Memcpy"
                 copies[op].add(end - start, size if finish - begin == end - start else None)
             else:
                 name = "Memset"
             count += 1
-            if count <= self.limit:
+            if self.offset < count <= stop:
                 events.append(
                     {
                         "start_us": start / 1000,
@@ -211,7 +244,9 @@ class _Window:
                 "overlap_us": overlap / 1000,
                 "events": events,
                 "event_count": count,
-                "truncated": count > self.limit,
+                "offset": self.offset,
+                "next_offset": stop if stop < count else None,
+                "truncated": count > len(events),
                 "note": (
                     "Gaps have no recorded kernels, copies or memsets. Other work may be present. "
                     "Overlap counts concurrent kernels and copies. Kernel totals sum durations "
@@ -234,19 +269,21 @@ class _Window:
         }
 
 
-def read_timeline(
+def read_timeline(  # noqa: PLR0913, PLR0917
     sqlite_file: str,
     device: int = 0,
     start_us: float | None = None,
     end_us: float | None = None,
     limit: int = 2000,
+    offset: int = 0,
 ) -> Result:
     """Read recorded CUDA kernels, copies and memsets without running Nsight or a workload.
 
     Times are microseconds from the first event on this device. The half-open window
     [start_us, end_us) defaults to the full span and stops at the last event. Durations
     are clipped to the window. A copy group has null bytes if any copy is clipped or
-    lacks a byte count. The limit (1..100000) caps displayed events only.
+    lacks a byte count. Offset (zero-based) and limit (1..100000) affect displayed
+    events only. Follow timeline.next_offset until it is null.
     """
     try:
         if (
@@ -254,9 +291,11 @@ def read_timeline(
             or device < 0
             or type(limit) is not int
             or not 1 <= limit <= _MAX_EVENTS
+            or type(offset) is not int
+            or offset < 0
         ):
             return {
-                "error": "Require an integer device >= 0 and limit in 1..100000",
+                "error": "Require integer device and offset >= 0 and limit in 1..100000",
                 "source": sqlite_file,
             }
         path = Path(sqlite_file).expanduser().resolve()
@@ -282,21 +321,25 @@ def read_timeline(
                     "error": "The window must have positive duration within the recording",
                     "source": sqlite_file,
                 }
-            names = (
-                dict(db.execute("SELECT id, value FROM StringIds")) if "StringIds" in tables else {}
-            )
             labels = (
-                dict(db.execute("SELECT id, label FROM ENUM_CUDA_MEMCPY_OPER"))
+                dict(
+                    db.execute(
+                        "SELECT id, label FROM ENUM_CUDA_MEMCPY_OPER WHERE typeof(label) = 'text'"
+                    )
+                )
                 if "ENUM_CUDA_MEMCPY_OPER" in tables
                 else {}
             )
             rows = db.execute(
                 f"SELECT * FROM ({activity}) "  # noqa: S608 -- fixed projections
-                "WHERE start < :end AND end > :start ORDER BY start, end",
+                "WHERE start < :end AND end > :start "
+                "ORDER BY start, end, kind, streamId, demangledName, name, mangledName, shortName, "
+                "copyKind, bytes",
                 {"device": device, "start": origin + start, "end": origin + end},
             )
-            result = _Window(device, origin, start, end, limit).collect(rows, names, labels)
-    except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
+            window = _Window(device, origin, start, end, limit, offset)
+            result = window.collect(rows, _name_lookup(db, tables), labels)
+    except (OSError, RuntimeError, sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
         return {"error": str(exc), "source": sqlite_file}
     result["memory_transfers"]["sqlite_file"] = str(path)
     return {"tool": "nsys", "source": str(path), "device": device, **result}

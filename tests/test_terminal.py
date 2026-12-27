@@ -6,7 +6,7 @@ import re
 
 import pytest
 
-from hotkernel.report.labels import kernel_label
+from hotkernel.profiling.labels import kernel_label
 from hotkernel.terminal import render_terminal
 
 

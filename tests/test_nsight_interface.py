@@ -108,8 +108,7 @@ async def _call(client: ClientSession, name: str, **args: object) -> dict[str, A
     if name == "inspect_nsight":
         assert text.text.strip()
         assert not text.text.startswith("{")
-        if "offset" not in data:
-            assert text.text == data["summary"]
+        assert text.text == data["summary"]
     else:
         assert json.loads(text.text) == data
     return data
@@ -136,6 +135,10 @@ async def _session(output: Path) -> None:
             "end_us",
             "baseline_file",
         } <= inspect.input_schema["properties"].keys()
+        assert "instructions" in inspect.input_schema["properties"]["view"]["enum"]
+        assert {"device", "start_us", "end_us", "include_source"} <= tools[
+            "report_results"
+        ].input_schema["properties"].keys()
         prompt = await client.get_prompt("bottleneck", {"kind": "nsight", "target": _COMPUTE})
         assert isinstance(prompt, types.GetPromptResult)
         text = prompt.messages[0].content

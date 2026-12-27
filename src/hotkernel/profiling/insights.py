@@ -1,193 +1,34 @@
-"""Shared evidence for local Nsight reports and bounded MCP queries."""
+"""Findings, comparisons and paginated queries for saved Nsight profiles."""
 
 from __future__ import annotations
 
-import csv
-import json
-import math
-import sys
 from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from hotkernel.diagnosis import diagnosis_lines
-from hotkernel.profiling.capture import exported_profile
-from hotkernel.profiling.reports import short_kernel_name, timed_kernels, top_kernels
-from hotkernel.profiling.timeline import read_timeline
-from hotkernel.report.labels import kernel_label
+from hotkernel.profiling import capture
+from hotkernel.profiling.labels import nsight_label
+from hotkernel.results import (
+    COUNTERS,
+    FULL_WINDOW,
+    INPUT_ERRORS,
+    Window,
+    instruction_groups,
+    load_result,
+    normalize,
+    read_json,
+)
+from hotkernel.terminal import render_terminal
 
 Result = dict[str, Any]
-_NATIVE = {".nsys-rep", ".ncu-rep", ".ncu-repz"}
-_SQLITE = {".sqlite", ".sqlite3"}
+View = Literal["summary", "kernels", "timeline", "instructions"]
+Order = Literal["time", "dram", "traffic", "sm"]
 _MAX_PAGE = 100
-_MAX_EVENTS = 100_000
 _MS = 1000
-_COUNTERS = {
-    "dram_throughput_pct": "DRAM",
-    "sm_throughput_pct": "SM",
-    "memory_throughput_pct": "Memory",
-    "tensor_pipe_pct": "Tensor",
-    "achieved_occupancy_pct": "Occupancy",
-    "theoretical_occupancy_pct": "Occupancy limit",
-    "dram_bytes": "Traffic",
-}
-
-
-def _csv(path: Path) -> Result:
-    with path.open(encoding="utf-8-sig") as f:
-        header = next(
-            (line for line in f if line.lstrip('"').startswith(("ID", "Time (%)", "NVTX Range"))),
-            "",
-        )
-    if "NVTX Range" in header:
-        timed = timed_kernels(str(path), sys.maxsize, "hotkernel:timed")
-        if timed is None:
-            msg = "No hotkernel:timed range in the NVTX kernel summary."
-            raise ValueError(msg)
-        return {"tool": "nsys", **timed}
-    tool = "ncu" if "Kernel Name" in header else "nsys"
-    return top_kernels(str(path), sys.maxsize, tool)
-
-
-def _label(row: Result) -> str:
-    name = row["name"]
-    short = row.get("short_name") or short_kernel_name(name)
-    known = {"fused_kernel": "Fused", "conv_kernel": "Conv"}
-    label = str(kernel_label(name) or known.get(short) or short)
-    return (
-        label.replace("Matrix multiplication · ", "Matmul ")
-        .replace(" \N{MULTIPLICATION SIGN} ", "\N{MULTIPLICATION SIGN}")
-        .removesuffix(" operation")
-    )
-
-
-def _number(value: object) -> bool:
-    return (
-        isinstance(value, int | float)
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    )
-
-
-def _validate(row: Result, tool: str) -> None:
-    if not isinstance(row, dict) or not isinstance(row.get("name"), str):
-        msg = "Expected a kernel name on each row."
-        raise TypeError(msg)
-    if tool == "nsys":
-        if not all(_number(row.get(k)) for k in ("calls", "time_pct", "total_ns")):
-            msg = "Missing kernel time, share or count in Systems summary."
-            raise ValueError(msg)
-    else:
-        metrics = row.get("metrics", {})
-        if not isinstance(metrics, dict) or any(
-            k in metrics and not _number(metrics[k]) for k in _COUNTERS
-        ):
-            msg = "Invalid Compute counter."
-            raise ValueError(msg)
-        if row.get("duration_us") is not None and not _number(row["duration_us"]):
-            msg = "Invalid launch duration."
-            raise ValueError(msg)
-
-
-def normalize(data: Result, source: str) -> Result:
-    """Accept both HotKernel capture responses and saved top_kernels results."""
-    if data.get("error") or data.get("parse_error"):
-        raise ValueError(str(data.get("error") or data["parse_error"]))
-    tool = data.get("tool")
-    if tool not in ("ncu", "nsys"):
-        msg = "Expected a saved Nsight Compute or Systems profile."
-        raise ValueError(msg)
-    # An NVTX range excludes startup; whole-capture copy counts do not belong to that range.
-    body = (data.get("timed") or data) if tool == "nsys" else data
-    rows = body.get("kernels", body.get("top"))
-    timeline = body.get("timeline")
-    if not isinstance(rows, list) or (not rows and not (tool == "nsys" and timeline)):
-        msg = "No kernel rows or CUDA events. Supply a profile, not a summary or an empty trace."
-        raise ValueError(msg)
-    for row in rows:
-        _validate(row, tool)
-    field = "duration_us" if tool == "ncu" else "total_ns"
-    labelled: list[Result] = [{**r, "label": _label(r)} for r in rows]
-    labelled.sort(key=lambda r: -(r.get(field) or 0))
-    keys = (
-        "timeline",
-        "device",
-        "memory_transfers",
-        "range",
-        "n_launches",
-        "n_kernels_total",
-        "total_gpu_time_ns",
-        "metrics_absent",
-    )
-    result = {k: body[k] for k in keys if k in body}
-    if timeline is not None:
-        if tool != "nsys" or not _number(body.get("device")):
-            msg = "Expected a Systems device number for the timeline."
-            raise ValueError(msg)
-        _validate_timeline(timeline)
-    return {**result, "tool": tool, "source": source, "kernels": labelled}
-
-
-def _validate_timeline(t: Result) -> None:
-    fields = ("start_us", "end_us", "busy_us", "idle_us", "overlap_us", "event_count")
-    if not all(_number(t.get(k)) for k in fields) or t["end_us"] <= t["start_us"]:
-        msg = "Invalid timeline bounds or totals."
-        raise ValueError(msg)
-    if not isinstance(t.get("events"), list) or not all(
-        _number(e.get("start_us"))
-        and _number(e.get("end_us"))
-        and t["start_us"] <= e["start_us"] < e["end_us"] <= t["end_us"]
-        and e.get("kind") in ("kernel", "copy", "memset")
-        for e in t["events"]
-    ):
-        msg = "Invalid timeline events."
-        raise ValueError(msg)
-
-
-def load_result(
-    file: str,
-    *,
-    device: int = 0,
-    start_us: float | None = None,
-    end_us: float | None = None,
-    event_limit: int = 2000,
-) -> Result:
-    """Read only the explicit path. Never follow paths or commands embedded in JSON."""
-    path = Path(file).expanduser()
-    suffix = path.suffix.lower()
-    if suffix in _NATIVE:
-        with exported_profile(path) as export:
-            data = load_result(
-                str(export),
-                device=device,
-                start_us=start_us,
-                end_us=end_us,
-                event_limit=event_limit,
-            )
-            data["source"] = file
-            return data
-    if suffix in _SQLITE:
-        data = read_timeline(
-            str(path), device=device, start_us=start_us, end_us=end_us, limit=event_limit
-        )
-        if "memory_transfers" in data:
-            data["memory_transfers"].pop("sqlite_file", None)
-    else:
-        if device or start_us is not None or end_us is not None:
-            msg = "Device and time selection require Systems SQLite or .nsys-rep."
-            raise ValueError(msg)
-        if suffix == ".csv":
-            data = _csv(path)
-        else:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-            if not isinstance(data, dict):
-                msg = "Expected a JSON object."
-                raise TypeError(msg)
-            if data.get("tool") not in ("nsys", "ncu"):
-                return data
-    return normalize(data, file)
+_ORDER_METRIC = {"dram": "dram_throughput_pct", "traffic": "dram_bytes", "sm": "sm_throughput_pct"}
 
 
 def _time(us: float) -> str:
@@ -229,8 +70,8 @@ def _compute(rows: list[Result]) -> Result:
     if any(row.get("duration_us") is None for row in rows) and duration is not None:
         limits.append("Some launches lack durations. Ranking covers timed launches only.")
     evidence = [
-        f"{_COUNTERS[k]} {metrics[k]:g}% of peak"
-        for k in ("dram_throughput_pct", "sm_throughput_pct")
+        f"{label} {metrics[k]:g}% of peak"
+        for k, label in (("dram_throughput_pct", "DRAM"), ("sm_throughput_pct", "SM"))
         if k in metrics
     ]
     if "dram_bytes" in metrics:
@@ -330,7 +171,7 @@ def _compact(r: Result) -> Result:
     )
     out = {k: r[k] for k in keys if k in r}
     if metrics := r.get("metrics"):
-        out["metrics"] = {k: metrics[k] for k in _COUNTERS if k in metrics}
+        out["metrics"] = {k: metrics[k] for k in COUNTERS if k in metrics}
     if stalls := r.get("top_stalls"):
         out["top_stall"] = stalls[0]
     if limiter := r.get("occupancy_limiter"):
@@ -338,15 +179,35 @@ def _compact(r: Result) -> Result:
     return out
 
 
-def brief(data: Result) -> Result:
+def brief(data: Result, limit: int = 5) -> Result:
     """Build the same bounded finding for terminal, MCP and the HTML agent view."""
     rows = data["kernels"]
     d = _compute(rows) if data["tool"] == "ncu" else _systems(data)
     count = data.get("n_launches", data.get("n_kernels_total", len(rows)))
     if count > len(rows):
         d["limitations"].append(f"Only {len(rows)} of {count} rows are present in this export.")
-    out = {"tool": data["tool"], "source": data["source"], "row_count": len(rows), "diagnosis": d}
-    out["ranking"] = [_compact(row) for row in rows[:5]]
+    out = {
+        "tool": data["tool"],
+        "source": data["source"],
+        "row_count": len(rows),
+        "recorded_count": count,
+        "diagnosis": d,
+    }
+    if data["tool"] == "ncu" and count > len(rows):
+        d["scope"] = f"Nsight Compute · {len(rows)} of {count} recorded launches"
+    if samples := data.get("hot_instructions"):
+        out["instruction_count"] = sum(len(group["instructions"]) for group in samples)
+        if out["instruction_count"]:
+            d["next_tool"] = "inspect_nsight"
+            d["next_args"] = {"result_file": data["source"], "view": "instructions"}
+            d["next_step"] = (
+                "Check the leading stall reason at the selected instruction in Nsight Compute."
+            )
+            d["limitations"].append(
+                "Instruction samples cover the first recorded launch per kernel."
+            )
+    if limit:
+        out["ranking"] = [_compact(row) for row in rows[:limit]]
     if t := data.get("timeline"):
         out["device"] = data["device"]
         out["timeline"] = {
@@ -374,38 +235,59 @@ def brief(data: Result) -> Result:
                 f"Highest DRAM throughput · {peak['label']} #{peak.get('id', '?')} · "
                 f"{peak['metrics']['dram_throughput_pct']:g}% of peak"
             )
-    out["summary"] = "\n".join(diagnosis_lines(d))
+    if limit:
+        out["summary"] = "\n".join(diagnosis_lines(d))
     return out
 
 
-def _groups(data: Result) -> dict[tuple[str, ...], list[float]]:
-    groups: dict[tuple[str, ...], list[float]] = defaultdict(list)
+@dataclass
+class _Group:
+    calls: int = 0
+    times: list[float] = field(default_factory=list)
+
+
+def _groups(data: Result) -> dict[tuple[str, ...], _Group]:
+    groups = defaultdict(_Group)
     for row in data["kernels"]:
         if data["tool"] == "nsys":
-            groups[(row["name"],)].append(row["total_ns"] / 1000)
+            group = groups[(row["name"],)]
+            group.times.append(row["total_ns"] / 1000)
+            group.calls += row["calls"]
         elif row.get("duration_us") is not None:
             key = (row["name"], str(row.get("grid_size", "")), str(row.get("block_size", "")))
-            groups[key].append(row["duration_us"])
-    return groups
+            group = groups[key]
+            group.times.append(row["duration_us"])
+            group.calls += 1
+    return dict(groups)
+
+
+def comparison_key(data: Result) -> tuple[str, str, str]:
+    """Separate devices and capture scopes before matching individual kernel configurations."""
+    device = data.get("device")
+    if data["tool"] == "ncu":
+        device = sorted({str(k.get("device")) for k in data["kernels"] if k.get("device")})
+    return str(data["tool"]), str(data.get("range", "")), str(device)
 
 
 def compare_profiles(before: Result, after: Result) -> Result:
     """Compare measured times for matched kernels, never infer a model speedup."""
-    if before["tool"] != after["tool"] or before.get("range") != after.get("range"):
-        msg = "Compare profiles from the same tool and range."
+    if comparison_key(before) != comparison_key(after):
+        msg = "Compare profiles from the same tool, device and range."
         raise ValueError(msg)
     left, right = _groups(before), _groups(after)
     systems = before["tool"] == "nsys"
     reduce_time = sum if systems else median
     rows: list[Result] = []
     for key in left.keys() & right.keys():
-        base = reduce_time(left[key])
-        now = reduce_time(right[key])
+        base = reduce_time(left[key].times)
+        now = reduce_time(right[key].times)
         rows.append(
             {
                 "name": key[0],
-                "label": _label({"name": key[0]}),
+                "label": nsight_label(key[0]),
                 "configuration": list(key[1:]),
+                "before_calls": left[key].calls,
+                "after_calls": right[key].calls,
                 "before_us": base,
                 "after_us": now,
                 "change_pct": round((now / base - 1) * 100, 3) if base else None,
@@ -419,6 +301,7 @@ def compare_profiles(before: Result, after: Result) -> Result:
         if systems
         else "Median replay per kernel, grid and block",
         "matched": len(rows),
+        "count_changes": sum(r["before_calls"] != r["after_calls"] for r in rows),
         "only_before": len(left.keys() - right.keys()),
         "only_after": len(right.keys() - left.keys()),
         "rows": rows,
@@ -430,49 +313,88 @@ def _page(rows: list[Result], offset: int, limit: int) -> Result:
     return {"offset": offset, "next_offset": end if end < len(rows) else None, "matched": len(rows)}
 
 
-def _query(  # noqa: PLR0913, PLR0917
-    data: Result, view: str, kernel: str, order_by: str, offset: int, limit: int
-) -> Result:
-    out = brief(data)
-    if view == "summary":
-        return out
-    del out["ranking"]
-    if view == "timeline":
-        if "timeline" not in data:
-            msg = "Timeline needs an Nsight Systems SQLite export or .nsys-rep."
-            raise ValueError(msg)
-        t = data["timeline"]
-        count = t["event_count"]
-        out["timeline"]["events"] = t["events"][offset : offset + limit]
-        out["next_offset"] = offset + limit if offset + limit < min(count, _MAX_EVENTS) else None
-        out["timeline"]["truncated"] = len(t["events"]) < count
-        out["offset"] = offset
-        return out
-    if view != "kernels":
-        msg = "Choose summary, kernels or timeline."
-        raise ValueError(msg)
-    rows = [r for r in data["kernels"] if kernel.casefold() in r["name"].casefold()]
-    if order_by != "time":
-        metric = {
-            "dram": "dram_throughput_pct",
-            "traffic": "dram_bytes",
-            "sm": "sm_throughput_pct",
-        }[order_by]
+def _kernels(data: Result, kernel: str, order_by: Order) -> list[Result]:
+    name = kernel.casefold()
+    rows = [
+        r for r in data["kernels"] if name in r["name"].casefold() or name in r["label"].casefold()
+    ]
+    if order_by != "time" and rows:
+        metric = _ORDER_METRIC[order_by]
         if not any(metric in r.get("metrics", {}) for r in rows):
             msg = f"No {metric} measured for the matching rows."
             raise ValueError(msg)
         rows.sort(key=lambda r: -r.get("metrics", {}).get(metric, -1))
-    out.update(_page(rows, offset, limit))
-    out["kernels"] = rows[offset : offset + limit]
+    return rows
+
+
+def _instructions(file: str, kernel: str, offset: int, limit: int) -> Result:
+    path = Path(file).expanduser()
+    if path.suffix.lower() in {".ncu-rep", ".ncu-repz"}:
+        groups = capture.source_counters(path)
+    elif path.suffix.lower() == ".json":
+        groups = read_json(path).get("hot_instructions")
+    else:
+        groups = None
+    if groups is None or len(groups) == 0:
+        msg = "Use a Compute capture or saved profile JSON collected with ncu_source=True."
+        raise ValueError(msg)
+    rows = [
+        {
+            **inst,
+            "kernel": group.get("name") or group["kernel"],
+            "label": group["label"],
+            "kernel_samples": group["stall_samples"],
+        }
+        for group in instruction_groups(groups)
+        if kernel.casefold() in (group.get("name") or group["kernel"]).casefold()
+        or kernel.casefold() in group["label"].casefold()
+        for inst in group["instructions"]
+    ]
+    rows.sort(key=lambda r: -r["stall_samples"])
+    return {
+        "tool": "ncu",
+        "source": file,
+        "instructions": rows[offset : offset + limit],
+        **_page(rows, offset, limit),
+    }
+
+
+def _timeline(data: Result) -> Result:
+    if "next_offset" not in data.get("timeline", {}):
+        msg = "Timeline needs an Nsight Systems SQLite export or .nsys-rep."
+        raise ValueError(msg)
+    t = data["timeline"]
+    out = brief(data, limit=0)
+    out["timeline"].update(events=t["events"], truncated=t["truncated"])
+    out.update(offset=t["offset"], next_offset=t["next_offset"])
     return out
+
+
+def _validate_query(view: str, kernel: str, order_by: str, offset: int, limit: int) -> None:
+    if (
+        type(limit) is not int
+        or type(offset) is not int
+        or not 0 < limit <= _MAX_PAGE
+        or offset < 0
+    ):
+        msg = "Require limit in 1..100 and a nonnegative offset."
+        raise ValueError(msg)
+    if view not in get_args(View) or order_by not in get_args(Order):
+        msg = "Unknown Nsight view or sorting metric."
+        raise ValueError(msg)
+    if (view != "kernels" and order_by != "time") or (
+        view not in ("kernels", "instructions") and kernel
+    ):
+        msg = "Filter kernels or instructions by name. Only kernels can be sorted."
+        raise ValueError(msg)
 
 
 def inspect_nsight(  # noqa: PLR0913
     result_file: str,
     *,
-    view: Literal["summary", "kernels", "timeline"] = "summary",
+    view: View = "summary",
     kernel: str = "",
-    order_by: Literal["time", "dram", "traffic", "sm"] = "time",
+    order_by: Order = "time",
     offset: int = 0,
     limit: int = 5,
     device: int = 0,
@@ -482,49 +404,49 @@ def inspect_nsight(  # noqa: PLR0913
 ) -> Result:
     """Explain a saved Nsight report without running its workload.
 
-    Accept .sqlite, .csv, profile/top_kernels JSON, or native reports via local nsys/ncu.
-    Start with summary. For exact counters use kernels, optional kernel substring and
-    order_by (time, dram, traffic or sm). Diagnosis covers the entire requested window.
-    For Systems events use timeline. Bounds in us start at this device's first event.
-    Follow next_offset or narrow the time window. Pages contain 1..100 rows.
-    Pass baseline_file with summary for matched timing deltas, not a speedup verdict.
+    Read SQLite, CSV, profile/top_kernels JSON or a native file via local nsys/ncu.
+    Choose summary for the main finding, kernels for counters, instructions for sampled
+    stalls with ncu_source=True, or timeline for Systems events. Filter kernels and
+    instructions by name. Sort kernels by time, dram, traffic or sm. Diagnosis covers
+    the whole selected window. Times in µs start at this device's first event.
+    Use sqlite_file for repeated timeline queries. Follow next_offset for pages of
+    1..100 rows. Compare matching timings with baseline_file in the summary view.
     """
     try:
-        if not 0 < limit <= _MAX_PAGE or offset < 0:
-            return {"error": "Require limit in 1..100 and a nonnegative offset."}
-        if (view != "kernels" and (kernel or order_by != "time")) or (
-            baseline_file is not None and view != "summary"
-        ):
-            return {"error": "Use kernels for filtering/sorting, summary for baseline_file."}
-        if view == "timeline" and offset >= _MAX_EVENTS:
-            return {"error": "Narrow start_us and end_us to inspect beyond 100000 events."}
-        if view == "timeline":
-            limit = min(limit, _MAX_EVENTS - offset)
-        options = {
-            "device": device,
-            "start_us": start_us,
-            "end_us": end_us,
-            "event_limit": offset + limit if view == "timeline" else 1,
-        }
-        data = load_result(result_file, **options)
-        if data.get("tool") not in ("ncu", "nsys"):
-            return {"error": "Expected a saved Nsight report."}
-        out = _query(data, view, kernel, order_by, offset, limit)
-        if baseline_file is not None:
-            comparison = compare_profiles(load_result(baseline_file, **options), data)
-            rows = comparison["rows"]
-            comparison["rows"] = rows[offset : offset + limit]
-            out.update(_page(rows, offset, limit))
-            out["comparison"] = comparison
-    except (
-        OSError,
-        ValueError,
-        TypeError,
-        ArithmeticError,
-        LookupError,
-        AttributeError,
-        RecursionError,
-        csv.Error,
-    ) as exc:
+        _validate_query(view, kernel, order_by, offset, limit)
+        if baseline_file is not None and view != "summary":
+            return {"error": "Use summary with baseline_file."}
+        window = Window(device, start_us, end_us)
+        if view == "instructions":
+            if window != FULL_WINDOW:
+                return {"error": "Device and time selection require Systems SQLite or .nsys-rep."}
+            out = _instructions(result_file, kernel, offset, limit)
+        else:
+            raw = load_result(
+                result_file,
+                window=window,
+                event_limit=limit if view == "timeline" else 1,
+                event_offset=offset if view == "timeline" else 0,
+            )
+            data = normalize(raw, result_file)
+            if view == "timeline":
+                out = _timeline(data)
+            elif view == "kernels":
+                rows = _kernels(data, kernel, order_by)
+                out = brief(data, limit=0)
+                out.update(_page(rows, offset, limit), kernels=rows[offset : offset + limit])
+            elif baseline_file is not None:
+                before = load_result(baseline_file, window=window, event_limit=1)
+                comparison = compare_profiles(normalize(before, baseline_file), data)
+                rows = comparison["rows"]
+                comparison["rows"] = rows[offset : offset + limit]
+                out = brief(data, limit=0)
+                out.update(_page(rows, offset, limit), comparison=comparison)
+            elif offset:
+                return {"error": "Use kernels, instructions, timeline or a comparison with offset."}
+            else:
+                return brief(data, limit=limit)
+        out["summary"] = render_terminal(out)
+    except INPUT_ERRORS as exc:
         return {"error": f"Cannot inspect Nsight profile: {exc}"}
     return out
