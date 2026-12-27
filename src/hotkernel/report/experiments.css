@@ -1,0 +1,59 @@
+.ns-plan { margin-bottom: 18px; overflow-wrap: anywhere }
+.ns-plan > summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+.ns-plan > summary::-webkit-details-marker { display: none }
+.ns-plan > summary > span:first-child { flex: 1 1 420px; color: var(--muted); font-weight: 420; text-wrap: pretty }
+.ns-plan > summary strong { display: block; color: var(--ink); font-weight: 590; font-size: 1rem; margin-bottom: 3px; letter-spacing: -.015em }
+.ns-plan > summary span + span { color: var(--blue); display: flex; align-items: center; gap: 5px }
+.ns-plan[open] > summary svg { transform: rotate(90deg) }
+.ns-plan > details > summary { color: var(--muted) }
+.ns-plan p { max-width: 82ch }
+.ns-model { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 30px; margin: 16px 0; font-size: .86rem; color: var(--muted) }
+.ns-model input { display: block; width: 100%; margin: 8px 0; cursor: pointer }
+.ns-model b, .ns-model strong { color: var(--ink); font-weight: 540 }
+.ns-model span { display: block }
+.ns-model output { font-weight: 550; color: var(--blue) }
+#ns-views { display: flex; flex-wrap: wrap; gap: 0 clamp(10px,3cqw,32px); margin-bottom: 12px }
+#ns-views:empty { display: none }
+#ns-views button { min-height: 36px; font-weight: 540; font-size: .86rem; color: var(--muted); border-bottom: 2px solid transparent }
+#ns-views button[aria-pressed=true], #ns-views button:hover { color: var(--ink); border-color: var(--blue) }
+#ns-extra { overflow-wrap: anywhere; font-size: .88rem; margin: 16px 0 }
+#ns-extra summary > span { color: var(--muted); margin-left: 12px }
+#ns-extra p { font-size: .845rem; margin: 6px 0 12px; color: var(--muted); max-width: unset }
+#ns-extra p b { font-weight: 520; color: var(--ink) }
+#ns-extra button, #ns-export { margin-bottom: 15px }
+.ns-activity { display: grid; grid-template-columns: 150px minmax(0,1fr) 114px; gap: 10px; align-items: center; padding: 8px 0 }
+.ns-activity > span:first-child { text-transform: capitalize }
+.ns-activity > span:last-child { text-align: right; font: 500 .8rem var(--mono); white-space: nowrap }
+.ns-seq { display: flex; align-items: baseline; gap: 14px; border-top: 1px solid var(--rule); padding-top: 12px; font-weight: 520 }
+.ns-seq p { font-weight: 410 }
+.ns-seq > div { min-width: 0; text-wrap: pretty }
+.ns-seq b { flex: none; white-space: nowrap; font: 500 .88rem var(--mono); color: var(--blue) }
+.ns-counter { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 16px }
+.ns-windows { margin-bottom: 14px }
+.ns-window { display: grid; grid-template-columns: 60px 1fr 110px 106px; align-items: center; gap: 4px 14px; margin-bottom: 10px; font-size: .85rem }
+.ns-window > div { display: flex; width: var(--window); height: 12px; border-radius: 2px; overflow: hidden }
+.ns-window i:first-child { width: var(--busy); background: var(--blue) }
+.ns-window i + i { flex: 1; background: var(--red) }
+.ns-window span + div + span, .ns-window b { text-align: right; font: 500 .82rem var(--mono); white-space: nowrap }
+.ns-window b { color: var(--red) }
+@container (max-width: 520px) {
+  .ns-window { grid-template-columns: 1fr auto auto; column-gap: 8px }
+  .ns-window > div { grid-area: 2 / 1 / 3 / 4 }
+  #ns-views { gap: 0; justify-content: space-between }
+  #ns-views button { font-size: clamp(.7rem,3.55cqw,.83rem) }
+  #ns-extra summary > span { display: block; margin: 4px 0 0 15px }
+  .ns-plan > summary { padding-bottom: 0 }
+  .ns-plan[open] > summary { padding-bottom: 10px }
+  .ns-activity { grid-template-columns: 1fr 1fr; row-gap: 3px }
+  .ns-activity .ns-cell { grid-area: 2 / 1 / 3 / 3 }
+}
+
+@container (max-width: 700px) {
+  .ns-comparison :is(table,thead,tbody) { display: block }
+  .ns-comparison tr { display: grid; grid-template-columns: 1fr 1fr minmax(86px,1.14fr); gap: 5px 8px; padding: 10px 0; border-bottom: 1px solid var(--rule) }
+  .ns-comparison :is(td,th) { text-align: left; border: none; padding: 0; font-size: .8rem }
+  .ns-comparison :is(td,th):nth-child(1) { grid-column: 1 / 3; white-space: normal; overflow-wrap: anywhere; font-weight: 570 }
+  .ns-comparison :is(td,th):nth-child(2) { color: var(--muted); text-align: right }
+  .ns-comparison :is(td,th):nth-child(5) { min-width: 86px; text-align: right }
+  .ns-comparison :is(td,th):nth-child(6) { display: none }
+}

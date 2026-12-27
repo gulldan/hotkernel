@@ -9,10 +9,21 @@ def diagnosis_lines(diagnosis: dict[str, Any]) -> list[str]:
     """Keep the scope and uncertainty alongside the finding in text reports."""
     tool = diagnosis.get("next_tool")
     action = f"Next ({tool})" if tool else "Next"
+    experiment = diagnosis.get("recommendation")
+    test = (
+        [
+            experiment["evidence"],
+            f"Try  {experiment['title']} · {experiment['change']}",
+            f"Verify  {experiment['verify']}",
+        ]
+        if experiment
+        else []
+    )
     return [
         diagnosis["headline"],
         diagnosis["scope"],
         *diagnosis.get("evidence", []),
+        *test,
         *(f"Limit  {note}" for note in diagnosis["limitations"]),
-        f"{action}  {diagnosis['next_step']}",
+        *([] if experiment else [f"{action}  {diagnosis['next_step']}"]),
     ]

@@ -1,0 +1,31 @@
+.bench { padding-bottom: 40px; --eager: var(--blue); --graph: var(--green) }
+.bench h1 em { color: var(--graph) }
+.bench .chart-title { margin-bottom: 20px }
+.bench-bars > div { display: grid; grid-template-columns: 62px 1fr 95px; align-items: center; gap: 12px; margin: 12px 0; font-size: .91rem; font-weight: 550 }
+.bench-bars > div > div { background: var(--soft); border-radius: 3px }
+.bench-bars b { text-align: right; font: 500 .93rem var(--mono) }
+.bench-bars i { display: block; height: 16px; background: var(--eager); border-radius: 3px }
+.bench-bars div + div i { background: var(--graph) }
+.bench-bars + p { display: flex; flex-wrap: wrap; gap: 4px 22px; font-size: .86rem; color: var(--muted); margin-top: 18px; text-wrap: balance }
+.bench-bars + p b { color: var(--ink); font-weight: 550; white-space: nowrap }
+.bench-plot { display: flex; height: 180px; margin: 20px 0 25px; gap: 14px; font: 500 .76rem var(--mono); color: var(--muted) }
+.bench-axis { display: flex; flex-direction: column; text-align: right; justify-content: space-between; margin-block: -.75em; white-space: nowrap }
+#bench-pairs { display: flex; flex: 1; background: linear-gradient(var(--rule),var(--rule)) center/100% 1px no-repeat; border-block: 1px solid var(--rule) }
+#bench-pairs button { position: relative; flex: 1; min-width: 0 }
+#bench-pairs button[aria-pressed=true] { background: var(--soft); color: var(--ink) }
+#bench-pairs button span { position: absolute; left: 50%; transform: translateX(-50%); top: calc(100% + 6px) }
+#bench-pairs i { position: absolute; bottom: min(var(--a),var(--b)); height: max(calc(var(--a) - var(--b)),calc(var(--b) - var(--a))); width: 1px; background: var(--muted) }
+#bench-pairs button:before, #bench-pairs button:after { content: ""; position: absolute; z-index: 1; width: 8px; height: 8px; border-radius: 50%; left: 50%; transform: translate(-50%,50%); background: var(--eager); bottom: var(--a) }
+#bench-pairs button:after { bottom: var(--b); background: var(--graph) }
+#bench-readout { font-size: .855rem; display: flex; gap: 5px 20px; flex-wrap: wrap }
+#bench-readout b { font-weight: 550; color: var(--eager) }
+#bench-readout b + b { color: var(--graph) }
+.bench details { margin-top: 0 }
+@container (max-width: 580px) {
+  #bench-pairs button:not(:nth-child(5n+1)) span { display: none }
+  #bench-readout { display: grid; grid-template-columns: 1fr 1fr }
+  #bench-readout span:last-child { grid-area: 1 / 2 }
+  .bench-bars > div { grid-template-columns: 50px 1fr 78px; font-size: .83rem }
+  .bench-bars b { font-size: .81rem }
+  .bench-plot { gap: 7px; font-size: .68rem }
+}

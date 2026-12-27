@@ -14,7 +14,7 @@ function nsLead(r) {
       : timed ? "One timed launch" : "";
     const counters = [["DRAM", m?.dram_throughput_pct], ["SM", m?.sm_throughput_pct]]
       .filter(([,v])=>v!=null).map(([label,v])=>`<b>${label} ${fmt(v,2)}%</b>`);
-    text = [scope, counters.length ? counters.join(" · ") + " of peak" : ""].filter(Boolean).join(" · ");
+    text = [scope, counters.length ? counters.join(" · ") + " of peak" : ""].filter(Boolean).map(part=>`<span>${part}</span>`).join("");
   } else if (r.timeline?.longest_gap && d.focus === "gap") {
     const gap = r.timeline.longest_gap;
     text = `Longest gap <b>${nsTime(gap.duration_us)}</b> · Starts at <b>${nsTime(gap.start_us)}</b>`;
@@ -23,10 +23,19 @@ function nsLead(r) {
       (first.med_ns != null ? ` · Median <b>${nsTime(first.med_ns / 1000)}</b>` : "") +
       ` · Total <b>${nsTime(first.total_ns / 1000)}</b>`;
   }
+  if (r.timeline?.patterns?.graph_nodes) text += " · " + count(r.timeline.patterns.graph_nodes) + "&nbsp;graph&nbsp;nodes";
   const title = esc(d.headline).replace(/([\d,.]+ (?:ms|µs)|[\d,.]+%)/g, "<em>$1</em>")
     .replace(/Matmul (\d+×\d+)/g,"Matmul&nbsp;$1");
-  return `<div class="lead ns-lead"><div><h1>${title}</h1><p>${text}</p></div>
+  return `<div class="lead ns-lead"><div><h1>${title}</h1><p class="${r.tool === "ncu" ? "ns-counter" : ""}">${text}</p></div>
     <button class="ns-action" id="ns-toggle" aria-controls="ns-agent" aria-expanded="false">Agent brief</button></div>`;
+}
+
+function saveJson(json, filename) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([json], {type:"application/json"}));
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 5000);
 }
 
 function nsAgent(brief) {
@@ -54,13 +63,7 @@ function nsAgent(brief) {
     }
     setTimeout(() => button.textContent = "Copy text", 1600);
   };
-  byId("ns-save").onclick = () => {
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([json], {type:"application/json"}));
-    link.download = "nsight-brief.json";
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
-  };
+  byId("ns-save").onclick = () => saveJson(json, "nsight-brief.json");
 }
 
 function nsDetails(row) {
@@ -179,11 +182,12 @@ function nsTrace(r) {
     ["Copy overlap",t.overlap_us]];
   root.innerHTML=`<div class="ns-stats">${stats.map(([name,us])=>`<div>${name}<b>${nsTime(us)}</b></div>`).join("")}</div>`;
   if(!events.length) return;
-  const lanes = [...new Set(events.map(e=>e.stream))];
+  const lane = e=>e.lane ?? e.stream;
+  const lanes = [...new Set(events.map(lane))];
   const lookup = new Map(r.kernels.map(row=>[row.name,row.label]));
   const duration = e=>e.end_us-e.start_us;
   let selected = events.reduce((j,e,i)=>duration(e)>duration(events[j]) ? i : j,0);
-  let zoom=1, start=t.start_us;
+  let zoom=1, start=t.start_us, gap=t.longest_gap;
   const width=()=>span/zoom;
   const clamp = x=>Math.max(t.start_us,Math.min(t.end_us-width(),x));
   const name = e=>lookup.get(e.name) || e.name || e.kind;
@@ -224,9 +228,8 @@ function nsTrace(r) {
       if(e.end_us<=start||e.start_us>=end)return;
       const x=Math.max(0,dx(e.start_us)), size=Math.min(100,dx(e.end_us))-x;
       const color={kernel:"--blue",copy:"--green",memset:"--muted"}[e.kind];
-      grouped.get(e.stream).push(`<i data-event="${i}" style="left:${x}%;width:${size}%;background:var(${color})"></i>`);
+      grouped.get(lane(e)).push(`<i data-event="${i}" style="left:${x}%;width:${size}%;background:var(${color})"></i>`);
     });
-    const gap=t.longest_gap;
     if(gap && gap.start_us<end && gap.end_us>start) {
       const x=Math.max(0,dx(gap.start_us)), size=Math.min(100,dx(gap.end_us))-x;
       const space=(plot.clientWidth-43)*size/100;
@@ -252,7 +255,17 @@ function nsTrace(r) {
   }
   byId("ns-plus").onclick=()=>{zoom*=2;center();};
   byId("ns-minus").onclick=()=>{zoom/=2;center();};
-  byId("ns-zoom").onclick=()=>{zoom=1;center();};
+  byId("ns-zoom").onclick=()=>{zoom=1;gap=t.longest_gap;center();};
+  root.addEventListener("focusgap", event=>{
+    gap=event.detail;
+    const next=events.findIndex(e=>e.start_us===gap.end_us);
+    selected=next>=0 ? next : events.findIndex(e=>e.end_us===gap.start_us);
+    zoom=1;
+    while(zoom<64 && width()>=gap.duration_us*6) zoom*=2;
+    start=clamp((gap.start_us+gap.end_us-width())/2);
+    draw();
+    plot.focus({preventScroll:true});
+  });
   pan.oninput=()=>{
     start=clamp(t.start_us+(span-width())*Number(pan.value)/10000);
     const first=events.findIndex(e=>e.end_us>start && e.start_us<start+width());
@@ -322,9 +335,12 @@ function nsInstructions(groups) {
 }
 
 function nsDiff(c) {
-  if(!c?.matched) return "";
+  if(!c?.matched && !c?.windows) return "";
   const heading = "Compare with " + nsFile(c.baseline);
-  const note=`<p>${esc(c.scope)} · ${count(c.matched)} matched · ${count(c.only_before)} only before · ${count(c.only_after)} only after</p>`;
+  const counts = [count(c.matched)+" matched"];
+  if(c.only_before) counts.push(count(c.only_before)+" only before");
+  if(c.only_after) counts.push(count(c.only_after)+" only after");
+  const note=`<p>${esc(c.scope)} · ${counts.join(" · ")}</p>`;
   const warning = c.count_changes ? '<p class="caution">Launch counts differ. A shorter total can come from fewer calls.</p>' : "";
   const rows=c.rows.map(row=>[
     `<span title="${esc(row.name)}">${esc(row.label)}</span>`,
@@ -333,27 +349,33 @@ function nsDiff(c) {
     `<span class="${row.before_calls!==row.after_calls || row.delta_us===0 ? "" : row.delta_us>0?"caution":"positive"}">${row.delta_us>0?"+":row.delta_us<0?"−":""}${nsTime(Math.abs(row.delta_us))}</span>`,
     row.change_pct==null?"—":fmt(row.change_pct)+"%",
   ]);
-  return detail(heading,note+warning+(rows.length?table(["Kernel","Launches","Before","After","Change","Delta"],rows):""));
+  const list = rows.length ? table(["Kernel","Launches","Before","After","Change","Delta"],rows) : "";
+  return detail(heading,compareWindows(c.windows)+note+warning+`<div class="ns-comparison">${list}</div>`);
 }
 
 function showNsight(r) {
   const d = r.brief.diagnosis;
-  const stall = d.hotspot?.top_stall;
-  const cause = stall ? `<p>${esc(String(stall.reason).replaceAll("_"," "))} · ${pct(stall.share_pct)} of stall cycles</p>` : "";
   const notes = d.limitations.map(s=>`<p>${esc(s)}</p>`).join("");
   const copies=r.memory_transfers?.copies;
   const transfers=Array.isArray(copies)&&copies.length?detail("Memory transfers",
     table(["Direction","Copies","Bytes","Sum (ms)"],copies.map(c=>[esc(c.direction||"Unknown"),count(c.events),count(c.bytes),fmt(c.sum_duration_ms,3)]))):"";
+  const download = r.timeline?.events?.length ?
+    `<button class="ns-action" id="ns-export">Save ${r.timeline.truncated?"partial ":""}Perfetto trace</button>` : "";
   byId("dashboard").innerHTML=`<div class="ns">${nsLead(r)}
-    <div id="ns-charts">
+    <div id="ns-charts">${nsExperiments(r)}
     ${r.timeline?'<div id="ns-trace"></div>':""}
-    ${r.kernels.length?'<div id="ns-rows"></div>':""}
+    <div id="ns-views" role="group" aria-label="GPU analysis"></div>
+    <div id="ns-kernels">${r.kernels.length?'<div id="ns-rows"></div>':""}</div>
+    <div id="ns-extra" hidden></div>
     ${r.brief.instruction_count ? '<section id="ns-source"></section>' : ""}
-    <div class="ns-next"><h2>${r.brief.instruction_count ? "Next step" : "Next measurement"}</h2>${cause}<p>${esc(d.next_step)}</p></div>
+    ${d.recommendation ? "" : `<div class="ns-next"><h2>Next measurement</h2><p>${esc(d.next_step)}</p></div>`}
     ${nsDiff(r.comparison)}${transfers}
-    ${detail("Capture details",`<p>${esc(nsFile(r.source))} · ${esc(d.scope)}</p>`+notes)}
+    ${detail("Capture details",`<p>${esc(nsFile(r.source))} · ${esc(d.scope)}</p>`+notes+download)}
     </div><div id="ns-agent" hidden></div></div>`;
   nsAgent(r.brief);
+  bindScenarios(r);
+  if (download) byId("ns-export").onclick = ()=>saveTrace(r.timeline,r.device);
+  nsViews(r);
   const selectKernel = r.timeline ? nsTrace(r) : null;
   if (r.kernels.length) nsTable(r,selectKernel);
   if (r.brief.instruction_count) nsInstructions(r.hot_instructions);

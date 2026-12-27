@@ -49,6 +49,26 @@ hotkernel --offline nsight run.sqlite --view timeline --device 0 --start-us 100 
 
 MCP 支持 `bottleneck(kind="nsight", target="run.sqlite")` 和 `inspect_nsight(result_file="run.sqlite", view="timeline")`。在 GPU 主机上调用 `profile(cmd=["python", "examples/profile_swiglu.py"], tool="nsys", capture_range=True)` 可采集新数据。[示例](examples/profile_swiglu.py)在预热后调用 `cudaProfilerStart()`，同步后调用 `cudaProfilerStop()`。
 
+### 选择一项优化实验
+
+可以在没有 GPU 的机器上离线分析 Systems 导出的 SQLite 文件。
+
+```sh
+hotkernel --offline nsight run.sqlite --view opportunities --reduction-pct 25
+hotkernel --offline nsight run.sqlite --view gaps
+hotkernel --offline nsight run.sqlite --view patterns
+```
+
+| 视图 | 检查内容 |
+| --- | --- |
+| `opportunities` | 最多列出三项实验，分别说明依据、改动和验证方法。也支持 Compute 报告。 |
+| `gaps` | 最长的五段 GPU 活动空白期。若有记录，可查看下一次启动、与空白期重叠的同步调用及 NVTX 区间。仅凭时间重叠无法确定原因。 |
+| `patterns` | 按名称推断的 kernel 类别、各条流的耗时、NCCL 与计算重叠的时长、未与 kernel 重叠的拷贝时间，以及同一条流中反复出现的 2–4 个短 kernel 序列（每个不超过 10 µs）。 |
+
+通过 MCP 调用 `inspect_nsight(result_file="run.sqlite", view="opportunities", reduction_pct=25)`。若能单独确定目标区间，工具会估算只缩短该区间的效果。例如，1 ms 内有 200 µs 的空白期。其他工作耗时不变时，空白期缩短 25% 可节省 50 µs，即总时长的 5%。**各项估算不能相加**，因为不同实验可能针对同一段时间。
+
+**验证 CUDA Graph 回放。** 在 GPU 主机上，将 `HOTKERNEL_PYTHON` 设为装有 CUDA 版 PyTorch 的 Python 路径。关闭性能分析器后运行 `"$HOTKERNEL_PYTHON" examples/launch_overhead.py --mode compare`。[示例](examples/launch_overhead.py)先更换输入检查输出是否一致，再以固定形状进行 21 组配对计时。若要分别采集轨迹，调用 `profile(cmd=["python", "examples/launch_overhead.py", "--mode", "eager"], tool="nsys", capture_range=True)`，然后将 `"eager"` 换成 `"graph"` 再采集一次。使用 `patterns` 查看两个 `sqlite_file`。
+
 ## 工作流程
 
 1. **分析模型。** `analyze_model` 运行你的脚本，报告 p50/p95 延迟、峰值显存、CPU 和 GPU 热点、最耗时的 kernel 和算子、已剖析算子的计算下限、可以替换某个算子的 Hugging Face kernel，并为每个仅凭形状就能重建的热点算子给出现成的 `hotkernel new` 命令。`--try-compile` 额外对比 `torch.compile`。TensorRT 引擎用 `profile_tensorrt` 做同样的事。

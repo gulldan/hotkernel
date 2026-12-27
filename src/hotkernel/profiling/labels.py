@@ -38,7 +38,16 @@ def kernel_label(name: str, *, compact: bool = False) -> str | None:
             return f"Matmul {tile[1]}\N{MULTIPLICATION SIGN}{tile[2]}"
         size = f" · {tile[1]} \N{MULTIPLICATION SIGN} {tile[2]}" if tile else ""
         return "Matrix multiplication" + size
-    if compact and "elementwise_kernel" in name and "cudafunctor_add" not in name:
+    if compact and "elementwise_kernel" in name:
+        for symbol, label in (
+            ("sigmoid_kernel", "Sigmoid"),
+            ("tanh_kernel", "Tanh"),
+            ("mulfunctor", "Multiply"),
+            ("cudafunctor_add", "Add"),
+            ("silu_kernel", "SiLU activation"),
+        ):
+            if symbol in name:
+                return label
         return "Element-wise"
     return next((title for key, title in _NAMES.items() if key in name), None)
 

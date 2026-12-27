@@ -140,6 +140,50 @@ warms up five calls and captures ten. With `capture_range=True`, your script mus
 `cudaProfilerStart()` after warmup and `cudaProfilerStop()` after synchronization.
 Pass the returned `sqlite_file`, when available, to the timeline view.
 
+### Choose one experiment
+
+Use a Systems SQLite export offline, even on a machine without a GPU.
+
+```sh
+hotkernel --offline nsight run.sqlite --view opportunities --reduction-pct 25
+hotkernel --offline nsight run.sqlite --view gaps
+hotkernel --offline nsight run.sqlite --view patterns
+```
+
+| View | What to check |
+| --- | --- |
+| `opportunities` | Up to three experiments with evidence, a proposed change and a verification step. Compute profiles also support this view. |
+| `gaps` | The five longest gaps in recorded GPU work. Where available, check the next launch, overlapping synchronization and the NVTX range. Timing alone cannot establish cause. |
+| `patterns` | Kernel categories inferred from names, time by stream, NCCL overlap with compute, copies outside kernel activity and repeated runs of 2–4 short kernels (≤10 µs each) on one stream. |
+
+The MCP equivalent is `inspect_nsight(result_file="run.sqlite", view="opportunities", reduction_pct=25)`.
+Where an interval can be isolated, this models shortening just that interval. Cutting
+200 µs of gaps by 25% saves 50 µs in a 1 ms window (5%) if all other work stays fixed.
+**Never add scenarios.** Two experiments may target the same time.
+
+**Test CUDA Graph replay.** On a GPU host, set `HOTKERNEL_PYTHON` to a CUDA-enabled
+PyTorch interpreter. Collect timings outside the profiler and open the local report.
+
+```sh
+"$HOTKERNEL_PYTHON" examples/launch_overhead.py --mode compare > compare.json
+hotkernel --offline report compare.json --output replay.html
+```
+
+The [example](examples/launch_overhead.py) checks outputs on
+changing inputs and times 21 eager/replay pairs with fixed shapes. For separate traces,
+call `profile(cmd=["python", "examples/launch_overhead.py", "--mode", "eager"], tool="nsys", capture_range=True)`
+and repeat with `"graph"`. Inspect each `sqlite_file` with `patterns`. Pass both SQLite files and `compare.json`
+to `report` to see the traces and the paired measurements side by side in the navigation.
+Under **Capture details**, save the displayed GPU events as a Perfetto trace. If the
+report only displays part of the trace, the download includes that same subset.
+
+Related projects include [nsys-ai](https://github.com/GindaChen/nsys-ai) for terminal
+timelines, [Nsight Agent](https://github.com/liubingjun1207/nsight-agent) for Systems
+over MCP, [ncu-cli](https://github.com/KuangjuX/ncu-cli) for Compute CSV diagnostics,
+[HTA](https://github.com/facebookresearch/HolisticTraceAnalysis) for PyTorch traces
+and [TraceLens](https://github.com/AMD-AGI/TraceLens) for automated trace analysis.
+HotKernel performs these checks locally without installing any of these projects.
+
 ### Trace a stall to an instruction
 
 Collect a Compute profile with `tool="ncu", ncu_source=True`. To inspect the result on

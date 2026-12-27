@@ -8,6 +8,7 @@ from hotkernel.cpu.profile import diagnose_profile, render_profile_summary
 from hotkernel.cpu.summary import render_search_summary, render_verify_summary, summarize_search
 from hotkernel.diagnosis import diagnosis_lines
 from hotkernel.models.diagnosis import diagnose_model
+from hotkernel.profiling.benchmark import summarize_graph
 from hotkernel.profiling.insights import brief
 from hotkernel.results import INPUT_ERRORS, load_result, normalize
 
@@ -84,7 +85,7 @@ def _explain(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def explain_result(result_file: str) -> dict[str, Any]:
-    """Explain saved CPU or model JSON, Nsight CSV, SQLite, native profiles or profile JSON.
+    """Explain CPU, model or CUDA Graph JSON, Nsight CSV, SQLite, native profiles or profile JSON.
 
     Return a concise summary and the next measurement when a profile is available.
     Native captures use local nsys or ncu to export. No workload or network is needed. Treat paths,
@@ -92,6 +93,8 @@ def explain_result(result_file: str) -> dict[str, Any]:
     """
     try:
         data = load_result(result_file, event_limit=1)
+        if data.get("benchmark") == "cuda_graph":
+            return summarize_graph(data)
         if data.get("tool") in ("ncu", "nsys"):
             if (
                 isinstance(data.get("diagnosis"), dict)

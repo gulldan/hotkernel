@@ -55,6 +55,16 @@ Native `.nsys-rep` and `.ncu-rep` or `.ncu-repz` files need the corresponding lo
 Reuse these files with `explain_result` and `report_results`. A saved JSON response can
 omit launches. Read the original capture when those rows matter.
 
+- Start with `view="opportunities"` to rank up to three experiments. Give the evidence,
+  one proposed change and a check. For a Systems time budget, `reduction_pct=25` models
+  shrinking one interval by 25% with everything else fixed. Keep this hypothetical.
+  Never sum scenarios or claim a measured gain from them.
+- Query a saved Systems SQLite file offline with `view="gaps"` or `view="patterns"`.
+  For the longest gaps, check the next launch, same-thread synchronization and NVTX
+  range where recorded. In patterns, check time by stream, NCCL overlap with compute
+  and copies outside kernel activity. Categories are name-based. Repeated runs of
+  2–4 short kernels (≤10 µs each) on one stream suggest a replay or fusion experiment.
+  Treat counts as lower bounds if `breakdown.sequence_limit_reached` is true.
 - For exact rows, set `view="kernels"`, filter by `kernel` substring and choose
   `order_by="time"` or a measured Compute metric (`dram`, `traffic`, `sm`). Follow
   `next_offset` with `offset` and `limit` (1–100). The diagnosis covers the full window.
@@ -74,6 +84,12 @@ omit launches. Read the original capture when those rows matter.
 For a requested live capture, `profile(cmd=["python", "examples/profile_swiglu.py"],
 tool="nsys", capture_range=True)` records warmed calls. Use this option with scripts
 that invoke `cudaProfilerStart()` after warmup and `cudaProfilerStop()` after synchronization.
+
+To test the CUDA Graph example on a GPU, run
+`"$HOTKERNEL_PYTHON" examples/launch_overhead.py --mode compare` without profiling.
+Check `correct` and report the paired speedup and interval for this fixed-shape workload.
+For separate traces, use `profile(cmd=["python", "examples/launch_overhead.py", "--mode", "eager"], tool="nsys", capture_range=True)`
+and repeat with `"graph"`. Compare the two `sqlite_file` exports in `view="patterns"`.
 
 ## Linux CPU commands
 

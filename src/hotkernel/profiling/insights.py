@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+from math import isclose
 from pathlib import Path
 from statistics import median
 from typing import Any, Literal, get_args
@@ -11,6 +12,7 @@ from typing import Any, Literal, get_args
 from hotkernel.diagnosis import diagnosis_lines
 from hotkernel.profiling import capture
 from hotkernel.profiling.labels import nsight_label
+from hotkernel.profiling.opportunities import analysis_page, has_outlier, kernel_time, opportunities
 from hotkernel.results import (
     COUNTERS,
     FULL_WINDOW,
@@ -18,13 +20,16 @@ from hotkernel.results import (
     Window,
     instruction_groups,
     load_result,
+    nonnegative,
     normalize,
     read_json,
 )
 from hotkernel.terminal import render_terminal
 
 Result = dict[str, Any]
-View = Literal["summary", "kernels", "timeline", "instructions"]
+View = Literal[
+    "summary", "kernels", "timeline", "instructions", "opportunities", "gaps", "patterns"
+]
 Order = Literal["time", "dram", "traffic", "sm"]
 _MAX_PAGE = 100
 _MS = 1000
@@ -112,12 +117,7 @@ def _systems(data: Result) -> Result:
         evidence.append(f"{first['label']} · {launches} · {_time(first['total_ns'] / 1000)} summed")
     scope = "Nsight Systems · " + (data.get("range") or "recorded kernels")
     step = "Measure SM and DRAM throughput for the leading kernel in Nsight Compute."
-    if (
-        first
-        and first.get("med_ns")
-        and first["calls"] > 1
-        and ((first.get("max_ns") or 0) * 2 > first["total_ns"])
-    ):
+    if first and has_outlier(first):
         headline = f"One {first['label']} launch took {_time(first['max_ns'] / 1000)}"
         evidence.insert(0, f"Median {_time(first['med_ns'] / 1000)} for this kernel")
         step = "Repeat on an idle GPU and check whether the long launch recurs."
@@ -131,7 +131,7 @@ def _systems(data: Result) -> Result:
             ]
         )
         limits.append("Gaps describe the captured streams, not device-wide idleness.")
-        if t["idle_us"] and (not first or t["idle_us"] > first["total_ns"] / 1000):
+        if t["idle_us"] and (not first or t["idle_us"] > kernel_time(first, t)):
             focus = "gap"
             headline = f"{100 * t['idle_us'] / span:.1f}% of the window has no recorded work"
             if gap := t.get("longest_gap"):
@@ -236,6 +236,9 @@ def brief(data: Result, limit: int = 5) -> Result:
                 f"{peak['metrics']['dram_throughput_pct']:g}% of peak"
             )
     if limit:
+        experiments = opportunities(data)
+        d["recommendation"] = next(iter(experiments), None)
+        out["opportunities"] = experiments
         out["summary"] = "\n".join(diagnosis_lines(d))
     return out
 
@@ -295,7 +298,7 @@ def compare_profiles(before: Result, after: Result) -> Result:
             }
         )
     rows.sort(key=lambda r: (-abs(r["delta_us"]), r["name"], r["configuration"]))
-    return {
+    result: Result = {
         "baseline": before["source"],
         "scope": "Summed kernel durations"
         if systems
@@ -306,6 +309,32 @@ def compare_profiles(before: Result, after: Result) -> Result:
         "only_after": len(right.keys() - left.keys()),
         "rows": rows,
     }
+    if not systems:
+        return result
+    fields = ("duration_us", "busy_us", "idle_us", "event_count")
+    windows = []
+    for profile in (before, after):
+        t = profile.get("timeline")
+        if not isinstance(t, dict) or not all(nonnegative(t.get(k)) for k in fields):
+            return result
+        duration, busy, idle = t["duration_us"], t["busy_us"], t["idle_us"]
+        if "start_us" in t or "end_us" in t:
+            if not all(nonnegative(t.get(k)) for k in ("start_us", "end_us")):
+                return result
+            if not isclose(t["start_us"] + duration, t["end_us"]):
+                return result
+        if (
+            type(t["event_count"]) is not int
+            or duration <= 0
+            or max(busy, idle) > duration
+            or not isclose(busy + idle, duration)
+        ):
+            return result
+        window = {k: t[k] for k in fields}
+        window["idle_pct"] = round(idle / duration * 100, 3)
+        windows.append(window)
+    result["windows"] = windows
+    return result
 
 
 def _page(rows: list[Result], offset: int, limit: int) -> Result:
@@ -370,6 +399,14 @@ def _timeline(data: Result) -> Result:
     return out
 
 
+def _profile_page(
+    data: Result, view: View, offset: int, limit: int, reduction_pct: float
+) -> Result:
+    if view == "timeline":
+        return _timeline(data)
+    return analysis_page(data, view, offset, limit, reduction_pct)
+
+
 def _validate_query(view: str, kernel: str, order_by: str, offset: int, limit: int) -> None:
     if (
         type(limit) is not int
@@ -401,6 +438,7 @@ def inspect_nsight(  # noqa: PLR0913
     start_us: float | None = None,
     end_us: float | None = None,
     baseline_file: str | None = None,
+    reduction_pct: float | None = None,
 ) -> Result:
     """Explain a saved Nsight report without running its workload.
 
@@ -409,6 +447,10 @@ def inspect_nsight(  # noqa: PLR0913
     stalls with ncu_source=True, or timeline for Systems events. Filter kernels and
     instructions by name. Sort kernels by time, dram, traffic or sm. Diagnosis covers
     the whole selected window. Times in µs start at this device's first event.
+    Choose opportunities for ranked experiments. Optional reduction_pct models a
+    shorter target interval with other work fixed (default 50%). Choose gaps for
+    the five longest gaps with correlated CUDA APIs, patterns for repeated sequences,
+    overlap, categories and the ten busiest streams. Never sum projected savings.
     Use sqlite_file for repeated timeline queries. Follow next_offset for pages of
     1..100 rows. Compare matching timings with baseline_file in the summary view.
     """
@@ -416,6 +458,9 @@ def inspect_nsight(  # noqa: PLR0913
         _validate_query(view, kernel, order_by, offset, limit)
         if baseline_file is not None and view != "summary":
             return {"error": "Use summary with baseline_file."}
+        if reduction_pct is not None and view != "opportunities":
+            msg = "Use reduction_pct with the opportunities view."
+            raise ValueError(msg)
         window = Window(device, start_us, end_us)
         if view == "instructions":
             if window != FULL_WINDOW:
@@ -429,8 +474,10 @@ def inspect_nsight(  # noqa: PLR0913
                 event_offset=offset if view == "timeline" else 0,
             )
             data = normalize(raw, result_file)
-            if view == "timeline":
-                out = _timeline(data)
+            if view in ("timeline", "gaps", "patterns", "opportunities"):
+                out = _profile_page(
+                    data, view, offset, limit, 50 if reduction_pct is None else reduction_pct
+                )
             elif view == "kernels":
                 rows = _kernels(data, kernel, order_by)
                 out = brief(data, limit=0)

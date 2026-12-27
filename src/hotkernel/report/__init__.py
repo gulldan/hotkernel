@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from hotkernel.profiling import insights
+from hotkernel.profiling.benchmark import summarize_graph
 from hotkernel.profiling.labels import kernel_label
 from hotkernel.results import (
     FULL_WINDOW,
@@ -44,6 +45,8 @@ def _model(data: Result) -> bool:
 
 
 def _kind(data: Result) -> str:
+    if data.get("benchmark") == "cuda_graph":
+        return "benchmark"
     if data.get("tool") in ("nsys", "ncu"):
         return "nsight"
     if (
@@ -87,7 +90,12 @@ def _font_css() -> str:
 def _page(runs: list[Result], kinds: list[str]) -> str:
     styles = [_ASSETS / "report.css"]
     scripts = [_ASSETS / "format.js"]
+    if "benchmark" in kinds:
+        scripts.append(_ASSETS / "benchmark.js")
+        styles.append(_ASSETS / "benchmark.css")
     if "nsight" in kinds:
+        scripts.append(_ASSETS / "experiments.js")
+        styles.append(_ASSETS / "experiments.css")
         scripts.append(_ASSETS / "nsight.js")
         styles.append(_ASSETS / "nsight.css")
     if "search" in kinds:
@@ -141,6 +149,9 @@ def _nsight_views(runs: list[Result], kinds: list[str]) -> list[Result]:
     views = []
     first: dict[tuple[str, str, str], Result] = {}
     for data, kind in zip(runs, kinds, strict=True):
+        if kind == "benchmark":
+            views.append({**summarize_graph(data), "pairs": data["pairs"]})
+            continue
         if kind != "nsight":
             views.append(data)
             continue
@@ -209,7 +220,7 @@ def report_results(  # noqa: PLR0913 -- keyword arguments are exposed as individ
 ) -> Result:
     """Turn saved results into an offline interactive HTML report without running workloads.
 
-    Supply CPU or model JSON, profile/top_kernels JSON, Nsight CSV or SQLite exports,
+    Supply CPU, model, CUDA Graph comparison or profile JSON, Nsight CSV or SQLite exports,
     or native reports via local nsys/ncu, in tab order. Use device and time bounds
     only for Systems SQLite or .nsys-rep files. Times start at the device's first
     event. Set include_source=True to read sampled instructions in native Compute

@@ -161,6 +161,11 @@ def _nsight_command(
     nsight.add_argument("--order-by", choices=get_args(Order), default="time")
     nsight.add_argument("--offset", type=int, default=0)
     nsight.add_argument("--limit", type=int, default=5, help="Rows per page (1 to 100).")
+    nsight.add_argument(
+        "--reduction-pct",
+        type=float,
+        help="What-if reduction of one time interval (opportunities view).",
+    )
     _window_options(nsight)
     _output_options(nsight, lambda r: r["summary"])
 

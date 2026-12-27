@@ -13,7 +13,11 @@ from itertools import accumulate
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from typing_extensions import override
+
+from hotkernel.profiling.host import Activity, Gaps
 from hotkernel.profiling.labels import short_kernel_name
+from hotkernel.profiling.patterns import Coverage, Patterns
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,6 +34,11 @@ _OPTIONAL = (
     "streamId",
     "copyKind",
     "bytes",
+    "globalPid",
+    "contextId",
+    "correlationId",
+    "graphId",
+    "graphNodeId",
     "demangledName",
     "name",
     "mangledName",
@@ -76,37 +85,6 @@ def _offset(us: float | None, default: int) -> int:
 
 
 @dataclass
-class _Coverage:
-    """Account for the union of half-open intervals arriving in start order."""
-
-    last: int = 0
-    total: int = 0
-
-    def add(self, start: int, end: int) -> None:
-        self.total += max(0, end - max(start, self.last))
-        self.last = max(end, self.last)
-
-
-@dataclass
-class _Gap:
-    start: int = 0
-    end: int = 0
-
-    def consider(self, start: int, end: int) -> None:
-        if end - start > self.end - self.start:
-            self.start, self.end = start, end
-
-    def summary(self) -> Result | None:
-        if self.start == self.end:
-            return None
-        return {
-            "start_us": self.start / 1000,
-            "end_us": self.end / 1000,
-            "duration_us": (self.end - self.start) / 1000,
-        }
-
-
-@dataclass
 class _Copies:
     count: int = 0
     duration: int = 0
@@ -144,12 +122,13 @@ def _kernel_stats(name: str, counts: Counter[int]) -> Result:
     }
 
 
-def _kernels(durations: dict[str, Counter[int]]) -> Result:
+def _kernels(durations: dict[str, Counter[int]], coverage: dict[str, Coverage]) -> Result:
     rows = [_kernel_stats(name, counts) for name, counts in durations.items()]
     rows.sort(key=lambda row: (-row["total_ns"], row["name"]))
     total = sum(row["total_ns"] for row in rows)
     for row in rows:
         row["time_pct"] = round(100 * row["total_ns"] / total, 3)
+        row["active_us"] = coverage[row["name"]].total / 1000
     return {"n_kernels_total": len(rows), "total_gpu_time_ns": total, "kernels": rows}
 
 
@@ -175,6 +154,19 @@ def _kernel_name(ids: list[Any], lookup: Callable[[int], str | None]) -> str:
     return "Unknown kernel" if key is None else f"Kernel #{key}"
 
 
+@dataclass(slots=True)
+class _ScopedActivity(Activity):
+    context: int | None
+    patterns: Patterns
+
+    @override
+    def event(self) -> Result:
+        # A second context may reuse this stream number after the displayed page.
+        return Activity.event(self) | self.patterns.stream_fields(
+            self.stream, self.pid, self.context
+        )
+
+
 @dataclass
 class _Window:
     device: int
@@ -187,62 +179,85 @@ class _Window:
     def collect(
         self, cursor: sqlite3.Cursor, lookup: Callable[[int], str | None], labels: dict[int, str]
     ) -> Result:
-        totals = defaultdict(_Coverage)
-        active = _Coverage(last=self.start)
-        gap = _Gap()
+        totals = defaultdict(Coverage)
+        active = Coverage(last=self.start)
+        gaps = Gaps(self.start, self.end)
+        patterns = Patterns()
         durations: dict[str, Counter[int]] = defaultdict(Counter)
+        coverage = defaultdict[str, Coverage](Coverage)
         copies: dict[int | None, _Copies] = defaultdict(_Copies)
         events = []
-        count = 0
+        count = graph_nodes = 0
         stop = self.offset + self.limit
-        for begin, finish, kind, stream, op, size, *ids in cursor:
-            if not isinstance(stream, int | None) or not isinstance(op, int | None):
-                msg = "Expected integer streamId and copyKind when present"
+        for (
+            begin,
+            finish,
+            kind,
+            stream,
+            op,
+            size,
+            pid,
+            context,
+            correlation,
+            graph,
+            node,
+            *ids,
+        ) in cursor:
+            if not all(isinstance(v, int | None) for v in (stream, op, pid, context)):
+                msg = "Expected integer streamId, copyKind, globalPid and contextId when present"
                 raise TypeError(msg)
             start = max(self.start, begin - self.origin)
             end = min(self.end, finish - self.origin)
-            gap.consider(active.last, start)
-            active.add(start, end)
             totals[kind].add(start, end)
             if kind != "memset":
                 totals["kernel_or_copy"].add(start, end)
             if kind == "kernel":
+                graph_nodes += int(bool(graph or node))
                 name = _kernel_name(ids, lookup)
                 durations[name][end - start] += 1
+                coverage[name].add(start, end)
             elif kind == "copy":
                 name = labels.get(op) or "Memcpy"
                 copies[op].add(end - start, size if finish - begin == end - start else None)
             else:
                 name = "Memset"
+            patterns.add(
+                start,
+                end,
+                kind,
+                stream,
+                name,
+                clipped=(end - start != finish - begin),
+                pid=pid,
+                context=context,
+                graph=bool(graph or node),
+            )
+            activity = _ScopedActivity(
+                start, end, kind, stream, name, pid, correlation, context, patterns
+            )
+            gaps.observe(activity, active.last)
+            active.add(start, end)
             count += 1
             if self.offset < count <= stop:
-                events.append(
-                    {
-                        "start_us": start / 1000,
-                        "end_us": end / 1000,
-                        "kind": kind,
-                        "stream": stream,
-                        "name": name,
-                    }
-                )
+                events.append(activity)
 
-        gap.consider(active.last, self.end)
         busy = active.total
         overlap = totals["kernel"].total + totals["copy"].total - totals["kernel_or_copy"].total
         return {
-            **_kernels(durations),
+            **_kernels(durations, coverage),
             "timeline": {
                 "start_us": self.start / 1000,
                 "end_us": self.end / 1000,
                 "duration_us": (self.end - self.start) / 1000,
                 "busy_us": busy / 1000,
                 "idle_us": (self.end - self.start - busy) / 1000,
-                "longest_gap": gap.summary(),
+                "patterns": {**patterns.summary(), "graph_nodes": graph_nodes},
+                **gaps.finish(active.last, cursor.connection, self.origin, lookup),
                 "kernel_us": totals["kernel"].total / 1000,
                 "copy_us": totals["copy"].total / 1000,
                 "memset_us": totals["memset"].total / 1000,
                 "overlap_us": overlap / 1000,
-                "events": events,
+                "events": [event.event() for event in events],
                 "event_count": count,
                 "offset": self.offset,
                 "next_offset": stop if stop < count else None,
@@ -281,8 +296,9 @@ def read_timeline(  # noqa: PLR0913, PLR0917
 
     Times are microseconds from the first event on this device. The half-open window
     [start_us, end_us) defaults to the full span and stops at the last event. Durations
-    are clipped to the window. A copy group has null bytes if any copy is clipped or
-    lacks a byte count. Offset (zero-based) and limit (1..100000) affect displayed
+    are clipped to the window. Each kernel's active_us counts concurrent launches of
+    that name once. Different names may overlap. Copy groups have null bytes if a copy
+    is clipped or lacks a byte count. Offset (zero-based) and limit (1..100000) affect displayed
     events only. Follow timeline.next_offset until it is null.
     """
     try:
@@ -334,7 +350,7 @@ def read_timeline(  # noqa: PLR0913, PLR0917
                 f"SELECT * FROM ({activity}) "  # noqa: S608 -- fixed projections
                 "WHERE start < :end AND end > :start "
                 "ORDER BY start, end, kind, streamId, demangledName, name, mangledName, shortName, "
-                "copyKind, bytes",
+                "copyKind, bytes, globalPid, contextId",
                 {"device": device, "start": origin + start, "end": origin + end},
             )
             window = _Window(device, origin, start, end, limit, offset)

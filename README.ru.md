@@ -122,6 +122,36 @@ Compute (raw в базовых единицах или details) и Systems (`cud
 [Пример](examples/profile_swiglu.py) включает запись после прогрева через
 `cudaProfilerStart()` и останавливает её после синхронизации через `cudaProfilerStop()`.
 
+### Как выбрать эксперимент
+
+Сохранённый экспорт SQLite можно разобрать без GPU и интернета.
+
+```sh
+hotkernel --offline nsight run.sqlite --view opportunities --reduction-pct 25
+hotkernel --offline nsight run.sqlite --view gaps
+hotkernel --offline nsight run.sqlite --view patterns
+```
+
+| Режим | Что проверить |
+| --- | --- |
+| `opportunities` | До трёх экспериментов с обоснованием, предлагаемым изменением и способом проверки. Работает и с профилями Compute. |
+| `gaps` | Пять самых длинных пауз. Если есть данные, проверьте следующий запуск, синхронизацию и диапазон NVTX. Совпадение по времени ещё не устанавливает причину паузы. |
+| `patterns` | Категории ядер по именам, время по потокам, перекрытие NCCL с вычислениями, копирование вне работы ядер и повторы цепочек из 2–4 коротких запусков (до 10 мкс каждый) в одном потоке. |
+
+В MCP вызовите `inspect_nsight(result_file="run.sqlite", view="opportunities", reduction_pct=25)`.
+Если можно выделить отдельный интервал, команда моделирует только его сокращение.
+Например, за 1 мс набралось 200 мкс пауз. Если сократить их на 25% при прочих равных,
+получится экономия 50 мкс, или 5%. **Не складывайте оценки** для разных экспериментов.
+Они могут относиться к одним и тем же паузам.
+
+**Проверка CUDA Graphs.** На GPU-машине укажите в `HOTKERNEL_PYTHON` путь к Python
+с PyTorch и CUDA. Без профилировщика запустите
+`"$HOTKERNEL_PYTHON" examples/launch_overhead.py --mode compare`.
+[Пример](examples/launch_overhead.py) проверит совпадение результатов на разных входах
+и выполнит 21 пару замеров с фиксированной формой тензоров. Для отдельных трасс вызовите
+`profile(cmd=["python", "examples/launch_overhead.py", "--mode", "eager"], tool="nsys", capture_range=True)`,
+затем замените `"eager"` на `"graph"`. Сравните оба `sqlite_file` в режиме `patterns`.
+
 ## Как сравнить программы на CPU
 
 Понадобятся Linux и `taskset` из util-linux. Для поиска дорогих функций нужен также

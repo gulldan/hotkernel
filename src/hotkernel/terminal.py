@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import textwrap
 from typing import Any
 
 from hotkernel.profiling.labels import kernel_label, nsight_label
@@ -343,7 +344,7 @@ def _window(t: Result) -> list[str]:
         left = min(_WIDTH - 1, math.floor(_WIDTH * (start - t["start_us"]) / span))
         right = max(left + 1, math.ceil(_WIDTH * (end - t["start_us"]) / span))
         bar = "░" * left + "█" * (right - left) + "░" * (_WIDTH - right)
-        stream = event.get("stream")
+        stream = event.get("lane", event.get("stream"))
         lines.append(
             f"  {bar} {_duration(start):>10}  {_duration(end - start):>10}  "
             f"{stream if stream is not None else _MISSING:>7}  {_nsight_label(event, 26)}"
@@ -354,6 +355,12 @@ def _window(t: Result) -> list[str]:
 def _nsight_diff(data: Result) -> list[str]:
     rows = data["rows"]
     lines = [f"{data['scope']}  ·  {data['matched']} matched"]
+    if windows := data.get("windows"):
+        before, after = windows
+        lines.append(
+            f"  Gaps in recorded activity  ·  {before['idle_pct']:.1f}% before"
+            f"  →  {after['idle_pct']:.1f}% after"
+        )
     if data["only_before"] or data["only_after"]:
         lines.append(f"  Only before  {data['only_before']}  ·  Only after  {data['only_after']}")
     if data.get("count_changes"):
@@ -440,13 +447,49 @@ def _nsight_rows(data: Result, title: str) -> list[str]:
     if page and not (data.get("kernels") or timeline.get("events")):
         lines.append("  No rows on this page.")
     if not page and diag:
-        lines.extend(("", *_nsight_summary(diag)))
+        if action := diag.get("recommendation"):
+            lines.extend(("", f"→ {action['title']}", *textwrap.wrap(action["change"], 76)))
+        else:
+            lines.extend(("", *_nsight_summary(diag)))
     return lines
+
+
+def _analysis_rows(data: Result) -> list[str]:
+    lines: list[str] = []
+    for step in data.get("opportunities", []):
+        lines.extend([f"→ {step['title']}", step["evidence"], step["change"], step["verify"]])
+        if model := step.get("scenario"):
+            lines.append(f"  What if {model['target']} fell by {model['reduction_pct']:g}%?")
+            lines.append(
+                f"  {_duration(model['saved_us'])} less in this window with other work fixed."
+            )
+    for gap in data.get("gaps", []):
+        lines.append(f"  {_duration(gap['duration_us'])} gap at {_duration(gap['start_us'])}")
+        if api := gap.get("api"):
+            lines.append(f"    {api['name']} · {_duration(api['gpu_delay_us'])} from entry to GPU")
+            if stage := api.get("nvtx"):
+                lines.append(f"    Range  {stage}")
+        else:
+            lines.append("    No matched launch API")
+        if sync := gap.get("sync"):
+            lines.append(f"    {sync['name']} · {_duration(sync['overlap_us'])} overlap")
+    if "gaps" in data:
+        lines.append("  Overlap alone cannot establish the cause.")
+    if stats := data.get("breakdown"):
+        lines.extend(
+            f"  {r['category']} · {r['time_pct']:.1f}% of kernel time" for r in stats["categories"]
+        )
+        for seq in data["patterns"]:
+            labels = " → ".join(nsight_label(name) for name in seq["kernels"])
+            lines.append(f"  {seq['repeats']}{_TIMES}  {_short(labels, 62)}")
+    return lines or ["  No matching rows."]
 
 
 def _nsight(data: Result) -> list[str]:
     title = "Nsight Compute" if data["tool"] == "ncu" else "Nsight Systems"
-    if "instructions" in data:
+    if "view" in data:
+        lines = [title, *(line for row in _analysis_rows(data) for line in textwrap.wrap(row, 78))]
+    elif "instructions" in data:
         lines = _instruction_table(data)
     elif comparison := data.get("comparison"):
         lines = [title, *_nsight_diff(comparison)]
@@ -460,7 +503,9 @@ def _nsight(data: Result) -> list[str]:
 def render_terminal(result: Result, *, color: bool = False) -> str:
     """Render a compact local report, allowing only our own terminal escapes."""
     lines = []
-    if result.get("tool") in ("ncu", "nsys"):
+    if result.get("benchmark") == "cuda_graph":
+        lines = textwrap.wrap(result["summary"], width=78)
+    elif result.get("tool") in ("ncu", "nsys"):
         lines = _nsight(result)
     elif "latency" in result:
         lines = _model(result)
