@@ -10,9 +10,25 @@ from hotkernel.hub import adapters
 from hotkernel.measurement import timing, verdict
 from hotkernel.profiling import torch_profiler
 from hotkernel.runtime import interpreter, process
+from hotkernel.runtime.offline import is_offline
 
 
-def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is an error
+def _hub_python(cwd: str | None, timeout: int) -> str | dict[str, Any]:
+    py = interpreter.python_or_error()
+    if isinstance(py, dict):
+        return py
+    check_import = (
+        "from importlib.util import find_spec\nraise SystemExit(find_spec('kernels') is None)"
+    )
+    probe = process.run([py, "-c", check_import], cwd=cwd, timeout=timeout)
+    if "error" in probe:
+        return probe
+    if probe["returncode"]:
+        return {"error": f"Install kernels>=0.19.1 in {py}, the HOTKERNEL_PYTHON interpreter."}
+    return py
+
+
+def compare_hub(  # noqa: PLR0913 -- MCP tool arguments; each return is an error
     baseline: str,
     *,
     operation: str | None = None,
@@ -29,6 +45,8 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
     warmed trace comparisons and a next diagnostic check. An unknown operation reports
     the supported operations.
     """
+    if is_offline():
+        return {"error": "Offline mode disables Hub downloads. Use verify with local scripts."}
     base = Path(cwd or Path.cwd())
     target = (base / baseline).resolve()
     operation = operation or target.stem.removesuffix("_baseline")
@@ -42,17 +60,9 @@ def compare_hub(  # noqa: PLR0911, PLR0913 -- MCP tool arguments; each return is
     if n < verdict.MIN_RUNS or warmup < 0:
         return {"error": f"Use n >= {verdict.MIN_RUNS} and warmup >= 0"}
 
-    py = interpreter.python_or_error()
+    py = _hub_python(cwd, timeout)
     if isinstance(py, dict):
         return py
-    check_import = (
-        "from importlib.util import find_spec\nraise SystemExit(find_spec('kernels') is None)"
-    )
-    probe = process.run([py, "-c", check_import], cwd=cwd, timeout=timeout)
-    if "error" in probe:
-        return probe
-    if probe["returncode"]:
-        return {"error": f"Install kernels>=0.19.1 in {py}, the HOTKERNEL_PYTHON interpreter."}
 
     attempts: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="hotkernel-hub-") as directory:

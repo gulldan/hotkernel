@@ -9,14 +9,18 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from hotkernel.cpu.audit import audit_cpu, collect_stages
 from hotkernel.cpu.host import cpu_info
 from hotkernel.cpu.profile import profile_cpu
 from hotkernel.cpu.report import write_report
 from hotkernel.cpu.space import Space
+from hotkernel.cpu.summary import summarize_search
 from hotkernel.cpu.verify import _MARGIN, verify_cpu
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 Result = dict[str, Any]
 _REPEATS = 3
@@ -90,6 +94,7 @@ class _Search:
     path: Path
     core: int
     data: Result
+    progress: Callable[[Result], None] | None = None
     start: float = field(default_factory=time.monotonic)
     outputs: dict[str, Result] = field(default_factory=dict)
     executables: dict[str, Result] = field(default_factory=dict)
@@ -98,6 +103,8 @@ class _Search:
         self.data.update(phase=phase, elapsed_s=round(time.monotonic() - self.start, 2))
         _save(self.path / "search.json", json.dumps(self.data, ensure_ascii=False, indent=2))
         write_report([self.data], self.path / "report.html")
+        if self.progress is not None:
+            self.progress(self.data)
 
     def _pair(self, params: dict[str, str], case: str, n: int) -> Result:
         base = self.space.render(self.space.baseline, case)
@@ -194,12 +201,16 @@ class _Search:
         self.data["speedup"] = statistics.median(row["speedup"] for row in checks)
 
 
-def search_cpu(plan_file: str, out_dir: str) -> Result:
+def search_cpu(
+    plan_file: str, out_dir: str, *, progress: Callable[[Result], None] | None = None
+) -> Result:
     """Tune a trusted JSON plan from the current directory. Use an unused output directory.
 
     The first options form the baseline. Probe neighbors on screen data, repeat the best,
     freeze one finalist, then verify it three times on separate holdout inputs. Optional
-    audit runs the full dataset in both orders. Read report.html and search.json in out_dir.
+    audit runs the full dataset in both orders. Read status, checks and diagnosis before
+    recommending a change. Only confirmed clears every gate. Subscribe to MCP progress
+    or call explain_result on out_dir/search.json to check progress.
     The search only runs commands declared by the plan. No shell or automatic deployment.
     """
     try:
@@ -221,7 +232,7 @@ def search_cpu(plan_file: str, out_dir: str) -> Result:
             "checks": [],
             "diagnostics": {},
         }
-        engine = _Search(plan, space, path, cpu["core"], data)
+        engine = _Search(plan, space, path, cpu["core"], data, progress)
         engine.save("control")
         try:
             engine.run()
@@ -230,12 +241,8 @@ def search_cpu(plan_file: str, out_dir: str) -> Result:
         engine.save("finished")
     except (ValueError, KeyError, TypeError, OSError) as exc:
         return {"error": str(exc)}
-    result = {
-        k: data[k] for k in ("status", "selected", "speedup", "elapsed_s", "error") if k in data
-    }
     return {
-        **result,
-        "tested": len(data["trials"]),
+        **summarize_search(data),
         "report": str(path / "report.html"),
         "results": str(path / "search.json"),
     }

@@ -15,6 +15,7 @@ classifiers = [
   "Topic :: Software Development :: Debuggers",
 ]
 dependencies = [
+  "anyio>=4.1",
   "mcp>=2.3.0",
 ]
 

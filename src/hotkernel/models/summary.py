@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from hotkernel.diagnosis import diagnosis_lines
+from hotkernel.models.diagnosis import diagnose_model
+
 
 def _rate_lines(roofline: dict[str, Any]) -> list[str]:
     rates = roofline.get("throughput_at_p50", {})
@@ -39,12 +42,16 @@ def render_summary(report: dict[str, Any]) -> str:
     """Summarize a successful model analysis without an MCP or model client."""
     device, latency, trace = (report[name] for name in ("device", "latency", "profile"))
     steps = trace["profiled_calls"]
+    diagnosis = report.get("diagnosis") or diagnose_model(report)
     lines = [
         f"{device['name']} ({device['sm']})",
         (
             f"Whole model  p50 {latency['p50_ms']:.3f} ms  p95 {latency['p95_ms']:.3f} ms"
             f"  ({latency['n']} timed calls)"
         ),
+        "",
+        *diagnosis_lines(diagnosis),
+        "",
         (
             f"Peak PyTorch allocation {report['peak_allocated_mib']:g} MiB"
             f" / {device['memory_mib']} MiB GPU memory"
@@ -95,6 +102,8 @@ def render_summary(report: dict[str, Any]) -> str:
     if leads := report["hub_candidates"]:
         lines.extend(("", "Hub candidates"))
         lines.extend(f"  {lead['operation']}  {lead['check']}" for lead in leads)
-    lines.extend(("", "Next checks"))
-    lines.extend(f"  {check}" for check in report["next_checks"])
+    checks = [check for check in report["next_checks"] if check != diagnosis["next_step"]]
+    if checks:
+        lines.extend(("", "Further checks"))
+        lines.extend(f"  {check}" for check in checks)
     return "\n".join(lines)

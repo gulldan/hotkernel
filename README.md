@@ -12,6 +12,46 @@ Use the command line for the first profile. The MCP server lets a coding agent r
 
 This repository builds on [Xinhua Gu’s original hotkernel](https://github.com/gulldan/hotkernel/tree/5df1f7c6c9dbf6d79e7487b27edb487fbeeb66f2). Here, **@gulldan** added [TensorRT profiling](https://github.com/gulldan/hotkernel/commit/7f7d48dab93943a001414369ca88363cc3343574), [Nsight diagnostics on RTX 4090 and GB10](https://github.com/gulldan/hotkernel/pull/11), [stricter output checks and whole-model comparisons](https://github.com/gulldan/hotkernel/pull/12).
 
+## Find the bottleneck offline
+
+Prepare a checkout with `uv sync --frozen` or use `uv sync --offline --frozen` if the Python
+runtime and packages are cached. Live GPU analysis also needs the local PyTorch interpreter
+in `HOTKERNEL_PYTHON` and local inputs and weights. Replaying a report needs only hotkernel.
+
+```sh
+.venv/bin/hotkernel --offline explain results/energy/search.json --summary
+.venv/bin/hotkernel --offline analyze examples/swiglu_model.py > model.json
+.venv/bin/hotkernel --offline explain model.json --summary
+```
+
+`explain` reads a CPU `search.json` snapshot or JSON from `cpu-profile`, `cpu-verify` or
+`analyze` without executing the saved command. All four measurements, including
+`cpu-search`, also accept `--summary`. Omit it for JSON.
+
+Read the whole-run verdict first. A stage share uses the sum of reported stages in a
+separate run. A perf share uses sampled user-space cycles and excludes off-CPU waits.
+CUDA event times can overlap. These percentages cannot predict an end-to-end gain.
+Check for other GPU processes or throttling in the model report before judging timings.
+
+To register the local MCP server from the checkout, run the command below. For CPU only,
+omit the environment option and its value.
+
+```sh
+codex mcp add --env HOTKERNEL_PYTHON="$HOTKERNEL_PYTHON" hotkernel -- "$PWD/.venv/bin/hotkernel" --offline
+```
+
+Clients supporting MCP prompts can request `bottleneck(kind, target)`. Pair `saved` with
+a JSON path, `cpu` with a trusted command, `search` with a reviewed plan or `model` with a
+PyTorch script. Paths are local to the server. Tools return JSON as both `structuredContent`
+and text. Look for `diagnosis` with the finding, scope, limitations and next measurement.
+Subscribe to progress for CPU searches, or call `explain_result` on the saved snapshot.
+
+`--offline` or `HOTKERNEL_OFFLINE=1` disables the Hub integration and sets `HF_HUB_OFFLINE=1`
+and `UV_OFFLINE=1` for subprocesses. The Claude Code plugin starts the installed copy
+with uv. Set `UV_OFFLINE=1` before launching the client as well for an offline plugin start.
+Workload scripts and the MCP client still control their own network access. Use a local
+model for offline chat or the CLI without an agent.
+
 ## Compare Linux CPU programs
 
 Use a Linux host with `taskset` from util-linux. Only profiling requires `perf` and access to
@@ -108,7 +148,9 @@ time nonoverlapping steps when `HK_STAGES=1`. Let hotkernel set that variable on
 diagnostic runs. Write a final one-line JSON object to stderr, e.g.
 `{"read_ms":1.2,"compute_ms":12.4,"write_ms":0.8,"frames":1000}`. Include at least one
 finite nonnegative `*_ms` value and omit the total to avoid double counting. Keep stdout
-unchanged. These extra runs do not affect the verdict. The energy example uses perf alone.
+unchanged. These extra runs do not affect the verdict. The energy example times signal
+generation, frame energy and output. For the [assembly plan](examples/cpu/energy_asm.json),
+[build with `-DENERGY_ASM`](examples/cpu/README.md#isolate-handwritten-assembly).
 
 To customize a chart, add the optional `stage_labels` and `tips` objects to the plan.
 Map each `*_ms` key from the program to a name and an experiment to try, e.g.
@@ -183,12 +225,12 @@ claude plugin install hotkernel --marketplace gulldan/hotkernel --config hotkern
 
 If your version lacks `--marketplace`, run `claude plugin marketplace add gulldan/hotkernel` followed by `claude plugin install hotkernel@hotkernel`.
 
-**Other clients.** Use the following stdio server entry with an absolute interpreter path and install the skill separately. The plugin and this entry use the moving `main` branch. To reproduce a specific run, pin a reviewed commit in the Git URL.
+**Other clients.** Use absolute paths for the local stdio server and the workload interpreter. Install the skill separately.
 
 ```json
 {
-  "command": "uvx",
-  "args": ["--from", "git+https://github.com/gulldan/hotkernel.git@main", "hotkernel"],
+  "command": "/absolute/path/to/hotkernel/.venv/bin/hotkernel",
+  "args": ["--offline"],
   "env": {"HOTKERNEL_PYTHON": "/absolute/path/to/torch/bin/python"}
 }
 ```

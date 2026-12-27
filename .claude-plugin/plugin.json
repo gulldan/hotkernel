@@ -9,8 +9,8 @@
   "keywords": ["cpu", "perf", "gpu", "cuda", "triton", "nsight", "profiling", "kernel", "mcp", "benchmark"],
   "mcpServers": {
     "hotkernel": {
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/gulldan/hotkernel.git@main", "hotkernel"],
+      "command": "uv",
+      "args": ["run", "--frozen", "--project", "${CLAUDE_PLUGIN_ROOT}", "hotkernel"],
       "env": { "HOTKERNEL_PYTHON": "${user_config.hotkernel_python}" }
     }
   },

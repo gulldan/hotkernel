@@ -20,8 +20,11 @@ def test_help_lists_every_command(
     assert exit_.value.code == 0
     out = capsys.readouterr().out
     for name in (
+        "explain",
         "cpu-info",
         "cpu-profile",
+        "cpu-search",
+        "cpu-report",
         "cpu-verify",
         "hub",
         "analyze",

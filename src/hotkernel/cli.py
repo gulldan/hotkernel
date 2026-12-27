@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import TYPE_CHECKING, Any
 
 from hotkernel import __version__, server
 from hotkernel.cpu.host import cpu_info
-from hotkernel.cpu.profile import profile_cpu
+from hotkernel.cpu.profile import profile_cpu, render_profile_summary
 from hotkernel.cpu.report import report_cpu
 from hotkernel.cpu.search import search_cpu
+from hotkernel.cpu.summary import render_search_summary, render_verify_summary
 from hotkernel.cpu.verify import verify_cpu
 from hotkernel.device.calibration import calibrate
+from hotkernel.explain import explain_result
 from hotkernel.hub.compare import compare_hub
 from hotkernel.models.analyze import analyze_model
 from hotkernel.models.summary import render_summary
@@ -56,7 +59,9 @@ def new_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="inputs that stream through memory and get K copies (default: x)",
     )
-    p.add_argument("--out", default=".", help="directory for the generated files (default: .)")
+    p.add_argument(
+        "--out", dest="out_dir", default=".", help="directory for the generated files (default: .)"
+    )
     p.add_argument("--flops", type=int, default=None, help="nominal flops per call for roofline()")
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--seed", type=int, default=0)
@@ -101,31 +106,12 @@ def new_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _new(argv: list[str]) -> int:
-    """Run `hotkernel new` and return the exit code."""
-    args = new_parser().parse_args(argv)
-    result = new_target(
-        args.target,
-        args.from_,
-        args.shape,
-        dtype=args.dtype,
-        extra=args.extra,
-        rotate=args.rotate,
-        out_dir=args.out,
-        flops=args.flops,
-        iters=args.iters,
-        seed=args.seed,
-        rtol=args.rtol,
-        atol=args.atol,
-        force=args.force,
-        reference=args.reference,
-        derive=args.derive,
-        inputs=args.inputs,
-        min_bytes=args.min_bytes,
-        exact=args.exact,
+def _summary_option(
+    parser: argparse.ArgumentParser, renderer: Callable[[dict[str, Any]], str]
+) -> None:
+    parser.add_argument(
+        "--summary", action="store_const", const=renderer, help="Print a text report."
     )
-    print(json.dumps(result, indent=1))  # noqa: T201 -- CLI output
-    return 1 if "error" in result else 0
 
 
 def _cpu_commands(
@@ -148,23 +134,27 @@ def _cpu_commands(
     verify.add_argument("candidate", help="Quoted candidate command, no shell.")
     verify.add_argument("-n", type=int, default=16, help="Measured pairs (6 to 1000).")
     verify.add_argument("--warmup", type=int, default=2, help="Untimed pairs.")
+    _summary_option(search, render_search_summary)
+    _summary_option(profile, render_profile_summary)
+    _summary_option(verify, render_verify_summary)
     for tool_parser in (info, profile, verify):
         tool_parser.add_argument("--core", type=int, help="Logical CPU (default: first allowed).")
     for tool_parser in (profile, verify):
         tool_parser.add_argument("--timeout", type=int, default=60, help="Seconds per process.")
 
 
-def main() -> None:
-    """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
-    argv = sys.argv[1:]
-    if argv[:1] == ["new"]:
-        sys.exit(_new(argv[1:]))
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hotkernel", description="With no command, start the MCP server (stdio)."
     )
     parser.add_argument("-V", "--version", action="version", version=f"hotkernel {__version__}")
+    parser.add_argument(
+        "--offline", action="store_true", help="Disable Hub integration in the CLI or MCP server."
+    )
     commands = parser.add_subparsers(metavar="command")
-    commands.add_parser("new", help="Scaffold a target from your function (see hotkernel new -h).")
+    commands.add_parser(
+        "new", parents=[new_parser()], add_help=False, help="Scaffold a target from your function."
+    ).set_defaults(tool=new_target)
 
     def command(
         name: str, tool: Callable[..., dict[str, Any]], text: str
@@ -174,6 +164,13 @@ def main() -> None:
         return sub
 
     _cpu_commands(command)
+    explain = command(
+        "explain", explain_result, "Explain saved results without rerunning any workload."
+    )
+    explain.add_argument(
+        "result_file", help="CPU search.json, cpu-profile, cpu-verify or analyze JSON."
+    )
+    _summary_option(explain, lambda result: result["summary"])
     hub = command("hub", compare_hub, "Compare pinned Hub kernels with a HotKernel target.")
     hub.add_argument("baseline")
     hub.add_argument("--operation", help="Defaults to the name of the baseline target.")
@@ -184,7 +181,7 @@ def main() -> None:
     analyze.add_argument("-n", type=int, default=20, help="Number of measured calls.")
     analyze.add_argument("--top", type=int, default=10, help="Rows per profile table.")
     analyze.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
-    analyze.add_argument("--summary", action="store_true", help="Print a text report.")
+    _summary_option(analyze, render_summary)
     trt = command("tensorrt", profile_tensorrt, "Profile an engine or read trtexec exports.")
     trt.add_argument("engine", nargs="?", default="")
     trt.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")
@@ -204,18 +201,26 @@ def main() -> None:
         "Measure read, write and copy bandwidth and GEMM TFLOPS on this GPU and cache them.",
     )
     cal.add_argument("--force", action="store_true", help="Measure again despite a cached result.")
-    options = vars(parser.parse_args(argv))
+    return parser
+
+
+def main() -> None:
+    """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
+    options = vars(_parser().parse_args())
+    if options.pop("offline"):
+        os.environ["HOTKERNEL_OFFLINE"] = "1"
     tool = options.pop("tool", None)
     summary = options.pop("summary", False)
     if tool is None:
         server.mcp.run()
         return
     result = tool(**options)
-    output = (
-        render_summary(result)
-        if summary and "error" not in result
-        else json.dumps(result, indent=2)
-    )
+    if summary and ("error" not in result or "diagnosis" in result):
+        output = summary(result)
+    elif summary:
+        output = result["error"]
+    else:
+        output = json.dumps(result, indent=2)
     print(output)  # noqa: T201 -- CLI output
     failed = "error" in result or result.get("status") in {"unavailable", "rejected"}
     sys.exit(int(failed or result.get("verdict") in {"incorrect", "invalid"}))

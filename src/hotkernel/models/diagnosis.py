@@ -1,0 +1,113 @@
+"""Explain a warmed model trace from the report alone."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+_TRANSFER = re.compile(r"\[?(?:CUDA )?(memcpy|memset)\b", re.IGNORECASE)
+
+
+def _timing_limits(state: dict[str, Any] | None) -> list[str]:
+    if state is None:
+        return ["GPU process and clock readings were unavailable for this run."]
+    limits = []
+    if count := state.get("other_process_count"):
+        noun = "process" if count == 1 else "processes"
+        limits.append(
+            f"Observed {count} other GPU {noun} before or after the run. Timing may be affected. "
+            "Repeat on an idle GPU before judging speed."
+        )
+    if state.get("throttled"):
+        limits.append(
+            "GPU clocks throttled between readings. Check cooling and power before retesting."
+        )
+    return limits
+
+
+def _evidence(trace: dict[str, Any], steps: int, first: dict[str, Any]) -> list[str]:
+    lines = []
+    if first.get("device_time_us"):
+        events = f" ({first['calls'] / steps:g} events/call)" if "calls" in first else ""
+        lines.append(
+            f"This group averages {first['device_time_us'] / steps:g} us per model call{events}."
+        )
+    for key, field, label in (
+        ("stages", "device_time_us", "inclusive CUDA time among annotated stages"),
+        ("cpu_ops", "self_cpu_time_us", "self CPU time among host operations"),
+    ):
+        if (rows := trace.get(key)) and rows[0][field] > 0:
+            name = rows[0]["name"]
+            lines.append(f"{name} leads in {label} at {rows[0][field] / steps:g} us per call.")
+    return lines
+
+
+def diagnose_model(report: dict[str, Any]) -> dict[str, Any]:
+    """Locate the largest measured CUDA activity without inferring a latency bottleneck."""
+    trace = report["profile"]
+    first = trace["kernels"][0] if trace["kernels"] else {}
+    steps = trace.get("profiled_calls")
+    scope = "Warmed baseline model"
+    evidence = []
+    limitations = _timing_limits(report.get("gpu_state"))
+    if steps:
+        scope += f", {steps} profiled calls"
+        evidence = _evidence(trace, steps, first)
+    if not first.get("device_time_us"):
+        return {
+            "kind": "unknown",
+            "status": "unavailable",
+            "hotspot": None,
+            "scope": scope,
+            "headline": "No timed CUDA events to rank.",
+            "evidence": evidence,
+            "limitations": [
+                "Missing CUDA timings cannot establish a CPU bottleneck.",
+                *limitations,
+            ],
+            "next_step": (
+                "Check that the prepared call runs on CUDA and torch.profiler can collect "
+                "CUDA events with CUPTI, then repeat the analysis."
+            ),
+            "next_tool": "analyze_model",
+        }
+
+    name = first.get("short_name") or first["name"]
+    share = f" ({first['pct']:g}% of summed CUDA time)" if "pct" in first else ""
+    limitations.append(
+        "CUDA events may overlap. Their shares cannot predict a change in model latency."
+    )
+    declared = report.get("roofline", {}).get("declared_workload", {})
+    suffix = "_measured" if "bound_measured" in declared else ""
+    memory = declared.get(f"memory_floor_ms{suffix}")
+    compute = declared.get(f"compute_floor_ms{suffix}")
+    if memory and compute:
+        evidence.append(
+            f"At reference rates, the declared whole model would take {memory:g} ms for "
+            f"memory traffic and {compute:g} ms for computation considered separately."
+        )
+        limitations.append("These estimates cannot identify what limits an individual CUDA event.")
+    if transfer := _TRANSFER.match(first["name"]):
+        kind = "cuda_copy" if transfer[1].lower() == "memcpy" else "cuda_memset"
+        next_step = (
+            f"Use Nsight Systems (nsys) on the warmed model to check whether {name} overlaps work "
+            "or leaves the next kernel waiting."
+        )
+    else:
+        kind = "cuda_kernel"
+        limitations.append("Timing alone cannot separate memory, computation and launch delays.")
+        next_step = (
+            f"Use Nsight Compute (ncu) to compare memory and compute throughput for {name} "
+            "during a warmed model call."
+        )
+    return {
+        "kind": kind,
+        "status": "profiled",
+        "hotspot": first,
+        "scope": scope,
+        "headline": f"{name} has the most CUDA event time{share}.",
+        "evidence": evidence,
+        "limitations": limitations,
+        "next_step": next_step,
+        "next_tool": "profile",
+    }

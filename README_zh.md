@@ -6,6 +6,8 @@
 
 hotkernel 是一个 MCP server 加一个 skill（`kernel-speedrun`），给 Claude Code、Codex 这类编程 agent 用。它让 agent 在你 Linux 机器里的 NVIDIA GPU 上加速 PyTorch 或 TensorRT 工作负载：agent 剖析模型，挑出最耗时的 kernel，每次只改一处，只有严格的基准测试判定它更快且结果仍然正确时才保留改动。
 
+从仓库运行 `uv sync --frozen` 准备环境。依赖已缓存时也可使用 `uv sync --offline --frozen`。随后执行 `.venv/bin/hotkernel --offline explain results/energy/search.json --summary` 即可离线查看瓶颈，无需重新运行程序。也可读取 `cpu-profile`、`cpu-verify` 或 `analyze` 保存的 JSON。MCP 提供 `explain_result` 和 `bottleneck` 提示模板。离线模式禁用 Hub，外部脚本和客户端仍需自行控制网络访问。
+
 Linux CPU 工具无需 GPU。用 `cpu-info` 查看可用的逻辑处理器，用 `cpu-profile` 通过 perf 查找热点，再用 `cpu-verify` 交替运行两条命令并核对每次的完整标准输出。参见[测量方法](README.md#compare-linux-cpu-programs)和[音频示例](examples/cpu/README.md)。
 
 编译音频示例后，在仓库根目录运行 `uv run hotkernel cpu-search examples/cpu/energy.json --out-dir results/energy`。只运行可信的[计划](examples/cpu/energy.json)，每组参数的第一项构成基线。先在 `screen` 上筛选，再对一个候选在 `holdout` 上验证三次。三次加速比的 95% 置信区间下限都必须超过 1.01。如果启用 `audit`，完整输出必须一致，两对计时的中位加速比也必须大于 1.01。示例只改变同一段音频的重复次数，实际任务请使用独立的验证数据。
@@ -34,10 +36,10 @@ claude plugin install hotkernel --marketplace gulldan/hotkernel
 
 旧版本先运行 `claude plugin marketplace add gulldan/hotkernel`，再运行 `claude plugin install hotkernel@hotkernel`。在安装命令后加 `--config hotkernel_python=$HOME/venvs/mytorch/bin/python`，指定装有你 PyTorch 的 Python。
 
-其他 MCP 客户端用 `uvx` 运行 server，并把 [`skills/kernel-speedrun/`](./skills/kernel-speedrun) 复制到 agent 的 skills 目录。JSON 配置写法：`{"command": "uvx", "args": ["--from", "git+https://github.com/gulldan/hotkernel.git@main", "hotkernel"], "env": {"HOTKERNEL_PYTHON": "..."}}`。Codex：
+其他 MCP 客户端可使用本地服务器，并把 [`skills/kernel-speedrun/`](./skills/kernel-speedrun) 复制到 agent 的 skills 目录。Codex 示例：
 
 ```bash
-codex mcp add --env HOTKERNEL_PYTHON=$HOME/venvs/mytorch/bin/python hotkernel -- uvx --from git+https://github.com/gulldan/hotkernel.git@main hotkernel
+codex mcp add --env HOTKERNEL_PYTHON="$HOME/venvs/mytorch/bin/python" hotkernel -- "$PWD/.venv/bin/hotkernel" --offline
 ```
 
 `HOTKERNEL_PYTHON` 是装有你 PyTorch 的解释器（kernel 用 Triton 的话，Triton 也装在这里）。server 本身不需要 torch，所有 GPU 任务都在这个解释器里运行。变量为空时，hotkernel 使用 PATH 上第一个能 `import torch` 的 `python`。

@@ -279,6 +279,7 @@ name = "hotkernel"
 version = "0.1.1"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "mcp" },
 ]
 
@@ -294,6 +295,7 @@ hub = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.1" },
     { name = "kernels", marker = "extra == 'hub'", specifier = ">=0.19.1" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.2.0" },

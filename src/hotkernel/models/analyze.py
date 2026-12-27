@@ -10,9 +10,11 @@ from typing import Any
 from hotkernel.device import calibration, info, specs
 from hotkernel.hub import adapters
 from hotkernel.measurement import verdict
+from hotkernel.models.diagnosis import diagnose_model
 from hotkernel.profiling import torch_profiler
 from hotkernel.roofline import floors
 from hotkernel.runtime import interpreter, process
+from hotkernel.runtime.offline import is_offline
 
 
 def _throughput(
@@ -118,6 +120,8 @@ def _model_roofline(  # noqa: PLR0913 -- resolves peaks for the workload GPU and
 
 
 def _model_hub_candidates(aten_ops: set[str]) -> list[dict[str, Any]]:
+    if is_offline():
+        return []
     matches = []
     if "aten::rms_norm" in aten_ops:
         matches.append(("rmsnorm", "Check epsilon, weight, dtype and input shape."))
@@ -149,7 +153,12 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
 
     The script exports prepare_profile(), which prepares the model and representative inputs
     and returns a no-arg callable. Reports synchronized call latency, peak Torch VRAM,
-    warmed CPU/CUDA hotspots, effective throughput against GPU peaks, and Hub kernel leads.
+    warmed CPU/CUDA hotspots, effective throughput against GPU peaks, and Hub kernel leads
+    unless HOTKERNEL_OFFLINE is enabled.
+    diagnosis explains the leading CUDA event, what its timing can establish and which
+    measurement to take next.
+    gpu_state reports clock throttling and a count of other GPU processes observed before
+    or after the worker, or null when the card cannot be matched to both readings.
     A profile.ops row whose call new_target() can rebuild from shapes alone carries its
     arguments as new_target. If the script also exports prepare_candidate(), the same workload
     with a change in place (a faster kernel put back into the model), `candidate` reports its
@@ -160,12 +169,27 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     if n < verdict.MIN_RUNS or top < 1:
         return {"error": f"Use n >= {verdict.MIN_RUNS} and top >= 1"}
     start = time.perf_counter()
-    report = interpreter.run_torch_worker(
-        "analyze", script, top, args=args, cwd=cwd, timeout=timeout, n=n, try_compile=try_compile
-    )
-    if "error" in report:
-        return report
+    with process.gpu_lock():
+        before = info.gpu_readings()
+        report = interpreter.run_torch_worker(
+            "analyze",
+            script,
+            top,
+            args=args,
+            cwd=cwd,
+            timeout=timeout,
+            n=n,
+            try_compile=try_compile,
+        )
+        if "error" in report:
+            return report
+        after = info.gpu_readings()
 
+    uuid = report["device"].get("uuid")
+    state = info.gpu_state(before, after, {"gpu_uuid": uuid}) if uuid else None
+    if state is not None:
+        state["other_process_count"] = len(state.pop("other_processes"))
+    report["gpu_state"] = state
     trace = report["profile"]
     torch_profiler.shorten_profile_names(trace)
     samples = report.pop("samples_ms")
@@ -180,21 +204,17 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
         trace["estimated_flops_per_call"],
         report.pop("roofline_assumptions"),
         report["device"].get("sm"),
-        report["device"].get("uuid"),
+        uuid,
         p50_ms=statistics.median(samples),
     )
     report["hub_candidates"] = _model_hub_candidates(set(trace.pop("aten_ops")))
-    checks = []
-    if trace["kernels"]:
-        hottest = trace["kernels"][0]
-        share = f" ({hottest['pct']:g}% of summed CUDA time)" if "pct" in hottest else ""
-        checks.append(
-            f"Use Nsight Compute on {hottest['short_name']}{share} for memory and compute counters."
-        )
+    diagnosis = report["diagnosis"] = diagnose_model(report)
+    checks = [diagnosis["next_step"]]
     if trace["tensor_copy_calls"]:
         copies_us = trace.get("tensor_copy_time_us", 0) / (trace.get("profiled_calls") or 1)
         checks.append(f"Inspect aten::copy_ shapes and strides ({copies_us:g} us per model call).")
-    checks.append("Use Nsight Systems to measure CPU launch gaps, transfers and overlap.")
+    if diagnosis["kind"] in {"cuda_kernel", "unknown"}:
+        checks.append("Use Nsight Systems to measure CPU launch gaps, transfers and overlap.")
     report["next_checks"] = checks
     for trial in (report.get("candidate"), report.get("compile")):
         if trial is not None and "error" not in trial:

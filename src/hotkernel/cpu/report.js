@@ -129,6 +129,46 @@ function chartData(r, side) {
     .filter(([k, v]) => k.endsWith("_ms") && Number.isFinite(v) && v >= 0)
     .map(([key, ms]) => ({ key, ms }));
 }
+const stageName = (r, key) =>
+  r.analysis?.labels?.[key] || r.plan.stage_labels?.[key] || stageNames[key] || key.replace(/_ms$/, "");
+const focusSide = (r) => (r.status === "confirmed" ? "candidate" : "baseline");
+function findings(r) {
+  if (r.status !== "confirmed" && r.status !== "unconfirmed") return "";
+  const side = focusSide(r);
+  const stages = chartData(r, side).sort((a, b) => b.ms - a.ms);
+  const total = stages.reduce((sum, row) => sum + row.ms, 0);
+  const perf = r.diagnostics?.[side]?.perf;
+  const spot = perf?.hotspots?.[0];
+  const facts = [];
+  let step = "Измерьте этапы по отдельности или соберите профиль команды с помощью perf.";
+  if (spot && Number.isFinite(spot.cycles_pct) && spot.cycles_pct >= 0 && spot.cycles_pct <= 100) {
+    const symbol = String(spot.symbol ?? "").trim();
+    const unknown = !symbol || symbol === "??" || symbol === "[unknown]" || /^0x/i.test(symbol);
+    const location = unknown ? "адрес без имени функции" : `<code>${esc(symbol)}</code>`;
+    facts.push(`На ${location} пришлось ${pct(spot.cycles_pct)} тактов пользовательского кода.`);
+    if (Number.isSafeInteger(perf.samples) && perf.samples > 0)
+      facts.push(`Размер выборки perf — ${fmt(perf.samples, 0)}.`);
+    step = unknown
+      ? "Сохраните имена функций при сборке и повторите профилирование."
+      : "Проверьте эту функцию на повторные вычисления и измерьте изменение на всей команде.";
+    if (perf.samples === 1) {
+      facts.push("Одного наблюдения недостаточно для вывода.");
+      step = "Повторите профилирование на более длительной нагрузке.";
+    }
+    if (perf.error) step = "Проверьте ошибку второго запуска под perf stat.";
+  }
+  if (total > 0 && Number.isFinite(total)) {
+    const { key, ms } = stages[0];
+    facts.unshift(
+      `Самый долгий этап — <strong>«${esc(stageName(r, key))}»</strong>, ${time(ms)} (${pct((100 * ms) / total)} суммарного времени измеренных этапов).`,
+    );
+    step = "Разбейте этот этап на части и измерьте, какая из них занимает больше всего времени.";
+  }
+  const heading = side === "candidate" ? "Профиль кандидата" : "Оставьте исходный вариант";
+  return `<section class="findings"><h2>${heading}</h2>
+    <p>${facts.join(" ") || "Данных для поиска узкого места пока нет."}</p>
+    <p class="muted">${step}</p></section>`;
+}
 function graph(r) {
   const sides = ["baseline", "candidate", "operations"]
     .filter((s) => s !== "operations" || r.analysis?.operations?.length)
@@ -167,8 +207,6 @@ function renderGraph(r) {
     const scope = isOps ? extra.profile_label : extra.stage_label;
     byId("scope").textContent =
       (scope || "Отдельный замер на проверочных данных. Сумма этапов") + " · " + time(total);
-    const name = (k) =>
-      extra.labels?.[k] || r.plan.stage_labels?.[k] || stageNames[k] || k.replace(/_ms$/, "");
     const share = (i) => (100 * items[i].ms) / total;
     byId("flow").innerHTML = items
       .map(
@@ -179,7 +217,7 @@ function renderGraph(r) {
     byId("legend").innerHTML = items
       .map(
         (row, i) => `<button>
-      <span class="dot" style="background:${colors[i]}"></span><span class="name">${esc(name(row.key))}</span>
+      <span class="dot" style="background:${colors[i]}"></span><span class="name">${esc(stageName(r, row.key))}</span>
       <small>${time(row.ms)}</small><b>${pct(share(i))}</b></button>`,
       )
       .join("");
@@ -187,7 +225,7 @@ function renderGraph(r) {
     function select(i) {
       key = items[i].key;
       buttons.forEach((b, j) => b.setAttribute("aria-pressed", i === j));
-      byId("title").textContent = name(key) + " · " + pct(share(i));
+      byId("title").textContent = stageName(r, key) + " · " + pct(share(i));
       const a = r.diagnostics?.baseline?.stages?.[key],
         b = r.diagnostics?.candidate?.stages?.[key];
       byId("shift").hidden = isOps || !Number.isFinite(a) || !Number.isFinite(b);
@@ -216,7 +254,7 @@ function renderGraph(r) {
     );
   }
   controls.forEach((b) => (b.onclick = () => draw(b.dataset.side)));
-  draw(controls[0].dataset.side);
+  draw((controls.find((btn) => btn.dataset.side === focusSide(r)) || controls[0]).dataset.side);
 }
 function diagnosticNotes(r) {
   if (r.status !== "confirmed" && r.status !== "unconfirmed") return "";
@@ -390,6 +428,7 @@ function show(index) {
     (r.started || "").slice(0, 10) + " · Поиск занял " + fmt(r.elapsed_s) + " с";
   byId("dashboard").innerHTML =
     overview(r) +
+    findings(r) +
     graph(r) +
     auditBlock(r) +
     alternatives(r) +
