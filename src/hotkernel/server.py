@@ -3,6 +3,8 @@
 Tools (all return JSON-serialisable dicts; errors come back as {"error": ...} so the agent
 can read them instead of crashing):
 
+  search_cpu    explore CPU settings, shortlist and recheck a finalist on held-out data
+  report_cpu    render portable HTML from one or more CPU searches
   cpu_info      Linux CPU model, allowed logical CPUs, SMT siblings and ISA flags
   profile_cpu   find the hottest functions of a command with Linux perf
   verify_cpu    compare pinned CPU commands, checking their complete binary output
@@ -41,6 +43,8 @@ from typing import TYPE_CHECKING
 from hotkernel import __version__
 from hotkernel.cpu.host import cpu_info
 from hotkernel.cpu.profile import profile_cpu
+from hotkernel.cpu.report import report_cpu
+from hotkernel.cpu.search import search_cpu
 from hotkernel.cpu.verify import verify_cpu
 from hotkernel.device.calibration import calibrate
 from hotkernel.device.info import gpu_info
@@ -63,7 +67,8 @@ if TYPE_CHECKING:
 _INSTRUCTIONS = (
     "For a Linux CPU command, use cpu_info, profile_cpu for perf hotspots, then "
     "verify_cpu to compare commands with identical non-empty stdout. "
-    "For a PyTorch or TensorRT workload on the "
+    "For autonomous CPU tuning use search_cpu with a trusted JSON plan, and report_cpu "
+    "to combine searches in one offline HTML file. For a PyTorch or TensorRT workload on the "
     "card in this machine, start with gpu_info (it gives the "
     "shared-memory, register and thread limits a tile has to fit), then "
     "bench(baseline, n>=5) for the number to beat, then torch_trace to find the dominant "
@@ -82,6 +87,8 @@ _INSTRUCTIONS = (
 
 _TOOLS = (
     cpu_info,
+    search_cpu,
+    report_cpu,
     profile_cpu,
     verify_cpu,
     gpu_info,

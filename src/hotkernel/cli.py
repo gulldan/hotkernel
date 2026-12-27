@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 from hotkernel import __version__, server
 from hotkernel.cpu.host import cpu_info
 from hotkernel.cpu.profile import profile_cpu
+from hotkernel.cpu.report import report_cpu
+from hotkernel.cpu.search import search_cpu
 from hotkernel.cpu.verify import verify_cpu
 from hotkernel.device.calibration import calibrate
 from hotkernel.hub.compare import compare_hub
@@ -129,6 +131,14 @@ def _new(argv: list[str]) -> int:
 def _cpu_commands(
     command: Callable[[str, Callable[..., dict[str, Any]], str], argparse.ArgumentParser],
 ) -> None:
+    search = command("cpu-search", search_cpu, "Tune a trusted CPU plan and confirm one finalist.")
+    search.add_argument("plan_file", help="JSON plan. Commands run in the current directory.")
+    search.add_argument("--out-dir", required=True, help="Unused directory for JSON and HTML.")
+    report = command(
+        "cpu-report", report_cpu, "Compare CPU searches in a self-contained HTML file."
+    )
+    report.add_argument("results", nargs="+", help="One or more search.json files.")
+    report.add_argument("--output", required=True, help="Unused HTML path.")
     info = command("cpu-info", cpu_info, "List CPU capabilities, affinity and SMT siblings.")
     profile = command("cpu-profile", profile_cpu, "Find CPU hotspots with Linux perf.")
     profile.add_argument("command", help="Quoted command and arguments, no shell.")
@@ -207,7 +217,7 @@ def main() -> None:
         else json.dumps(result, indent=2)
     )
     print(output)  # noqa: T201 -- CLI output
-    failed = "error" in result or result.get("status") == "unavailable"
+    failed = "error" in result or result.get("status") in {"unavailable", "rejected"}
     sys.exit(int(failed or result.get("verdict") in {"incorrect", "invalid"}))
 
 

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'"
+    />
+    <title>hotkernel • Исследование CPU</title>
+    <style>
+      __HOTKERNEL_STYLE__
+    </style>
+  </head>
+  <body>
+    <a class="skip" href="#results">К результатам</a>
+    <header>
+      <div class="wrap head">
+        <div class="brand">
+          <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
+            <path d="M3 26V15M11 26V4M19 26V11M27 26V19" stroke="#eb642c" stroke-width="5" /></svg
+          >hotkernel<span>CPU</span>
+        </div>
+        <div class="hardware" id="host"></div>
+        <button id="print" class="text-button">Печать отчёта</button>
+      </div>
+    </header>
+    <main class="wrap" id="results">
+      <nav id="tabs" aria-label="Задачи"></nav>
+      <div id="dashboard"></div>
+    </main>
+    <footer class="wrap"><span>hotkernel · CPU</span><span id="date"></span></footer>
+    <noscript
+      >Для просмотра интерактивной части включите JavaScript. Все замеры хранятся в этом файле.</noscript
+    >
+    <script type="application/json" id="runs">
+      __HOTKERNEL_DATA__
+    </script>
+    <script>
+      __HOTKERNEL_SCRIPT__;
+    </script>
+  </body>
+</html>

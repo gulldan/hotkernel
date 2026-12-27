@@ -1,24 +1,86 @@
 ---
 name: kernel-speedrun
-description: Profile Linux CPU commands and verify their output and runtime with hotkernel. Overnight loop that makes one GPU kernel faster on the GPU in this machine using the hotkernel MCP tools. Use when the user asks to speed up a CUDA/Triton/PyTorch kernel or script, to find out why a GPU workload is slow, or to run the kernel-speedrun loop on a target. Measured, not claimed - every number comes from verify() with n>=5 and lands on the board through record().
+description: Optimize a Linux CPU command or NVIDIA GPU workload with hotkernel. Use for CPU profiling, automatic parameter search, verification and interactive reports, or CUDA, Triton and PyTorch kernel optimization. Check outputs and measure end-to-end speed before recommending a change.
 ---
 
 # kernel-speedrun
 
 ## Linux CPU commands
 
-1. Use `cpu_info` and choose a quiet allowed logical CPU. Keep the same core and inputs for
-   every comparison. Use trusted commands, quoted arguments and no shell operators.
-2. Call `profile_cpu(command, core=...)` for sampled functions and hardware counters. Keep
-   symbols. A missing perf installation or missing counter access still allows timing.
-3. Require deterministic full stdout from both programs. Put diagnostics on stderr.
-   Start with `verify_cpu(command, command, core=...)` as a noise check. Then change one
-   thing and call `verify_cpu(baseline, candidate, core=..., n=16)`. Each run includes
-   startup and writing output. For fast operations, process more real inputs per invocation.
-4. Keep a change only after three independent `faster` results on a representative workload.
-   Save all JSON responses, sources, build flags and input hashes. Report the median paired
-   ratio and its interval, plus the effect on the entire workload. The GPU `record` tool
-   accepts GPU results only.
+1. Use `cpu_info` to choose a quiet allowed logical CPU with an idle sibling. Pin the inputs,
+   binaries, scripts, dependencies and build flags. Review the commands before running them.
+   A plan can execute arbitrary programs with your permissions. Keep secrets out of commands
+   and stderr because the local report can include both.
+2. Require deterministic, nonempty, full output on stdout. Send logs to stderr. The external
+   clock measures the complete invocation including startup and writing output. Each timed
+   program starts pinned to one logical CPU. If it calls a service, record that service's
+   resources separately. `profile_cpu(command, core=...)` samples the local command only.
+   Keep symbols in the build. Missing perf counters still allow timing.
+3. For a single edit, check noise with `verify_cpu(command, command, core=...)`, then compare
+   `verify_cpu(baseline, candidate, core=..., n=16)`. Require matching output and three
+   `faster` results on representative inputs before recommending the edit.
+
+### Autonomous CPU search
+
+Before starting, fix a time or trial budget and reserve separate confirmation data. For
+a source-level optimization request, the agent owns the outer loop. Work in an isolated
+copy and retain an unchanged reference. Profile the original workload on screening inputs.
+Pick a high-cost stage and write down one testable hypothesis, the stage's share of
+runtime, and how much a plausible improvement would save across the whole invocation.
+Build a small set of interchangeable candidates and check outputs on the screening data.
+Prefer an algorithmic change or a compiler option before introducing architecture-specific code.
+Repeat on a different hot stage if the budget permits. Stop when the remaining opportunities
+cannot clear the requested margin, the budget is spent or no candidate preserves output.
+Keep failed hypotheses in the report. Never change a candidate during measurement.
+
+The CLI runs the inner loop over the declared configurations. Give it the candidate set
+before confirmation. It does not write source, publish, deploy or modify a running service.
+For multiple variants, prepare a trusted JSON plan in the working directory. For example,
+given prebuilt `build/ref` and `build/simd` accepting a block size and a file, use
+
+```json
+{
+  "name": "Full pipeline",
+  "command": "build/{variant} --block {block} {case}",
+  "parameters": {"variant": ["ref", "simd"], "block": ["64", "128"]},
+  "screen": "data/train.txt",
+  "holdout": "data/check.txt",
+  "audit": "data/all.txt",
+  "budget": 3,
+  "finalists": 2,
+  "pairs": 10,
+  "timeout": 60
+}
+```
+
+- The first value per parameter defines the fixed baseline. Use distinct strings for each
+  option and keep `{case}` separate from the other placeholders. No shell expansion. Choose
+  disjoint representative inputs for screening and confirmation. Set `core` to the chosen
+  logical CPU. Omit `audit` if a full pass is unavailable. In a clone, the runnable example
+  `examples/cpu/energy.json` varies repeat counts on a synthetic clip only.
+- Call `search_cpu(plan_file="plan.json", out_dir="results/run")` or run
+  `hotkernel cpu-search plan.json --out-dir results/run`. Use a fresh directory. The initial
+  baseline-vs-baseline check must be `inconclusive`. If it fails, inspect noise and output
+  stability first. The search explores one-parameter changes around improvements, then
+  remaining combinations as budget permits. It screens with six measured pairs per trial
+  and repeats the top finalists. Only one configuration goes to the holdout.
+- Read `status`. Require `confirmed`. Each of the three holdout checks needs the entire 95%
+  interval of the median paired baseline/candidate ratio above 1.01. Quote the median of
+  the three estimates and their individual intervals. The optional full audit requires
+  equal output and a ratio above 1.01 over two pairs (AB and BA). Report its ratio separately
+  as descriptive. Never tune against the holdout. Set aside fresh inputs for a revised plan.
+- For a breakdown, set `"stages": true` and have both programs time nonoverlapping stages
+  when `HK_STAGES=1`. Print one final JSON line on stderr, e.g. `{"read_ms":2,"model_ms":38}`.
+  Each `*_ms` value must be finite and nonnegative. These diagnostics and optional perf
+  (`"profile": true` by default) run separately from the timed comparisons.
+  Optionally map each `*_ms` key to a readable string in `stage_labels` and a specific
+  experiment in `tips`. Let hotkernel set `HK_STAGES` for diagnostics.
+- Give the user `report.html` and retain `search.json`, sources, flags and input hashes.
+  Combine runs with `report_cpu(results=["results/run/search.json", "results/other/search.json"],
+  output="results/cpu.html")` or `hotkernel cpu-report results/*/search.json --output results/cpu.html`.
+  Use a fresh HTML path. Switch tasks with the tabs, compare baseline and candidate stages,
+  then select a costly stage for a suggested experiment. Label slider savings as projections.
+  Check the effect on the full command and keep CPU results separate from GPU `record`.
 
 ## NVIDIA GPU workloads
 

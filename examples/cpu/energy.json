@@ -1,0 +1,13 @@
+{
+  "name": "PCM16 · Frame energy",
+  "command": "build/energy {mode} {case}",
+  "parameters": {
+    "mode": ["portable", "avx2", "reuse", "reuse-avx2"]
+  },
+  "screen": "1024",
+  "holdout": "2048",
+  "audit": "4096",
+  "budget": 3,
+  "finalists": 2,
+  "pairs": 10
+}

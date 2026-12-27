@@ -49,6 +49,72 @@ mask and one thread requested from OpenMP, OpenBLAS, MKL and Rayon.
   A matching result establishes parity on those inputs only. CPU results stay separate
   from the GPU leaderboard.
 
+### Search CPU settings and read the report
+
+Run from the repository root on Linux x86-64 with AVX2 and GCC. Choose an unused directory
+for each search. The [energy plan](examples/cpu/energy.json) tests three alternatives to
+`portable`. It varies the repeat count on a single synthetic clip. This demonstrates the
+search procedure and measures frame energy only.
+
+```sh
+mkdir -p build
+gcc -std=c11 -O3 -march=native examples/cpu/energy.c -o build/energy
+uv run hotkernel cpu-search examples/cpu/energy.json --out-dir results/energy
+uv run hotkernel cpu-report results/*/search.json --output results/cpu.html
+```
+
+Open `results/energy/report.html` locally. Reload it during a search to see progress.
+`cpu-report` combines one or more saved searches into a fresh offline HTML file without
+running the programs again. Switch workloads using the tabs. Check the verdict and
+whole-command times first, then the three confirmation runs. With stage data, switch
+between baseline and candidate under **Куда уходит время**. Select a stage to see a
+suggested experiment. The slider estimates savings across the stages shown. Doubling
+the speed of a stage that takes 20% of the total would save 10% if other stages stay
+unchanged. Test the whole command to verify that projection. `perf` reports the share of
+CPU cycles sampled in each function of the local command. Profile any remote service
+separately. The report embeds `search.json`, including commands, paths and possible error
+messages. Keep secrets out of these fields.
+
+**Adapt the plan.** Set `name`, `command`, `parameters`, `screen` and `holdout`. For example,
+`build/{variant} --block {block} {case}` can compare prebuilt programs with
+`{"variant":["ref","simd"],"block":["64","128"]}`. The first value of each list forms the
+baseline. Use 1–16 named lists of distinct nonempty strings, 2–4096 combinations in all.
+Include every parameter in the command and keep `{case}` separate from tunable arguments.
+Arguments are split before substitution. Commands run from the caller's working directory
+without a shell. Review every program and plan first. The search executes them with your
+permissions and never deploys a winner.
+
+| Plan fields | Meaning |
+| --- | --- |
+| `screen`, `holdout`, optional `audit` | Strings substituted for `{case}`. Use separate representative data for selection and confirmation. Use the complete input for the optional final check. |
+| `budget`, `finalists`, `pairs` | Defaults are 12 candidates (1–128), 2 finalists (1–8), and 10 measured pairs per control, retest and confirmation series (6–100). |
+| `core`, `timeout` | First allowed logical CPU by default. Timeout per invocation in seconds, default 60 (1–3600). |
+| `profile`, `stages` | Separate diagnostics on the holdout for both programs. Linux perf defaults to `true` and application timings to `false`. |
+
+**How to judge a result.** Each statistical comparison starts with one warmup pair and
+checks every output as in `cpu-verify`. The baseline must give `inconclusive` against itself.
+The search tries one-parameter changes around the fastest improvement or the baseline,
+then any remaining combinations within budget. Each trial uses six measured pairs on
+`screen`. Finalists repeat on `screen`. The geometric mean of the two speedups selects one
+configuration before any `holdout` run. The reported speedup is the median of three
+holdout estimates. `confirmed` requires all three 95% intervals above 1.01. If requested,
+`audit` also requires matching output and a median ratio above 1.01 over just two pairs
+(AB, BA). Treat this last number as descriptive. Check `status` even on a successful exit.
+Keep the baseline on `unconfirmed`. On `rejected` or `error`, check the command, output
+and control before trying again.
+
+**Stage times.** To fill the breakdown, set `"stages": true` and instrument your program to
+time nonoverlapping steps when `HK_STAGES=1`. Let hotkernel set that variable on the
+diagnostic runs. Write a final one-line JSON object to stderr, e.g.
+`{"read_ms":1.2,"compute_ms":12.4,"write_ms":0.8,"frames":1000}`. Include at least one
+finite nonnegative `*_ms` value and omit the total to avoid double counting. Keep stdout
+unchanged. These extra runs do not affect the verdict. The energy example uses perf alone.
+
+To customize a chart, add the optional `stage_labels` and `tips` objects to the plan.
+Map each `*_ms` key from the program to a name and an experiment to try, e.g.
+`"stage_labels": {"read_ms": "Read audio"}` and
+`"tips": {"read_ms": "Try larger read buffers and compare the full output."}`.
+
 ## Profile the GPU example
 
 Use Linux, an NVIDIA GPU with BF16 support for this example, Git, `uv` and Python 3.11+ for hotkernel. The workload runs in a separate Python environment with CUDA-enabled PyTorch and `torch.nn.RMSNorm`. Windows and WSL2 are unsupported.
@@ -150,6 +216,8 @@ On a shared GPU, point `HOTKERNEL_LOCK` at a common lock file for all participat
 | `cpu_info` | `cpu-info` | List CPU capabilities, affinity and siblings. |
 | `profile_cpu` | `cpu-profile` | Find hot functions and count hardware events with Linux perf. |
 | `verify_cpu` | `cpu-verify` | Compare two commands and check every output. |
+| `search_cpu(plan_file, out_dir)` | `cpu-search` | Explore a trusted plan, confirm one configuration and save JSON and HTML. |
+| `report_cpu(results, output)` | `cpu-report` | Render one or more `search.json` paths as an offline HTML report. |
 | `analyze_model` | `analyze` | Time a model, rank operations and compare variants. |
 | `profile_tensorrt` | `tensorrt` | Run `trtexec` or read saved timing and layer exports. |
 | `new_target` | `new` | Generate baseline, candidate and contract files. |

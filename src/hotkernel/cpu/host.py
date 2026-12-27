@@ -16,7 +16,9 @@ THREADS = dict.fromkeys(
 
 def cpu_env() -> dict[str, str]:
     """Give common thread pools the same single-thread settings on both sides."""
-    return {**os.environ, **THREADS, "LC_ALL": "C"}
+    env = {**os.environ, **THREADS, "LC_ALL": "C"}
+    env.pop("HK_STAGES", None)
+    return env
 
 
 def _allowed() -> list[int]:
