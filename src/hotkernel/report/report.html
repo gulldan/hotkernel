@@ -25,14 +25,13 @@
       <div id="active-title"></div>
       <span id="host"></span>
       <select id="picker" aria-label="Choose measurement" hidden></select>
-      <button id="print" title="Print this report">
+      <button id="print" aria-label="Print report" title="Print this report">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
           <path d="M6 9V3h12v6M6 17H2V9h20v8h-4M6 14h12v7H6zM17 12h2"/>
         </svg>Print
       </button>
     </header>
     <main class="wrap" id="dashboard" tabindex="-1"></main>
-    <footer class="wrap"><span>HotKernel performance report</span><span id="meta"></span></footer>
     <noscript>Enable JavaScript to view the charts. All data and fonts are in this file.</noscript>
     <script type="application/json" id="runs">__HOTKERNEL_DATA__</script>
     <script>

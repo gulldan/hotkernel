@@ -11,14 +11,14 @@ const cycleShare = (v) => v > 0 && v < 0.01 ? "&lt;0.01%" : fmt(v, 2) + "%";
 const unresolved = (symbol) => !symbol || /^(?:0x|\[unknown\]$|\?\?$)/i.test(symbol);
 
 function cpuSpotInfo(row, r) {
-  let step = "Inspect this function for repeated work, then time the full command with cpu-verify.";
-  if (unresolved(row.symbol)) step = "Keep function names in the executable and libraries, then profile again.";
+  let step = "";
+  if (unresolved(row.symbol)) step = "Rebuild with symbols and profile again.";
   if (row.samples === 1 || r.samples === 1) {
-    step = "One sample is too little to locate a stable hotspot. Profile a longer run.";
+    step = "Only one sample. Profile a longer run to confirm.";
   }
-  return `<h3>Selected location</h3><p><code>${esc(row.symbol || "Unknown")}</code></p>` +
-    facts([["Binary", esc(row.dso || "Unknown")], ["Cycle share", cycleShare(row.cycles_pct)],
-      ["Samples here", count(row.samples)]]) + nextStep(step);
+  return `<h3><code>${esc(row.symbol || "Unknown")}</code></h3>` +
+    facts([["Binary", esc(row.dso || "Unknown")], ["Samples here", count(row.samples)]]) +
+    (step ? nextStep(step) : "");
 }
 
 function cpuProfileView(r) {
@@ -27,30 +27,30 @@ function cpuProfileView(r) {
     nextStep("Check perf access or measure individual stages of the program.");
   const place = unresolved(top.symbol) ? "An unresolved address" : esc(top.symbol);
   const headline = r.samples === 1 || top.samples === 1 ? "Collect more samples before tuning"
-    : `${place} accounts for ${cycleShare(top.cycles_pct)} of sampled cycles`;
-  const text = `<code>${esc(cpuCommand(r.cmd))}</code> · CPU ${esc(r.core)} · ${count(r.samples)} perf samples.
-    Samples include startup and exclude time in the kernel or waiting off CPU.`;
+    : `${place} · ${cycleShare(top.cycles_pct)} of sampled cycles`;
+  const text = `CPU ${esc(r.core)} · ${count(r.samples)} user-space samples`;
   const counters = Object.entries(r.counters || {}).map(([key, n]) => [esc(key), count(n)]);
   return lead(headline, text) +
     `<section class="split"><figure>
-      <div class="chart-title"><h2>CPU cycles by location</h2><span>Share of all sampled cycles</span></div>
+      <div class="chart-title"><h2>CPU cycles by location</h2></div>
       <div id="cpu-spots" role="group" aria-label="Select a CPU location">
       ${rows.map((h) => `<button type="button" aria-controls="cpu-selection">
         <code>${esc(h.symbol || "Unknown")}</code>
         <span class="track"><i style="width:${h.cycles_pct}%"></i></span>
         <b>${cycleShare(h.cycles_pct)}</b></button>`).join("")}</div>
-      <figcaption class="note">Select a row for details. Samples can represent different numbers of cycles.</figcaption>
       </figure><aside id="cpu-selection" aria-live="polite"></aside></section>` +
     (r.error ? `<p class="caution">${esc(r.error)}</p>` : "") +
-    (counters.length ? detail("Performance counters from a separate run", table(["Event", "Count"], counters)) : "");
+    detail("Command and sampling", `<pre>${esc(cpuCommand(r.cmd))}</pre>
+      <p>Sampling includes startup and excludes kernel time and waits.
+      Each sample can represent a different number of cycles.</p>`) +
+    (counters.length ? detail("Counters · separate run", table(["Event", "Count"], counters)) : "");
 }
 
 function cpuPairInfo(r, i) {
   const a = r.baseline.samples_ms[i], b = r.candidate.samples_ms[i];
   return `<h3>Pair ${i + 1} of ${count(r.baseline.samples_ms.length)}</h3>` +
     facts([["Baseline", fmt(a, 5) + " ms"], ["Candidate", fmt(b, 5) + " ms"],
-      ["Time change", delta(a / b)], ["Baseline / candidate", scale(a / b)]]) +
-    `<p>The overall result uses the median of all paired ratios.</p>`;
+      ["Time change", delta(a / b)], ["Speedup", scale(a / b)]]);
 }
 
 function cpuPairChart(r) {
@@ -76,7 +76,7 @@ function cpuPairChart(r) {
           ${i + 1}</button>`;
       }).join("")}</div>
     </div>
-    <figcaption class="note">Select a pair or use the arrow keys to compare runs. Lower is faster.</figcaption>
+    <figcaption class="note">Select a pair with a click or the arrow keys.</figcaption>
     </figure><aside id="cpu-selection" aria-live="polite"></aside></section>`;
 }
 
@@ -107,19 +107,21 @@ function cpuVerifyView(r) {
   const win = r.verdict === "faster", loss = r.verdict === "slower";
   const change = pct(Math.abs(100 / r.speedup - 100));
   const [base, test] = cpuVariants(r.cmds) || ["the baseline", "The candidate"];
-  const headline = win ? `${esc(test)} took <span class="positive">${change}</span> less time than ${esc(base)}`
-    : loss ? `${esc(test)} took <span class="caution">${change}</span> longer than ${esc(base)}` : "No clear difference in speed";
-  const text = `Median speedup across ${count(r.baseline.n)} pairs was ${scale(r.speedup)}
-    (95% confidence interval ${scale(lo)}–${scale(hi)}). All ${count(r.output.bytes)} output bytes matched on every run.`;
-  const step = win ? "Repeat the comparison twice on representative inputs before keeping the change."
-    : "Keep the baseline. Profile the command to choose a different change to test.";
+  const headline = win ? `${esc(test)} cut time by <span class="positive">${change}</span>`
+    : loss ? `${esc(test)} took <span class="caution">${change}</span> longer` : "No clear difference in speed";
+  const text = `${scale(r.speedup)} vs ${esc(base)} · ${count(r.baseline.n)} pairs`;
+  const method = `<p>Median speedup ${scale(r.speedup)} (95% confidence interval ${scale(lo)}–${scale(hi)}).
+      Speedup is the median of paired baseline-to-candidate time ratios.
+      Timing includes startup, computation and output. It excludes validation.</p>
+    <pre>${esc(commands.join("\n"))}\n\nSHA-256  ${esc(r.output.sha256)}</pre>`;
+  const names = cpuVariants(r.cmds)?.map((name, i) => (i ? "Candidate · " : "Baseline · ") + name);
   return lead(headline, text) + cpuPairChart(r) +
     `<section class="split"><div>
-      <div class="chart-title"><h2>Median time per command</h2><span>CPU ${esc(r.cpu?.core)}</span></div>
-      ${bars(a, b, Math.max(a, b), commands.map((cmd, i) => (i ? "Candidate" : "Baseline") + " · " + cmd))}
-      <p class="note">Includes process startup, computation and output. Validation runs outside the timer.</p>
-    </div><aside>${nextStep(step)}</aside></section>` +
-    detail("Commands and verified output", `<pre>${esc(commands.join("\n"))}\n\nSHA-256  ${esc(r.output.sha256)}</pre>`);
+      <div class="chart-title"><h2>Median command time</h2><span>CPU ${esc(r.cpu?.core)}</span></div>
+      ${bars(a, b, Math.max(a, b), names)}
+    </div><aside><h3>Output check</h3>${facts([["Bytes per run", count(r.output.bytes)],
+      ["All runs", "Matched"]])}</aside></section>` +
+    detail("Method, commands and output", method);
 }
 
 function bindCpuComparison(r) {

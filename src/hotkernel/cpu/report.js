@@ -1,7 +1,7 @@
 const stageNames = {
   read_ms: "Read input", open_ms: "Open files", parse_ms: "Parse input",
   generate_ms: "Generate input", compute_ms: "Compute", infer_ms: "Inference",
-  write_ms: "Output writing", release_ms: "Free memory", decode_ms: "Decode",
+  write_ms: "Write output", release_ms: "Free memory", decode_ms: "Decode",
   model_ms: "Run model", utf8_ms: "Convert text", transfer_ms: "Transfer data",
 };
 const modeName = {asm: "Assembly", avx2: "AVX2", "reuse-avx2": "AVX2 with reuse",
@@ -23,18 +23,18 @@ const searchSteps = {
 function searchLead(r, base, test) {
   if (r.status === "running") {
     return lead(searchSteps[r.phase] || "Search in progress",
-      `${r.trials.length} of ${count(r.plan.budget)} variants tested. Reload this file to see the latest results.`) +
+      `${r.trials.length} of ${count(r.plan.budget)} variants tested. Reload for updates.`) +
       `<progress value="${r.trials.length}" max="${Number(r.plan.budget)}"></progress>`;
   }
   if (r.status !== "confirmed" || !(r.speedup > 0)) {
     const last = r.audit || r.checks.at(-1) || {};
     const reason = r.error || last.reason || last.error ||
-      (r.status === "unconfirmed" ? "The speedup did not pass all checks on held-out data." : "The comparison did not finish.");
+      (r.status === "unconfirmed" ? "Not all speed checks passed." : "Comparison incomplete.");
     return lead(r.status === "error" ? "Search stopped" : `Keep ${esc(base)}`, esc(reason));
   }
-  const result = `${esc(test)} cut runtime by <span class="positive">${pct(100 - 100 / r.speedup)}</span>`;
+  const result = `${esc(test)} cut time by <span class="positive">${pct(100 - 100 / r.speedup)}</span>`;
   const n = r.checks.filter((c) => c.verdict === "faster").length;
-  return lead(result, `Compared with ${esc(base)}, the full command ran ${scale(r.speedup)} as fast. ${n} of ${r.checks.length} checks passed.${r.audit?.verdict === "matched" ? " The full output matched on the control run." : ""}`);
+  return lead(result, `${scale(r.speedup)} vs ${esc(base)} · ${n}/${r.checks.length} checks passed`);
 }
 
 function confidence(r) {
@@ -53,7 +53,7 @@ function confidence(r) {
         <em style="left:${position(c.speedup)}%"></em></div>
         <strong>${scale(c.speedup)}</strong></div>`;
     }).join("")}
-    <p class="note">Each interval must stay to the right of the 1.01× threshold.</p></div>`;
+    <p class="note">Each lower bound must exceed 1.01×.</p></div>`;
 }
 
 function stages(r, side) {
@@ -83,7 +83,7 @@ function renderGraph(r) {
   if (!controls.length) return;
   const extra = r.analysis || {}, slider = byId("factor");
   const name = (key) => english(extra.labels?.[key]) || english(r.plan.stage_labels?.[key])
-    || (key === "compute_ms" && /^PCM16/.test(r.plan.name) && "Frame energy calculation")
+    || (key === "compute_ms" && /^PCM16/.test(r.plan.name) && "Frame energy")
     || stageNames[key] || key.replace(/_ms$/, "");
   let selected;
   function draw(side) {
@@ -94,9 +94,9 @@ function renderGraph(r) {
     const share = (row) => 100 * row.ms / total;
     const scope = ops ? "operation" : "stage";
     controls.forEach((b) => b.setAttribute("aria-pressed", b.dataset.side === side));
-    byId("stage-lead").innerHTML = `${esc(name(items[0].key))} · <em>${pct(share(items[0]))}</em> of ${scope} time`;
+    byId("stage-lead").innerHTML = `${esc(name(items[0].key))} · <em>${pct(share(items[0]))}</em>`;
     byId("scope").textContent = (english(ops ? extra.profile_label : extra.stage_label) ||
-      "Separate profiling run") + " · " + time(total) + " across measured " + scope + "s.";
+      "Separate run") + " · " + time(total) + " across " + scope + "s";
     const colors = ["var(--blue)", "var(--green)", "var(--red)", "#81c6fb", "#e59dab", "#95cd74", "#e3cd77", "#848b9e"];
     byId("flow").innerHTML = items.map((row, i) =>
       `<div style="width:${share(row)}%;background:${colors[i]}">${share(row) >= 22 ? pct(share(row)) : ""}</div>`).join("");
@@ -110,14 +110,14 @@ function renderGraph(r) {
       buttons.forEach((b,j) => b.setAttribute("aria-pressed", i === j));
       byId("title").textContent = name(selected);
       const a = r.diagnostics?.baseline?.stages?.[selected], b = r.diagnostics?.candidate?.stages?.[selected];
-      byId("shift").textContent = !ops && [a,b].every(Number.isFinite)
-        ? `Baseline ${time(a)} → Candidate ${time(b)}` : "";
-      byId("hint").textContent = english(extra.tips?.[selected]) || english(r.plan.tips?.[selected]) ||
-        "Isolate this step, then repeat the full command on fresh inputs to verify the gain.";
+      byId("shift").innerHTML = !ops && [a,b].every(Number.isFinite)
+        ? `<span>Baseline ${time(a)}</span><span>Candidate ${time(b)}</span>` : "";
+      byId("hint").textContent = english(extra.tips?.[selected]) || english(r.plan.tips?.[selected]);
+      byId("hint").hidden = !byId("hint").textContent;
       slider.oninput = () => {
         const factor = Number(slider.value), saved = row.ms * (1 - 1 / factor);
         byId("multiple").textContent = fmt(factor) + "×";
-        byId("saved").innerHTML = `Save ${time(saved)} (${pct(100 * saved / total)} of ${scope} time) if the other timings stay fixed.`;
+        byId("saved").innerHTML = `${time(saved)} saved (${pct(100 * saved / total)} of ${scope} time)`;
       };
       slider.oninput();
     }
@@ -144,9 +144,9 @@ function audit(r) {
     ${facts([["Baseline", time(a.baseline.median_ms)], ["Candidate", time(a.candidate.median_ms)],
       ["Observed ratio", scale(a.speedup)], ["Time change", delta(a.speedup)],
       ...(extra.metrics || []).map((m) => [m.label, esc(m.value)])])}
-    <p class="note">Only two pairs in reverse order. Treat this ratio as an estimate. ${esc(extra.note)}</p>`
+    <p class="note">Estimate from two pairs in reverse order. ${esc(extra.note)}</p>`
     : a ? `<p class="caution">${esc(a.reason || a.error || "Output check failed.")}</p>` : "";
-  return detail("Control run and output checks", data +
+  return detail(a?.verdict === "matched" ? "Output audit · Matched" : "Output audit", data +
     (groups?.rows?.length ? `<h3>${esc(groups.title)}</h3><p>${esc(groups.note)}</p>
       ${table(["Group","Count","Baseline","Candidate","Change"],groups.rows.map((g) =>
         [esc(g.label),count(g.count),time(g.before_ms),time(g.after_ms),delta(g.before_ms/g.after_ms)]))}` : "") +
@@ -154,24 +154,29 @@ function audit(r) {
 }
 
 function locations(r) {
-  const notes = [];
+  const notes = [], other = [];
   const body = ["baseline","candidate"].map((side) => {
     const diag = r.diagnostics?.[side], perf = diag?.perf;
     for (const section of [perf, diag?.stages]) if (section?.error) notes.push(side + " · " + section.error);
     if (!perf?.hotspots?.length) return "";
     if (perf.hotspots[0].samples === 1 || perf.samples === 1)
-      notes.push(`Only one sample hit the top location in the ${side}. Profile a longer run before tuning it.`);
-    return `<div><h3>${side === "candidate" ? "Candidate" : "Baseline"} · ${count(perf.samples)} samples</h3>
-      ${perf.hotspots.slice(0,6).map((row) =>
-        `<div class="location"><code>${esc(row.symbol)}</code><b>${pct(row.cycles_pct)}</b>
-         <div class="track"><i style="width:${Math.min(100,Number(row.cycles_pct))}%"></i></div></div>`).join("")}</div>`;
+      notes.push(`One sample at the top ${side} location. Confirm with a longer run.`);
+    const title = side === "candidate" ? "Candidate" : "Baseline";
+    const [first, ...rest] = perf.hotspots;
+    for (const row of rest) {
+      other.push([title, `<code>${esc(row.symbol)}</code>`, count(row.samples), pct(row.cycles_pct)]);
+    }
+    return `<div><h3>${title} · ${count(perf.samples)} samples</h3>
+      <div class="location"><code>${esc(first.symbol)}</code><b>${pct(first.cycles_pct)}</b>
+        <div class="track"><i style="width:${Math.min(100,Number(first.cycles_pct))}%"></i></div></div></div>`;
   }).join("");
   if (!stages(r,"baseline").length && !stages(r,"candidate").length && ["confirmed","unconfirmed"].includes(r.status))
     notes.push("No stage times recorded. Enable stages in the plan and emit non-overlapping durations with HK_STAGES=1.");
   if (!body && !notes.length) return "";
-  return `<section>${body ? `<h2>Where the CPU spent its cycles</h2>
-    <p>Shares reflect sampled user-space cycles. They exclude waiting time.</p><div class="twins">${body}</div>` : ""}
-    ${notes.map((s) => `<p class="note">${esc(s)}</p>`).join("")}</section>`;
+  return `<section>${body ? `<h2>Top CPU locations</h2>
+    <p>Sampled user-space cycles only</p><div class="twins">${body}</div>` : ""}
+    ${notes.map((s) => `<p class="note">${esc(s)}</p>`).join("")}</section>` +
+    (other.length ? detail("Other CPU locations", table(["Run", "Location", "Samples", "Cycles"], other)) : "");
 }
 
 function searchDetails(r) {
@@ -180,16 +185,18 @@ function searchDetails(r) {
   const rows = trials.map((t) => [
     esc(variant(p,t.params)) + (r.selected && JSON.stringify(r.selected) === JSON.stringify(t.params) ? " · Finalist" : ""),
     delta(t.screen?.speedup), scale(t.screen?.speedup), scale(t.repeat?.speedup), verdict(t.repeat || t.screen)]);
-  const method = `<p>Time includes startup, computation and output. Each pair reverses the run order. The headline uses the median of series speedups. It can differ from the ratio of the displayed median durations.</p>
-    <p>Every output must match the baseline in length and SHA-256. All three intervals must clear 1.01×.${p.audit ? " The two-pair control must also exceed 1.01×." : ""}</p>
+  const method = `<p>Timing covers startup, computation and output. Run order alternates.
+    The median of series speedups can differ from the ratio of median times.</p>
+    <p>Output size and SHA-256 must match the baseline on every run.
+    All three lower bounds must exceed 1.01×.${p.audit ? " The two-pair audit ratio must also exceed 1.01×." : ""}</p>
     ${r.control ? `<p>Baseline against itself · ${scale(r.control.speedup)} · ${verdict(r.control)}</p>` : ""}
-    <pre>${esc(JSON.stringify({command:p.command, parameters:p.parameters, inputs:[p.screen,p.holdout,p.audit].filter(Boolean),
+    <pre>${esc(JSON.stringify({started:r.started, elapsed_s:r.elapsed_s, command:p.command, parameters:p.parameters, inputs:[p.screen,p.holdout,p.audit].filter(Boolean),
       selected:r.selected,commands:r.checks[0]?.cmds,output:r.checks[0]?.output,audit:r.audit?.output},null,2))}</pre>`;
-  return (r.checks.length ? detail("Series results and confidence intervals",
+  return (r.checks.length ? detail("Series results",
     `<p>Held-out input · ${esc(p.holdout_label || p.holdout)} · ${count(p.pairs)} pairs per series</p>` +
     confirmation(r.checks) + (extra?.checks?.length ? `<h3>${esc(extra.title)}</h3><p>${esc(extra.comment)}</p>${confirmation(extra.checks)}` : "")) : "") +
-    audit(r) + (rows.length ? detail(`Screening results (${rows.length} variants)`,
-      `<p>Screening input · ${esc(p.screen_label || p.screen)}. Screening selects a finalist. Only held-out checks can confirm a speedup.</p>` +
+    audit(r) + (rows.length ? detail(`Screening (${rows.length} variants)`,
+      `<p>Input · ${esc(p.screen_label || p.screen)}. Only held-out checks can confirm a speedup.</p>` +
       table(["Variant","Time change","Screen","Repeat","Decision"], rows)) : "") +
     detail("Method and commands", method);
 }
@@ -197,11 +204,10 @@ function showSearch(r) {
   const base = variant(r.plan, r.baseline) || "Baseline", test = variant(r.plan,r.selected) || "Candidate";
   const mid = (side) => median(r.checks.map((c) => c[side]?.median_ms));
   const a = mid("baseline"), b = mid("candidate");
-  const elapsed = Number.isFinite(r.elapsed_s) ? ` · ${fmt(r.elapsed_s)} s elapsed` : "";
   const comparison = a && b && ["confirmed","unconfirmed"].includes(r.status) ?
     `<section class="twins"><div><div class="chart-title"><h2>Whole command</h2><span>Median elapsed time</span></div>
       ${bars(a,b,Math.max(a,b),[base,test])}</div>${confidence(r)}</section>` : "";
   byId("dashboard").innerHTML = searchLead(r,base,test) + comparison + stageView(r) + locations(r) +
-    searchDetails(r) + `<p class="note">${esc(searchTitle(r))}${r.started ? " · " + esc(r.started) : ""}${elapsed}</p>`;
+    searchDetails(r);
   renderGraph(r);
 }

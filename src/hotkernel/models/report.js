@@ -17,21 +17,21 @@ function latencyStory(r) {
   const early = median(samples.slice(0, start)), late = median(samples.slice(start));
   if (samples.length === n && start >= 3 && tail >= 2 && early > 0 && late / early >= 2) {
     return {
-      title: `The last ${count(tail)} calls took <em class="spike">${fmt(late / early)}×</em> as long`,
-      text: `Median latency for ${name} rose from <b>${latencyMs(early)}</b> in the first ${count(start)} calls to <b>${latencyMs(late)}</b> in the final ${count(tail)}.`,
-      index: start,
+      title: `Last ${count(tail)} calls took <em class="spike">${fmt(late / early)}×</em> as long`,
+      text: `Median <b>${latencyMs(early)}</b> → <b>${latencyMs(late)}</b> at call&nbsp;${start + 1}`,
+      index: start, ratio: late / early,
     };
   }
   const slow = samples.filter((ms) => ms >= limit).length;
   if (mid > 0 && samples.length === n && slow) {
     return {
-      title: `${slow} of ${count(n)} calls took at least twice the median time`,
-      text: `${name} had a median latency of ${latencyMs(mid)}. The slowest call took ${latencyMs(samples.reduce((a, b) => Math.max(a,b)))}.`,
+      title: `${slow} of ${count(n)} calls hit 2× the median or more`,
+      text: `Median <b>${latencyMs(mid)}</b> · Peak <b>${latencyMs(samples.reduce((a, b) => Math.max(a,b)))}</b>`,
     };
   }
   return {
-    title: `${name} had a median latency of <em>${latencyMs(mid)}</em>`,
-    text: `The 95th percentile was ${latencyMs(r.latency.p95_ms)} across ${count(n)} timed calls after warmup.`,
+    title: `${name} median <em>${latencyMs(mid)}</em>`,
+    text: `${count(n)} timed calls · P95 <b>${latencyMs(r.latency.p95_ms)}</b>`,
   };
 }
 
@@ -114,7 +114,7 @@ function latencyView(r, peers) {
   const t = r.latency;
   const plot = t.samples_ms?.length;
   return `<section class="timeline">
-    <div class="section-head"><div class="chart-title"><h2>Call latency (ms)</h2>
+    <div class="section-head"><div class="chart-title"><h2>Latency</h2>
       <span class="single-stat">Median <b>${latencyMs(t.p50_ms)}</b></span>
       <span class="single-stat" title="95th percentile">P95 <b>${latencyMs(t.p95_ms)}</b></span></div>
       ${plot ? `<div class="switch" id="plot-mode">${peers.length > 1 ? "<button>Compare</button>" : ""}<button>Line</button><button>Bars</button></div>` : ""}
@@ -123,19 +123,19 @@ function latencyView(r, peers) {
       aria-valuemin="1" aria-valuemax="${plot}" aria-describedby="chart-help"></div>
       <span class="sr-only" id="chart-help">Use arrow keys to inspect calls. Home and End jump to the first and last call.</span>`
       : '<p class="note">This file only contains summary statistics.</p>'}
-    ${plot ? '<div class="plot-key"><span>Time per call</span><span>At least 2× the run median</span></div>' : ""}
-    ${conditionNote(r.gpu_state)}
+    <div class="chart-foot">${plot ? '<div class="plot-key"><span>Per call</span><span>≥ 2× median</span></div>' : ""}
+    ${conditionNote(r.gpu_state)}</div>
   </section>`;
 }
 
 function conditionNote(state) {
   const messages = [];
   const n = state?.other_process_count;
-  if (!Number.isInteger(n)) messages.push("GPU process information was unavailable.");
-  else if (n > 0) messages.push(`${count(n)} other ${n === 1 ? "process was" : "processes were"} on this GPU. Repeat on an idle GPU before comparing speeds.`);
-  if (state?.throttled) messages.push("GPU clocks were throttled. Check power and cooling.");
+  if (!Number.isInteger(n)) messages.push("GPU load unknown.");
+  else if (n > 0) messages.push(`GPU shared with ${count(n)} other ${n === 1 ? "process" : "processes"}.`);
+  if (state?.throttled) messages.push("GPU throttled.");
   if (!messages.length) return "";
-  return `<div class="condition"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+  return `<div class="condition" title="Repeat on an idle GPU before comparing speeds."><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
     <circle cx="10" cy="10" r="8"/><path d="M10 9v5m0-9v2"/></svg>${messages.join(" ")}</div>`;
 }
 
@@ -241,44 +241,58 @@ function gpuStep(key, row) {
 function gpuBreakdown(profile, key) {
   const field = key === "cpu_ops" ? "self_cpu_time_us" : "device_time_us";
   const steps = profile.profiled_calls > 0 ? profile.profiled_calls : 1;
-  const per = profile.profiled_calls > 0 ? "Per model call" : "Total time";
+  const per = profile.profiled_calls > 0 ? "Per call" : "Total";
   const rows = profile[key].filter((r) => Number.isFinite(r[field]) && r[field] > 0)
     .sort((a, b) => b[field] - a[field]);
   const share = key === "kernels" && rows.length && rows.every((r) => Number.isFinite(r.pct) && r.pct >= 0 && r.pct <= 100);
   const mm = rows.filter((r) => /gemm/i.test(r.name));
   const fraction = mm.reduce((total, r) => total + r.pct, 0);
   const title = share && mm.length && fraction >= 50 && fraction <= 100
-    ? `Matrix multiplication accounts for <em>${pct(fraction)}</em> of CUDA time`
-    : {kernels:"GPU kernel time", ops:"PyTorch operations on the GPU", cpu_ops:"CPU time by operation", stages:"GPU time by stage"}[key];
+    ? `Matmul · <em>${pct(fraction)}</em> of CUDA time`
+    : {kernels:"CUDA time", ops:"PyTorch operations", cpu_ops:"CPU time", stages:"Model stages"}[key];
   byId("gpu-title").innerHTML = title;
   byId("gpu-note").textContent = gpuViews[key][1];
   const root = byId("gpu-rows");
   root.classList.toggle("duration-only", !share);
-  const focus = byId("gpu-focus");
   if (!rows.length) {
-    root.textContent = "No positive durations were recorded.";
-    focus.textContent = "";
+    root.textContent = "No durations recorded.";
     return;
   }
-  const label = (r) => esc(r.label || r.name || "Unnamed operation");
+  const label = (r) => esc(String(r.label || r.name || "Unnamed operation")
+    .replace(/^Matrix multiplication · (\d+) × (\d+)$/, "Matmul $1×$2")
+    .replace(/^Element-wise operation$/, "Element-wise")
+    .replace(/^Element-wise addition$/, "Element-wise add"));
+  const avg = (r) => r.calls > 0 ? fmt(r[field] / r.calls, 2) + " µs" : "—";
   root.innerHTML = `<div class="gpu-row columns"><span>${key === "kernels" ? "Kernel" : "Operation"}</span>
-      <span>${share ? "Share of CUDA time" : "Relative duration"}</span><span>${per}</span></div>` +
-    rows.map((r) => {
-      const fraction = share ? r.pct : 100 * r[field] / rows[0][field];
-      return `<button class="gpu-row">
+      <span>${share ? "CUDA share" : "Relative time"}</span><span>${per}</span>
+      <span class="event">Events</span><span class="event">Per event</span></div>` +
+    rows.map((r, i) => {
+      const width = share ? r.pct : 100 * r[field] / rows[0][field];
+      return `<button class="gpu-row" aria-expanded="false" aria-controls="op-${i}">
         <span>${label(r)}</span>
-        <span class="gpu-share"><i><i style="width:${fraction}%"></i></i>${share ? pct(fraction) : ""}</span>
+        <span class="gpu-share"><i><i style="width:${width}%"></i></i>${share ? pct(r.pct) : ""}</span>
         <span>${fmt(r[field] / steps, 2)} µs</span>
-      </button>`;
+        <span class="event">${count(r.calls)}</span><span class="event">${avg(r)}</span>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m5 3 5 5-5 5"/></svg>
+      </button><div id="op-${i}" class="op-detail" hidden></div>`;
     }).join("");
-  bindRows(root, (i) => {
-    const r = rows[i];
-    const measures = [];
-    if (Number.isInteger(r.calls)) measures.push(["Events in profile", count(r.calls)]);
-    if (r.calls > 0) measures.push(["Mean per event", fmt(r[field] / r.calls, 2) + " µs"]);
-    focus.innerHTML = `<h3>${label(r)}</h3>${facts(measures)}
-      ${nextStep(gpuStep(key, r))}
-      ${detail("Profiler details", `<pre>${esc(r.name)}${r.input_shapes ? "\n" + esc(r.input_shapes) : ""}</pre>`)}`;
+  const buttons = [...root.querySelectorAll("button")];
+  buttons.forEach((button, i) => {
+    button.onclick = () => {
+      const detail = button.nextElementSibling;
+      const open = detail.hidden;
+      for (const other of buttons) {
+        other.setAttribute("aria-expanded", "false");
+        other.nextElementSibling.hidden = true;
+      }
+      if (!open) return;
+      button.setAttribute("aria-expanded", "true");
+      const row = rows[i];
+      const events = row.calls ? `<p class="mobile-events">${count(row.calls)} events · ${avg(row)} per event</p>` : "";
+      detail.innerHTML = `${events}<p>${gpuStep(key, row)}</p>
+        <pre>${esc(row.name)}${row.input_shapes ? "\n" + esc(row.input_shapes) : ""}</pre>`;
+      detail.hidden = false;
+    };
   });
 }
 
@@ -300,12 +314,18 @@ function showModel(r, index) {
   const peers = comparableModels(r);
   const changes = peers.map(latencyStory).filter((s) => s.index != null);
   const compare = peers.length > 1 && changes.length > 0;
-  const summary = compare ? `Latency spiked near the end of <em class="spike">${changes.length} of ${peers.length}</em> runs` : story.title;
-  const explanation = compare ? `Run ${peers.indexOf(r)+1} · ${story.text}` : story.text;
+  const summary = compare ? `<em class="spike">${changes.length} of ${peers.length}</em> runs slowed at the end` : story.title;
+  const explanation = compare && story.index != null
+    ? `Run&nbsp;${peers.indexOf(r)+1} · Median latency rose <b>${fmt(story.ratio)}×</b> at <b>call&nbsp;${story.index+1}</b>`
+    : story.text;
   profile.kernels.forEach((row, i) => {
     row.label = gpuLabels[index][i] || row.short_name || row.name;
   });
   const keys = Object.keys(gpuViews).filter((key) => profile[key]?.length);
+  const environment = [
+    ["GPU", esc(r.device.name)], ["PyTorch", esc(r.torch)], ["CUDA", esc(r.cuda)],
+    ["Peak memory", Number.isFinite(r.peak_allocated_mib) && fmt(r.peak_allocated_mib) + " MiB"],
+  ].filter(([, value]) => value);
 
   byId("dashboard").innerHTML = lead(summary, explanation) + latencyView(r, peers) +
     modelTrial(r.candidate, "Candidate model") + modelTrial(r.compile, "torch.compile") +
@@ -313,9 +333,9 @@ function showModel(r, index) {
     (keys.length ? `<section class="breakdown">
       <div class="section-head"><h2 id="gpu-title"></h2>
         <div class="switch" id="gpu-controls">${keys.map((key) => `<button>${gpuViews[key][0]}</button>`).join("")}</div></div>
-      <p id="gpu-note"></p>
-      <div class="split"><div id="gpu-rows"></div><aside id="gpu-focus" aria-live="polite"></aside></div>
-    </section>` : "");
+      <div id="gpu-rows"></div>
+    </section>` : "") +
+    detail("Measurement details", `<p id="gpu-note"></p>` + facts(environment));
   if (latency.samples_ms?.length) latencyChart(r, story, peers);
   if (keys.length) bindRows(byId("gpu-controls"), (i) => gpuBreakdown(profile, keys[i]));
 }

@@ -21,8 +21,6 @@ function show(index) {
   picker.selectedIndex = index;
   byId("host").textContent = r.device?.name || r.cpu?.model || (r.core != null ? "CPU " + r.core : "");
   byId("active-title").textContent = uniqueTitles[index];
-  byId("meta").textContent = kinds[index] === "model" ?
-    [r.torch && "PyTorch " + r.torch, r.cuda && "CUDA " + r.cuda, Number.isFinite(r.peak_allocated_mib) && fmt(r.peak_allocated_mib) + " MiB peak allocation"].filter(Boolean).join(" · ") : "";
   document.title = uniqueTitles[index] + " | HotKernel";
   const dashboard = byId("dashboard");
   switch (kinds[index]) {

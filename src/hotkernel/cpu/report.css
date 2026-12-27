@@ -17,6 +17,8 @@
 #legend button:hover { background: var(--soft) }
 #legend span, #legend b { font: 500 .84rem var(--mono); text-align: right }
 #legend span, #shift { color: var(--muted) }
+#shift { display: flex; flex-wrap: wrap; gap: 2px 16px }
+#shift span, #legend span { white-space: nowrap }
 .forecast { border-top: 1px solid var(--rule); margin-top: 15px; padding-top: 12px; font-size: .86rem }
 .forecast label, .location { display: flex; align-items: center; justify-content: space-between }
 #multiple { color: var(--blue); font-family: var(--mono) }

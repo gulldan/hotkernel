@@ -20,7 +20,9 @@
 }
 * { box-sizing: border-box }
 body, h1, h2, h3, p, figure, dl, dd, pre { margin: 0 }
-h1, h2, h3, button, p, dt, dd, code, summary, span { overflow-wrap: anywhere }
+#dashboard { container-type: inline-size }
+h1, h2, h3, p, code, summary, dt, nav button { overflow-wrap: break-word }
+.lead b, .lead em, .timings b, .switch button, #print { white-space: nowrap }
 h1, h2 { text-wrap: balance; font-weight: 610; letter-spacing: -.035em }
 h1 { font-size: 1.65rem; line-height: 1.22 }
 .lead em { font-style: normal; color: var(--blue) }
@@ -38,7 +40,7 @@ button:hover, summary:hover { color: var(--blue) }
 .skip:focus { top: 8px; left: 8px; background: var(--panel); padding: 10px; z-index: 3 }
 
 .wrap { width: min(1200px, 93%); margin-inline: auto }
-header, .brand, #print, footer, .section-head, .switch { display: flex; align-items: center }
+header, .brand, #print, .section-head, .switch { display: flex; align-items: center }
 header { min-height: 54px; gap: 18px; border-bottom: 1px solid var(--rule) }
 .brand { font-size: 1.24rem; font-weight: 710; letter-spacing: -.04em; gap: 7px; height: 54px }
 .brand svg { color: var(--blue); width: 26px }
@@ -80,7 +82,7 @@ dl { margin-top: 10px }
 dl > div { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; padding: 8px 0; font-size: .88rem }
 dl > div + div { border-top: 1px solid var(--rule) }
 dt { color: var(--muted) }
-dd { font-family: var(--mono); font-weight: 500; text-align: right }
+dd { font-family: var(--mono); font-weight: 500; text-align: right; overflow-wrap: anywhere }
 .chart-title { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px 12px; margin-bottom: 13px }
 .small, small, .chart-title span, .note { font-size: .86rem; color: var(--muted) }
 .note { margin-top: 12px }
@@ -111,8 +113,6 @@ th { font-size: .84rem; color: var(--muted); font-weight: 580; border-color: var
 th:first-child, td:first-child { text-align: left; padding-left: 0; white-space: normal; min-width: 120px; overflow-wrap: anywhere }
 th:last-child, td:last-child { padding-right: 0 }
 tbody tr:hover { background: var(--soft) }
-footer { color: var(--muted); justify-content: space-between; gap: 14px; font-size: .85rem; padding: 15px 0 32px; border-top: 1px solid var(--rule) }
-footer span + span { text-align: right }
 @media(max-width: 1049px) {
   header { flex-wrap: wrap; gap: 0 14px; padding: 10px 0; min-height: 64px }
   .multi header { margin-top: -54px; padding-left: 158px }
@@ -130,19 +130,24 @@ footer span + span { text-align: right }
   aside { padding: 17px 0 0; border-left: 0; border-top: 1px solid var(--rule) }
   .switch button { min-height: 38px; padding: 0 9px }
   th, td { padding: 9px 7px; font-size: .85rem }
-  footer { align-items: flex-start }
 }
 @media(max-width: 560px) {
   .brand { font-size: 1.18rem }
-  .multi header, body:not(.multi) header { padding-left: 0 }
+  .multi header { padding-left: 132px; gap: 8px; flex-wrap: nowrap }
+  .multi #print { width: 34px; height: 36px; justify-content: center; padding: 0; font-size: 0; gap: 0 }
+  body:not(.multi) header { padding-left: 0 }
   #active-title, #host { display: none }
   .brand svg { width: 26px }
   h1 { font-size: 1.43rem }
   h2 { font-size: 1.18rem }
-  #picker:not([hidden]) { order: 3; width: 100%; max-width: 100%; margin-top: 5px }
+  #picker:not([hidden]) { flex: 1; min-width: 0; max-width: 100%; width: 100%; padding: 5px; font-size: .8rem; min-height: 36px }
   .lead { padding: 20px 0 }
-  footer { display: grid; gap: 5px }
-  footer span + span { text-align: left }
+}
+@media(max-width: 420px) {
+  .multi .brand { font-size: 0 }
+  .multi header { padding-left: 36px }
+  h1 { font-size: 1.31rem }
+  .lead p { font-size: .85rem }
 }
 @media(prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important }
