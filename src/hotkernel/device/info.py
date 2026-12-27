@@ -50,7 +50,8 @@ def gpu_info() -> dict[str, Any]:
     per block, shared memory and registers per SM, registers per block, threads per SM and L2.
     tensor_types lists the types the SM's tensor cores run natively, each with its accumulate
     types (int4 stops at sm_89: later targets accept it but ptxas emulates it with int8).
-    Known cards also get their roofline table entry.
+    precision_plan lists the default model experiments for this SM. Workload backends and
+    quality checks determine which ones actually work. Known cards also get a roofline entry.
     """
     q = "name,driver_version,memory.total,power.limit,compute_cap,clocks.max.sm,uuid"
     r = process.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"])
@@ -78,6 +79,7 @@ def gpu_info() -> dict[str, Any]:
                 **{k: v for k, v in fact.items() if k != "uuid"},
                 "derived_peaks": driver.derived_peaks({**fact, "sm": sm}) if fact else None,
                 "tensor_types": arch.tensor_types(sm),
+                "precision_plan": arch.precision_plan(sm),
                 "roofline_entry": spec.as_dict() if spec else None,
             }
         )

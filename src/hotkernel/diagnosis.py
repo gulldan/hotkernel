@@ -49,6 +49,14 @@ def trial_lines(trials: dict[str, Any]) -> list[str]:
     return lines
 
 
+def model_experiments(diagnosis: dict[str, Any]) -> list[dict[str, Any]]:
+    """Show the GPU experiment alongside measured CPU stages and transfers."""
+    ideas = list(diagnosis.get("pipeline", []))
+    if advice := diagnosis.get("architecture", {}).get("advice"):
+        ideas.insert(1, advice)
+    return ideas
+
+
 def diagnosis_lines(diagnosis: dict[str, Any]) -> list[str]:
     """Keep the scope and uncertainty alongside the finding in text reports."""
     tool = diagnosis.get("next_tool")

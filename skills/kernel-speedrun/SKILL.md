@@ -17,7 +17,10 @@ For a trusted `prepare_optimization()` adapter use `optimize_model`. Check disjo
 fixed FP32 weights, the meaning of each score, and whether output order matters. Keep
 `max_loss=0` unless the user supplies a quality budget. Where exact output agreement is
 required, use `min_agreement=1` and an adapter exposing `agreement`. Pass a fresh `save` JSON
-path. Inspect failures and unsupported precisions separately. Compare held-out task scores
+path. Omit `precisions` for automatic selection on the workload GPU. Inspect
+`architecture.skipped` and `architecture.advice`. Distinguish skipped formats, unsupported
+implementations, runtime errors and quality rejections. Use the recorded device for saved
+reports and the launch CC for Nsight Compute. Never infer the GPU from a kernel name. Compare held-out task scores
 and agreement, including any change to ordered results, then report latency and the paired
 interval. Recommend a precision only when `status="confirmed"`. Never choose another candidate
 on the same holdout. Use `suggest_optimizations` for remaining costs and `report_results`

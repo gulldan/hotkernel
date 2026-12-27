@@ -1,3 +1,40 @@
+const optimizationNotes = (entries) => entries.map((line) => `<p>${esc(line)}</p>`).join("");
+
+function optimizationAdvice(architecture) {
+  if (!architecture) return "";
+  const advice = architecture.advice;
+  const text = (value) => (typeof value === "string" ? value.trim() : "");
+  const title = text(advice?.title);
+  const change = text(advice?.change);
+
+  const list = (values) => (Array.isArray(values) ? values : []);
+  const hardware = [text(architecture.family), text(architecture.sm)].filter(Boolean).join(" · ");
+  const skipped = list(architecture.skipped)
+    .map((item) => {
+      const precision = text(item?.precision).toUpperCase();
+      const reason = text(item?.reason);
+      return precision && reason ? `${precision} · ${reason}` : precision;
+    })
+    .filter(Boolean);
+  if (!title || !change) {
+    return skipped.length ? detail("Skipped formats", optimizationNotes(skipped)) : "";
+  }
+  const fields = [
+    ["Evidence", text(advice.evidence)],
+    ["Skipped", skipped.join("\n")],
+    ["How to verify", text(advice.verify)],
+  ];
+  const rows = fields
+    .filter(([, v]) => v && v !== title && v !== change)
+    .map(([key, value]) => `<div><dt>${key}</dt><dd>${esc(value)}</dd></div>`)
+    .join("");
+  return `<section class="opt-advice">
+    <div class="section-head"><h3>${esc(title)}</h3>${hardware ? `<span>${esc(hardware)}</span>` : ""}</div>
+    ${change !== title ? `<p>${esc(change)}</p>` : ""}
+    ${rows ? detail("Evidence and checks", `<dl>${rows}</dl>`) : ""}
+  </section>`;
+}
+
 function showOptimization(run) {
   const { diagnosis, holdout, trials } = run;
   const confirmed = run.status === "confirmed";
@@ -136,9 +173,8 @@ function showOptimization(run) {
   }
 
   const root = byId("dashboard");
-  const notes = (entries) => entries.map((line) => `<p>${esc(line)}</p>`).join("");
   const explanation = diagnosis.evidence.length
-    ? detail("FP32 baseline profile", notes(diagnosis.evidence))
+    ? detail("FP32 baseline profile", optimizationNotes(diagnosis.evidence))
     : "";
   const comparison = stages.length
     ? `<section>
@@ -164,9 +200,10 @@ function showOptimization(run) {
     ${lead(title, `<span>${esc(diagnosis.scope)}</span><span>${limits}</span>${requirement}`)}
     ${agreement(holdout?.quality)}
     ${comparison}
+    ${optimizationAdvice(run.architecture)}
     ${explanation}
-    ${diagnosis.finalist ? detail("Finalist profile", notes([diagnosis.finalist.headline, ...diagnosis.finalist.evidence])) : ""}
-    <div class="opt-limits">${notes(diagnosis.limitations)}</div>
+    ${diagnosis.finalist ? detail("Finalist profile", optimizationNotes([diagnosis.finalist.headline, ...diagnosis.finalist.evidence])) : ""}
+    <div class="opt-limits">${optimizationNotes(diagnosis.limitations)}</div>
   </div>`;
   if (!stages.length) return;
   const rows = root.querySelectorAll(".opt-trial");

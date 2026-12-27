@@ -192,6 +192,54 @@
 .optimization section + details {
   margin-top: 0;
 }
+.optimization .opt-advice {
+  padding-block: 17px 12px;
+}
+.opt-advice .section-head {
+  gap: 4px 18px;
+}
+.opt-advice .section-head span {
+  color: var(--muted);
+  font: 500 0.81rem var(--mono);
+  overflow-wrap: anywhere;
+}
+.opt-advice .section-head + p {
+  max-width: 94ch;
+  font-size: 0.89rem;
+  margin: 6px 0 3px;
+}
+.opt-advice details {
+  margin-top: 0;
+  border: 0;
+}
+.opt-advice summary {
+  padding: 7px 0;
+  color: var(--blue);
+  width: fit-content;
+  font-weight: 530;
+  font-size: 0.84rem;
+}
+.opt-advice dl {
+  margin-top: 0;
+}
+.opt-advice dl > div {
+  display: grid;
+  grid-template-columns: 9rem minmax(0, 1fr);
+  font-size: 0.855rem;
+}
+.opt-advice dd {
+  font: inherit;
+  text-align: left;
+  white-space: pre-line;
+  text-wrap: pretty;
+  max-width: 86ch;
+}
+@container (max-width: 580px) {
+  .opt-advice dl > div {
+    grid-template-columns: 1fr;
+    gap: 3px;
+  }
+}
 .opt-limits {
   border-top: 1px solid var(--rule);
   padding-top: 12px;

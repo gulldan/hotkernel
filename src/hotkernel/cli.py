@@ -194,7 +194,10 @@ def _model_commands(
     )
     parser.add_argument("script", help="Trusted Python file exporting prepare_optimization().")
     parser.add_argument(
-        "--precisions", nargs="+", metavar="NAME", help="Formats to test, e.g. fp32 fp16 fp8 int8."
+        "--precisions",
+        nargs="+",
+        metavar="NAME",
+        help="Override GPU defaults with a list from fp32, fp16, fp8, int8.",
     )
     parser.add_argument(
         "--max-loss",

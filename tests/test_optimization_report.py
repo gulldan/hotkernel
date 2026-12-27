@@ -91,6 +91,36 @@ def test_optimization_and_model_in_same_offline_report(
     assert json.loads(payload) == [result, model]
 
 
+def test_optional_architecture_advice_is_inert_in_mixed_report(
+    result: dict[str, Any], tmp_path: Path
+) -> None:
+    marker = "</script><img src=x onerror=alert(1)>"
+    advised = {
+        **result,
+        "architecture": {
+            "sm": "sm_89",
+            "family": "Ada",
+            "native": ["fp16", "fp8", "int8"],
+            "suggested": ["fp32", "fp16"],
+            "skipped": [{"precision": "fp8", "reason": marker}],
+            "advice": {
+                "title": "Use the verified FP16 path",
+                "evidence": "Both execution orders were faster.",
+                "change": "Keep the existing retrieval index.",
+                "verify": marker,
+            },
+        },
+    }
+    output = tmp_path / "architectures.html"
+    assert render_report([advised, result], str(output))["workloads"] == 2
+    html = output.read_text(encoding="utf-8")
+    assert marker not in html
+    assert "optimizationAdvice(run.architecture)" in html
+    assert "Evidence and checks" in html
+    payload = html.split('id="runs">', 1)[1].split("</script>", 1)[0]
+    assert json.loads(payload) == [advised, result]
+
+
 @pytest.mark.parametrize("held", [None, "rejected", "slower", "inconclusive", "error"])
 def test_keep_baseline_on_failed_or_missing_holdout(
     result: dict[str, Any], held: str | None, tmp_path: Path

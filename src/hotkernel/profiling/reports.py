@@ -29,6 +29,7 @@ __all__ = [
 
 _Row = dict[str, str]
 _Result = dict[str, Any]
+_LaunchKey = tuple[str, str, str, str]
 TIMED_RANGE = "hotkernel:timed"
 
 
@@ -373,10 +374,10 @@ def ncu_details_kernels(
 def _details(
     rows: Iterator[_Row], min_bytes: float | None, measured_gbs: float | None
 ) -> Iterator[_Result]:
-    launches: dict[tuple[str, str], dict[str, Any]] = {}
-    counters: dict[tuple[str, str], dict[str, float]] = {}
+    launches: dict[_LaunchKey, dict[str, Any]] = {}
+    counters: dict[_LaunchKey, dict[str, float]] = {}
     for r in rows:
-        lid = (r.get("Process ID") or "", r["ID"].strip())
+        lid = (r.get("Process ID") or "", r["ID"].strip(), r.get("Device") or "", r.get("CC") or "")
         if lid not in launches:
             launches[lid] = _launch(r)
         k = launches[lid]

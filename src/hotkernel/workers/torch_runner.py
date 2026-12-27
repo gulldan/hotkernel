@@ -526,6 +526,12 @@ def _optimize(script: str, top: int, settings: dict[str, Any]) -> dict[str, Any]
             raise TypeError(msg)
         task = prepare()
         device = torch.cuda.current_device()
+        metadata = _device_metadata(device)
+        if settings["precisions"] is None:
+            # The user's interpreter need not have HotKernel installed.
+            arch = runpy.run_path(str(Path(__file__).resolve().parents[1] / "device" / "arch.py"))
+            plan = arch["precision_plan"](metadata["device"]["sm"])
+            settings = {**settings, "precisions": plan["suggested"]}
         search = runpy.run_path(str(Path(__file__).with_name("precision_search.py")))
 
         def trace(call: Callable[[], object]) -> dict[str, Any]:
@@ -541,7 +547,7 @@ def _optimize(script: str, top: int, settings: dict[str, Any]) -> dict[str, Any]
         label = getattr(task, "label", None)
         if isinstance(label, str) and label.strip():
             report["workload"] = label.strip()[:80]
-        return {**_device_metadata(device), **report}
+        return {**metadata, **report}
 
 
 def _analyze(script: str, top: int, n: int, *, try_compile: bool) -> dict[str, Any]:

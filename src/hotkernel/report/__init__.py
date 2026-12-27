@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from hotkernel.diagnosis import model_experiments
 from hotkernel.models.diagnosis import diagnose_model
 from hotkernel.profiling import insights
 from hotkernel.profiling.benchmark import summarize_graph
@@ -95,7 +96,8 @@ def _font_css() -> str:
 
 def _model_view(run: Result) -> Result:
     diagnosis = diagnose_model(run)
-    review = {k: diagnosis[k] for k in ("pipeline", "recommendation", "trials") if k in diagnosis}
+    review = {k: diagnosis[k] for k in ("recommendation", "trials") if k in diagnosis}
+    review["pipeline"] = model_experiments(diagnosis)
     source = {**run, "source": "analyze_model", "diagnosis": diagnosis}
     briefs = {
         key: rank_optimizations(source, key)["summary"]

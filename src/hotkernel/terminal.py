@@ -7,7 +7,7 @@ import re
 import textwrap
 from typing import Any
 
-from hotkernel.diagnosis import location_text, trial_lines
+from hotkernel.diagnosis import location_text, model_experiments, trial_lines
 from hotkernel.models.review import trial_error
 from hotkernel.profiling.labels import kernel_label, nsight_label
 
@@ -219,7 +219,7 @@ def _model_actions(diag: Result) -> list[str]:
     if trials := diag.get("trials"):
         lines.extend(line for row in trial_lines(trials) for line in textwrap.wrap(row, 76))
         lines.append("")
-    for tip in diag.get("pipeline", []):
+    for tip in model_experiments(diag):
         if trials:
             lines.append(f"Baseline  {tip['evidence']}{location_text(tip)}")
             continue

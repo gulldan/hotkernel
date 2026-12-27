@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Literal, get_args
 
-from hotkernel.diagnosis import location_text, trial_evidence
+from hotkernel.diagnosis import location_text, model_experiments, trial_evidence
 from hotkernel.explain import explain_result
+from hotkernel.models.architecture import model_architecture
 from hotkernel.models.diagnosis import diagnose_model
 from hotkernel.results import INPUT_ERRORS
 
@@ -37,8 +38,8 @@ def _baseline(data: Row, diagnosis: Row) -> list[Row]:
     seen = set()
     primary = diagnosis.get("recommendation")
     candidates = data.get("opportunities", [])
-    for item in (primary, *candidates, *diagnosis.get("pipeline", [])):
-        if not item or item["evidence"] in seen:
+    for item in (primary, *candidates, *model_experiments(diagnosis)):
+        if not isinstance(item, dict) or not item.get("evidence") or item["evidence"] in seen:
             continue
         seen.add(item["evidence"])
         actions.append({k: v for k, v in item.items() if v is not None and k != "scenario"})
@@ -61,12 +62,21 @@ def _precision_advice(data: Row, variant: Variant, limit: int) -> Row:
         variant = "candidate" if selected else "baseline"
     if variant == "baseline":
         diagnosis = diagnose_model(data)
-    elif variant == "candidate" and selected and data["diagnosis"].get("finalist"):
-        diagnosis = data["diagnosis"]["finalist"]
+    elif variant == "candidate" and selected:
+        diagnosis = data["diagnosis"].get("finalist")
+        if not diagnosis:
+            diagnosis = {
+                "headline": f"No CUDA profile was saved for the confirmed {selected.upper()} run.",
+                "next_step": "Profile the confirmed backend on warmed development inputs.",
+                "limitations": data["diagnosis"]["limitations"],
+            }
     else:
         return {"error": "No confirmed profile for this variant. Inspect the FP32 baseline."}
     label = str(selected).upper() if variant == "candidate" else "FP32 baseline"
     diagnosis = {**diagnosis, "scope": f"{label} · warmed development inputs"}
+    diagnosis["architecture"] = model_architecture(
+        data, {} if selected and variant == "baseline" else diagnosis
+    )
     advice = rank_optimizations(
         {"source": "analyze_model", "diagnosis": diagnosis}, "baseline", limit
     )
@@ -92,6 +102,8 @@ def rank_optimizations(data: Row, variant: Variant, limit: int = 3) -> Row:
     result: Row = {"variant": variant}
     observations: list[str] = []
     if variant == "baseline":
+        if "architecture" in diagnosis:
+            result["architecture"] = diagnosis["architecture"]
         heading = diagnosis["headline"]
         actions = _baseline(data, diagnosis)
         scope = diagnosis["scope"]
@@ -144,6 +156,7 @@ def suggest_optimizations(result_file: str, *, variant: Variant = "auto", limit:
     """Choose up to five experiments for a saved PyTorch analysis or Nsight capture.
 
     Auto prefers a confirmed precision or checked candidate, then compile, then the baseline.
+    Use the recorded GPU architecture and measured quality when present.
     Choose baseline to inspect the original CPU stages or kernel chains. No workload runs.
     Each action has evidence, a change to test and a verification step. An annotation
     location identifies the label in the original script. Inspect the data flow before

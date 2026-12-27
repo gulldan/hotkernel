@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 # Bits one element moves through memory, block scales included: nvfp4 is e2m1 plus one e4m3
 # scale per 16 elements, the MX formats one e8m0 scale per 32; tf32 lives in 32-bit words.
@@ -83,6 +84,21 @@ TENSOR_TYPES: dict[str, dict[str, tuple[str, ...]]] = {
 }
 
 
+MODEL_PRECISIONS = ("fp32", "fp16", "fp8", "int8")
+_FAMILIES = {
+    "sm_75": "Turing",
+    "sm_80": "Ampere",
+    "sm_86": "Ampere",
+    "sm_87": "Ampere",
+    "sm_89": "Ada",
+    "sm_90": "Hopper",
+    "sm_100": "Blackwell",
+    "sm_103": "Blackwell",
+    "sm_120": "Blackwell",
+    "sm_121": "Blackwell",
+}
+
+
 def tensor_types(sm: str | None) -> dict[str, tuple[str, ...]] | None:
     """Tensor-core input types of an SM target and their accumulate types, widest first."""
     types = TENSOR_TYPES.get((sm or "").rstrip("af"))
@@ -97,3 +113,27 @@ def cuda_arch(value: str) -> str | None:
     if re.fullmatch(r"sm_[1-9]\d+[af]?", value):
         return value
     return None
+
+
+def precision_plan(sm: str | None) -> dict[str, Any]:
+    """Model search defaults for one target. FP32 is the control, independent of MMA support."""
+    target = cuda_arch(sm or "")
+    base = (target or "").rstrip("af")
+    types = tensor_types(base)
+    native = [p for p in MODEL_PRECISIONS if types is not None and p in types]
+    reason = (
+        f"No native Tensor Core path listed for {base}."
+        if types is not None
+        else "Tensor Core support is unknown. Request this format explicitly to test it."
+    )
+    return {
+        "sm": target,
+        "family": _FAMILIES.get(base),
+        "native": native,
+        "suggested": ["fp32", *native],
+        "skipped": [
+            {"precision": p, "reason": reason}
+            for p in MODEL_PRECISIONS
+            if p != "fp32" and p not in native
+        ],
+    }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from hotkernel.models.architecture import model_architecture
 from hotkernel.models.review import model_review
 
 _TRANSFER = re.compile(r"\[?(?:CUDA )?(memcpy|memset)\b", re.IGNORECASE)
@@ -48,6 +49,11 @@ def diagnose_model(report: dict[str, Any]) -> dict[str, Any]:
     """Keep annotated CPU experiments separate from the model's largest CUDA event."""
     diagnosis = _cuda_diagnosis(report)
     diagnosis.update(model_review(report))
+    if report.get("kind") != "optimization" and not diagnosis.get("trials"):
+        plan = model_architecture(report, diagnosis)
+        if "advice" in plan:
+            diagnosis["architecture"] = plan
+            diagnosis.setdefault("recommendation", plan["advice"])
     return diagnosis
 
 

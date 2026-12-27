@@ -4,6 +4,22 @@ Use `optimize_model` for a trusted inference workload with a measurable task sco
 
 The tool runs code supplied by the workload. It does not edit serving code, replace model weights on disk or deploy an implementation.
 
+## How HotKernel chooses formats
+
+Omit `precisions` to use the GPU selected by the workload after `prepare_optimization()`. The FP32 reference stays fixed. The FP32 candidate can use a different implementation at the same precision. HotKernel adds FP16, FP8 and INT8 candidates when its Tensor Core table lists a native path.
+
+| Recorded GPU | Automatic candidates |
+| --- | --- |
+| Turing SM 7.5 and Ampere SM 8.0, 8.6, 8.7 | FP32, FP16, INT8 |
+| Ada SM 8.9 and Hopper SM 9.0 | FP32, FP16, FP8, INT8 |
+| Blackwell SM 10.0, 12.0, 12.1 | FP32, FP16, FP8, INT8 |
+| Blackwell SM 10.3 | FP32, FP16, FP8 |
+| Unlisted target | FP32 |
+
+Inspect `precision_plan` on each GPU returned by `gpu_info`. Set `precisions=["fp16", "fp8"]` or `--precisions fp16 fp8` to test specific implementations, including custom fallback kernels. The list keeps its order. An implementation can still report `unsupported` or fail during measurement.
+
+Inspect `architecture.skipped` for automatic exclusions and `trials` for actual results. When a matrix kernel dominates, `architecture.advice` in the search and `diagnosis.architecture` in the model profile explain an experiment for that GPU. A confirmed run uses the finalist's profile. On a saved file, `suggest_optimizations` uses the recorded device. A kernel named `ampere_sgemm` can run on Ada. For Nsight Compute each launch has its own compute capability and counters. An unknown target never justifies a precision recommendation.
+
 ## Try multilingual E5 offline
 
 Set `HOTKERNEL_PYTHON` to the CUDA-enabled Python interpreter containing PyTorch, Triton and Transformers. The adapter was exercised on an RTX 4090 with PyTorch 2.11.0+cu128, Triton 3.6.0 and Transformers 5.22.2. Keep the HotKernel environment separate.
@@ -16,7 +32,7 @@ export MODEL=/path/to/multilingual-e5-base
 export PAIRS=/path/to/pairs.json
 
 uv run hotkernel --offline optimize examples/e5_search.py \
-  --precisions fp32 fp16 fp8 int8 --max-loss 0 --min-agreement 0.95 \
+  --max-loss 0 --min-agreement 0.95 \
   --save results/e5-search.json --html results/e5-search.html --summary \
   --args --model "$MODEL" --pairs "$PAIRS" --batch 16
 ```
@@ -35,7 +51,6 @@ Request the `bottleneck` prompt with `kind="optimize"` or call the tools directl
 optimize_model(
     script="examples/e5_search.py",
     args=["--model", "/models/e5", "--pairs", "/data/pairs.json", "--batch", "16"],
-    precisions=["fp32", "fp16", "fp8", "int8"],
     max_loss=0.0,
     min_agreement=0.95,
     save="results/precision.json",

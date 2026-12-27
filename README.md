@@ -78,7 +78,9 @@ model for offline chat or the CLI without an agent.
 
 Call `optimize_model` from MCP with a trusted `prepare_optimization()` script. HotKernel
 profiles the original model, times candidates on matched batches and rechecks the fastest
-eligible implementation on a separate set. Use `max_loss=0` to reject any drop in average
+eligible implementation on a separate set. By default, the search tests FP32 and the FP16,
+FP8 and INT8 paths listed as native on the workload GPU. For example, Ampere skips FP8 and
+Ada includes it. Pass `precisions` to override the list. Use `max_loss=0` to reject any drop in average
 task scores. Add `min_agreement` to protect output stability, such as the order of search hits.
 
 ```sh

@@ -185,6 +185,8 @@ def _compact(r: Result) -> Result:
     keys = (
         "id",
         "process_id",
+        "device",
+        "cc",
         "label",
         "duration_us",
         "calls",
@@ -277,6 +279,12 @@ class _Group:
     times: list[float] = field(default_factory=list)
 
 
+def _compute_device(row: Result) -> tuple[str, str]:
+    """Keep targets separate when a combined export reuses one device ordinal."""
+    ordinal = row.get("device")
+    return "" if ordinal is None else str(ordinal), str(row.get("cc") or "").strip()
+
+
 def _groups(data: Result) -> dict[tuple[str, ...], _Group]:
     groups = defaultdict(_Group)
     for row in data["kernels"]:
@@ -285,7 +293,12 @@ def _groups(data: Result) -> dict[tuple[str, ...], _Group]:
             group.times.append(row["total_ns"] / 1000)
             group.calls += row["calls"]
         elif row.get("duration_us") is not None:
-            key = (row["name"], str(row.get("grid_size", "")), str(row.get("block_size", "")))
+            key = (
+                row["name"],
+                str(row.get("grid_size", "")),
+                str(row.get("block_size", "")),
+                *_compute_device(row),
+            )
             group = groups[key]
             group.times.append(row["duration_us"])
             group.calls += 1
@@ -296,27 +309,29 @@ def comparison_key(data: Result) -> tuple[str, str, str]:
     """Separate devices and capture scopes before matching individual kernel configurations."""
     device = data.get("device")
     if data["tool"] == "ncu":
-        device = sorted({str(k.get("device")) for k in data["kernels"] if k.get("device")})
+        device = sorted({_compute_device(k) for k in data["kernels"]})
     return str(data["tool"]), str(data.get("range", "")), str(device)
 
 
 def compare_profiles(before: Result, after: Result) -> Result:
     """Compare measured times for matched kernels, never infer a model speedup."""
     if comparison_key(before) != comparison_key(after):
-        msg = "Compare profiles from the same tool, device and range."
+        msg = "Compare profiles from the same tool, device, compute capability and range."
         raise ValueError(msg)
     left, right = _groups(before), _groups(after)
     systems = before["tool"] == "nsys"
     reduce_time = sum if systems else median
     rows: list[Result] = []
-    for key in left.keys() & right.keys():
+    for key in sorted(left.keys() & right.keys()):
         base = reduce_time(left[key].times)
         now = reduce_time(right[key].times)
         rows.append(
             {
                 "name": key[0],
                 "label": nsight_label(key[0]),
-                "configuration": list(key[1:]),
+                "configuration": list(key[1:3]),
+                **({"device": key[3]} if not systems and key[3] else {}),
+                **({"cc": key[4]} if not systems and key[4] else {}),
                 "before_calls": left[key].calls,
                 "after_calls": right[key].calls,
                 "before_us": base,

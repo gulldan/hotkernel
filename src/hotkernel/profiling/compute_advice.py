@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from hotkernel.device import arch
 from hotkernel.profiling.experiment import Experiment
 from hotkernel.profiling.patterns import kernel_category
 
@@ -132,6 +133,47 @@ def _throughput(name: str, category: str, m: Metrics) -> Experiment | None:
     return None
 
 
+def _matrix_plan(name: str, cc: object, m: Metrics) -> Experiment | None:
+    """Use this launch's counters and target. The kernel name cannot establish its precision."""
+    target = arch.cuda_arch(cc) if isinstance(cc, str) else None
+    formats = arch.tensor_types(target)
+    tensor, dram = m.get("tensor_pipe_pct"), m.get("dram_throughput_pct")
+    if formats is None or "fp16" not in formats or tensor is None or dram is None:
+        return None
+    memory = ("memory_throughput_pct", "l1_throughput_pct", "l2_throughput_pct")
+    if dram >= _NEAR_PEAK or any(m.get(key, 0) >= _NEAR_PEAK for key in memory):
+        return None
+    measured = {"sm": target, "tensor_pipe_pct": tensor, "dram_throughput_pct": dram}
+    if tensor >= _NEAR_PEAK:
+        evidence = f"{name} · {tensor:g}% tensor pipe activity · {dram:g}% of peak DRAM throughput."
+        if "nvfp4" in formats:
+            change = "For FP8 inputs, test a cuBLASLt NVFP4 plan with one scale per 16 values."
+        elif "fp8" in formats:
+            change = "For FP16 or BF16 inputs, test a cuBLASLt FP8 plan with per-tensor scales."
+        elif "bf16" in formats:
+            change = "For TF32 math, test BF16 inputs with FP32 accumulation in cuBLASLt."
+        else:
+            change = "For FP16 inputs, compare cuBLASLt tile sizes at fixed FP32 accumulation."
+    elif tensor == 0 and m.get("sm_throughput_pct", 0) >= _NEAR_PEAK:
+        measured["sm_throughput_pct"] = m["sm_throughput_pct"]
+        evidence = (
+            f"{name} · {m['sm_throughput_pct']:g}% of peak SM throughput · 0% tensor pipe activity."
+        )
+        mode = "TF32 math" if "tf32" in formats else "FP16 inputs"
+        change = f"For FP32 inputs, test {mode} with FP32 accumulation in cuBLASLt."
+    else:
+        return None
+    return Experiment(
+        "compute",
+        f"Compare matrix plans on {target}",
+        evidence,
+        change,
+        "kernels",
+        "Check backend support and output quality. Time the full step including conversions.",
+        measurements=measured,
+    )
+
+
 def _occupancy(name: str, limiter: str, m: Metrics) -> Experiment | None:
     ceiling = m.get("theoretical_occupancy_pct", 0)
     actual = m.get("achieved_occupancy_pct", 0)
@@ -254,11 +296,15 @@ def compute_advice(row: Row) -> Experiment:
     category = kernel_category(row["name"])
     if category == "matmul" and "gemv" in row["name"].lower():
         category = "gemv"
+    if access := _access(name, metrics):
+        return access
+    plan = _matrix_plan(name, row.get("cc"), metrics) if category == "matmul" else None
+    if not plan and (throughput := _throughput(name, category, metrics)):
+        return throughput
     limiter = row.get("occupancy_limiter")
     return (
-        _access(name, metrics)
-        or _throughput(name, category, metrics)
-        or _occupancy(name, limiter if isinstance(limiter, str) else "", metrics)
+        _occupancy(name, limiter if isinstance(limiter, str) else "", metrics)
         or _stall(name, row)
+        or plan
         or _followup(name, metrics)
     )

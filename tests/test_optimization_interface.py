@@ -294,3 +294,73 @@ def test_saved_advice_uses_confirmed_profile_only(tmp_path: Path, worker: Mock) 
     assert "gemm" in suggest_optimizations(str(saved), variant="baseline")["headline"]
     assert "error" in suggest_optimizations(str(saved), variant="compile")
     worker.assert_called_once()
+
+
+def test_auto_uses_quality_evidence_and_replays_without_host_lookup(
+    tmp_path: Path, worker: Mock
+) -> None:
+    report = worker.return_value
+    report["device"].update(sm="sm_89", capability=[8, 9])
+    report["holdout"]["profile"] = report["profile"]
+    rejected = _trial()
+    rejected.update(precision="fp8", status="rejected")
+    rejected["quality"].update(passed=False, agreement={"same_label": 0.83})
+    report["trials"].extend(
+        [
+            rejected,
+            {"precision": "int8", "status": "unsupported", "backend": ""},
+        ]
+    )
+    saved = tmp_path / "search.json"
+    summary = _cli(
+        "optimize", "work.py", "--min-agreement", "0.95", "--save", str(saved), "--summary"
+    )
+    assert json.loads(worker.call_args.kwargs["args"][0])["precisions"] is None
+    assert "83.00% (minimum 95.00%)" in summary
+    with patch.object(info, "gpu_info", side_effect=AssertionError):
+        advice = suggest_optimizations(str(saved))
+        baseline = suggest_optimizations(str(saved), variant="baseline")
+    assert advice["variant"] == "candidate"
+    assert advice["architecture"] == report["architecture"]
+    assert advice["architecture"]["mode"] == "automatic"
+    assert "Keep the FP16 implementation" in advice["summary"]
+    assert "INT8 is unavailable" in advice["summary"]
+    assert "Quantize one matrix layer" in advice["summary"]
+    assert "Keep the FP16 implementation" not in baseline["summary"]
+    assert "advice" not in baseline["architecture"]
+
+
+def test_preserve_verified_winner_without_substituting_baseline_profile(
+    tmp_path: Path, worker: Mock
+) -> None:
+    worker.return_value["device"].update(sm="sm_86")
+    saved = tmp_path / "result.json"
+    _cli("optimize", "work.py", "--precisions", "fp16", "--save", str(saved))
+    answer = suggest_optimizations(str(saved))
+    assert answer["selected"] == "fp16"
+    assert "No CUDA profile" in answer["summary"]
+    assert "gemm" not in answer["summary"]
+    assert answer["architecture"]["mode"] == "explicit"
+    assert not answer["architecture"]["skipped"]
+    assert "advice" not in answer["architecture"]
+
+
+def test_missing_agreement_cannot_justify_a_quantization_change(
+    tmp_path: Path, worker: Mock
+) -> None:
+    report = worker.return_value
+    report["device"].update(sm="sm_86")
+    failed = _trial()
+    failed.update(precision="int8", status="rejected")
+    failed["quality"].update(passed=False, agreement={})
+    report.update(status="keep_baseline", selected=None, holdout=None, trials=[failed])
+    saved = tmp_path / "result.json"
+    summary = _cli(
+        "optimize", "work.py", "--min-agreement", "0.99", "--summary", "--save", str(saved)
+    )
+    assert "Skipped FP8" in summary
+    assert "Restore the required agreement metrics" in summary
+    assert "Quantize" not in summary
+    result = suggest_optimizations(str(saved))
+    assert result["variant"] == "baseline"
+    assert result["actions"][0]["title"] == "Keep the FP32 reference"

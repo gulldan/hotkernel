@@ -29,6 +29,7 @@ function pipelineIdeas(items, heading = "Pipeline experiments", trial = null) {
         s.replaceAll(" ", "&nbsp;"),
       );
   const labels = {
+    architecture: "GPU",
     preprocess: "Input",
     postprocess: "Output",
     fusion: "Fuse",

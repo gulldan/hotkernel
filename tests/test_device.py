@@ -195,6 +195,7 @@ def test_gpu_info_reads_gb10_unknown_fields() -> None:
     )
     assert (gpu["sm"], gpu["sms"], gpu["roofline_entry"]) == ("sm_121", 48, None)
     assert gpu["derived_peaks"] == {"mem_gbs": None, "fp32_tflops": 29.7}
+    assert gpu["precision_plan"] == arch.precision_plan("sm_121")
     assert gpu["tensor_types"] == arch.tensor_types("sm_121")
     assert gpu["tensor_types"]["nvfp4"] == ("fp32",)
     assert (gpu["shared_per_block_optin_bytes"], gpu["registers_per_sm"]) == (101376, 65536)

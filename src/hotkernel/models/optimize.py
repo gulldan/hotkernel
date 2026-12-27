@@ -7,11 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from hotkernel.device import info
+from hotkernel.device.arch import MODEL_PRECISIONS
+from hotkernel.models.architecture import model_architecture
 from hotkernel.models.diagnosis import diagnose_model
 from hotkernel.profiling.torch_profiler import shorten_profile_names
 from hotkernel.runtime import interpreter, process
 
-_PRECISIONS = ("fp32", "fp16", "fp8", "int8")
 Result = dict[str, Any]
 
 
@@ -29,6 +30,15 @@ def _trial_text(trial: Result) -> str:
         metrics += f", {name} {score:.2%}"
     reason = f"  {trial['reason']}" if trial.get("reason") else ""
     return f"{label}  {trial['status']}  {before:.3f} → {after:.3f} ms  {metrics}{reason}"
+
+
+def _architecture_lines(result: Result, diagnosis: Result) -> list[str]:
+    plan = result["architecture"] = model_architecture(result, diagnosis)
+    lines: list[str] = []
+    if advice := plan.get("advice"):
+        lines.extend([advice["evidence"], advice["change"], advice["verify"]])
+    lines.extend(f"Skipped {s['precision'].upper()}  {s['reason']}" for s in plan["skipped"])
+    return lines
 
 
 def _summarize(result: Result) -> None:
@@ -66,13 +76,16 @@ def _summarize(result: Result) -> None:
             low, high = held["timing"]["speedup_ci95"]
             lines.append(f"95% paired interval  {low:.2f} to {high:.2f}\N{MULTIPLICATION SIGN}")
             lines.append("Backend  " + held["backend"])
+    current = {} if winner else diagnosis
     if held and held.get("profile"):
         shorten_profile_names(held["profile"])
-        remaining = diagnose_model({"profile": held["profile"], "gpu_state": result["gpu_state"]})
+        remaining = diagnose_model({**result, "profile": held["profile"]})
         result["diagnosis"]["finalist"] = remaining
+        current = remaining if winner else diagnosis
         lines.append(f"Finalist profile  {remaining['headline']}")
     if held and "profile_error" in held:
         lines.append(f"Finalist profile unavailable  {held['profile_error']}")
+    lines.extend(_architecture_lines(result, current))
     lines.extend(["Development", *map(_trial_text, result["trials"])])
     lines.extend(diagnosis["limitations"])
     result["summary"] = "\n".join(lines)
@@ -103,21 +116,25 @@ def optimize_model(  # noqa: PLR0913 -- public MCP fields
 
     The workload supplies a fixed FP32 reference, named implementations, disjoint development
     and held-out batches and per-sample metrics in [0, 1] (higher is better). See
-    examples/e5_search.py. Try fp32, fp16, fp8 and int8 by default. max_loss is the allowed
+    examples/e5_search.py. Omit precisions for FP32 plus native fp16, fp8 and int8 on the
+    workload GPU. An explicit list overrides this filter. max_loss is the allowed
     absolute drop per metric (0.001 = 0.1 percentage points). Prefer zero. Only one finalist
     sees the holdout. min_agreement sets an additional floor for every agreement metric, e.g.
     0.95 for ranked-list stability. Use save with an unused .json path for report_results.
     Only status=confirmed supports a speedup claim. This tool never deploys a candidate.
     """
-    modes = list(_PRECISIONS) if precisions is None else precisions
-    if not modes or any(p not in _PRECISIONS for p in modes) or len(modes) != len(set(modes)):
+    if precisions is not None and (
+        not precisions
+        or any(p not in MODEL_PRECISIONS for p in precisions)
+        or len(precisions) != len(set(precisions))
+    ):
         return {"error": "Use distinct precisions from fp32, fp16, fp8 and int8."}
     if not 0 <= max_loss <= 1 or not 0 <= min_agreement <= 1 or timeout <= 0:
         return {"error": "Use max_loss and min_agreement in [0, 1] and a positive timeout."}
     output = Path(save) if save is not None else None
     if output is not None and (error := _check_save(output)) is not None:
         return {"error": error}
-    settings = {"precisions": modes, "max_loss": max_loss, "min_agreement": min_agreement}
+    settings = {"precisions": precisions, "max_loss": max_loss, "min_agreement": min_agreement}
     with process.gpu_lock():
         before = info.gpu_readings()
         report = interpreter.run_torch_worker(
@@ -135,7 +152,14 @@ def optimize_model(  # noqa: PLR0913 -- public MCP fields
     state = info.gpu_state(before, after, {"gpu_uuid": uuid}) if uuid else None
     if state is not None:
         state["other_process_count"] = len(state.pop("other_processes"))
-    report.update(settings, kind="optimization", gpu_state=state)
+    report.update(
+        kind="optimization",
+        gpu_state=state,
+        precisions=[t["precision"] for t in report["trials"]],
+        precision_source="automatic" if precisions is None else "explicit",
+        max_loss=max_loss,
+        min_agreement=min_agreement,
+    )
     shorten_profile_names(report["profile"])
     _summarize(report)
     if output is not None:
