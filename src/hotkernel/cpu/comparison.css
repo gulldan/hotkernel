@@ -1,0 +1,66 @@
+.cpu-location {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) 78px;
+  align-items: center;
+  gap: 4px 16px;
+  margin-top: 18px;
+  overflow-wrap: anywhere;
+}
+.cpu-location b {
+  text-align: right;
+}
+.cpu-key,
+.cpu-pairs,
+.cpu-pairs > div > div {
+  display: flex;
+}
+.cpu-key {
+  gap: 16px;
+  font-size: 13px;
+}
+.cpu-key span::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  margin-right: 6px;
+}
+.cpu-key span:first-child::before,
+.cpu-pairs i:first-child {
+  background: #8e9f9a;
+}
+.cpu-key span:last-child::before,
+.cpu-pairs i:last-child {
+  background: var(--green);
+}
+.cpu-pairs {
+  text-align: center;
+  overflow-x: auto;
+  padding: 24px 0 6px;
+  font-size: 12px;
+}
+.cpu-pairs > div {
+  flex: 1 0 52px;
+}
+.cpu-pairs > div > div {
+  height: 148px;
+  align-items: end;
+  justify-content: center;
+  gap: 3px;
+  border-bottom: 1px solid var(--rule);
+  margin: 8px 0 4px;
+}
+.cpu-pairs i {
+  width: min(28%, 24px);
+  border-radius: 3px 3px 0 0;
+}
+@media (max-width: 760px) {
+  .cpu-location {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .cpu-location .rail {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}

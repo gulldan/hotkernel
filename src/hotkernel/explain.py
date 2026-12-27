@@ -22,14 +22,31 @@ def _model_summary(data: dict[str, Any]) -> dict[str, Any]:
         ),
         *diagnosis_lines(diagnosis),
     ]
+    trials = {}
     for key in ("candidate", "compile"):
         if trial := data.get(key):
             if "error" in trial:
+                trials[key] = {"error": trial["error"]}
                 lines.append(f"{key}  {trial['error']}")
             else:
                 pair = trial["comparison"]
-                lines.append(f"{key}  {pair['verdict']}  ({pair['speedup']:g}x whole model)")
-    return {"source": "analyze_model", "diagnosis": diagnosis, "summary": "\n".join(lines)}
+                comparison = {k: pair[k] for k in ("speedup", "verdict", "reason") if k in pair}
+                trials[key] = {"comparison": comparison}
+                ratio = f"  ({pair['speedup']:g}x whole model)" if pair.get("speedup") else ""
+                lines.append(f"{key}  {pair['verdict']}{ratio}")
+    return {
+        "source": "analyze_model",
+        "device": data["device"],
+        "gpu_state": data.get("gpu_state"),
+        "latency": {k: latency[k] for k in ("n", "p50_ms", "p95_ms")},
+        "profile": {
+            "kernels": data["profile"].get("kernels", [])[:5],
+            "profiled_calls": data["profile"].get("profiled_calls"),
+        },
+        **trials,
+        "diagnosis": diagnosis,
+        "summary": "\n".join(lines),
+    }
 
 
 def _explain(data: dict[str, Any]) -> dict[str, Any]:
@@ -41,15 +58,22 @@ def _explain(data: dict[str, Any]) -> dict[str, Any]:
         return {
             "source": "profile_cpu",
             **({"error": data["error"]} if "error" in data else {}),
+            "hotspots": data.get("hotspots", [])[:5],
+            "samples": data.get("samples"),
+            "core": data.get("core"),
             "diagnosis": result["diagnosis"],
             "summary": render_profile_summary(result),
         }
     if "pairs_requested" in data and "cpu" in data and ("verdict" in data or "error" in data):
         return {
             "source": "verify_cpu",
+            "pairs_requested": data["pairs_requested"],
+            "baseline_ms": data.get("baseline", {}).get("median_ms"),
+            "candidate_ms": data.get("candidate", {}).get("median_ms"),
+            "output_bytes": data.get("output", {}).get("bytes"),
             **{
                 key: data[key]
-                for key in ("verdict", "error", "speedup", "speedup_ci95")
+                for key in ("verdict", "error", "reason", "speedup", "speedup_ci95")
                 if key in data
             },
             "summary": render_verify_summary(data),

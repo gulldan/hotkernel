@@ -16,17 +16,27 @@ This repository builds on [Xinhua Gu’s original hotkernel](https://github.com/
 
 Prepare a checkout with `uv sync --frozen` or use `uv sync --offline --frozen` if the Python
 runtime and packages are cached. Live GPU analysis also needs the local PyTorch interpreter
-in `HOTKERNEL_PYTHON` and local inputs and weights. Replaying a report needs only hotkernel.
+in `HOTKERNEL_PYTHON` and local inputs and weights. Open the HTML in a browser offline.
+The last command combines the model with the [CPU search below](#search-cpu-settings-and-read-the-report).
 
 ```sh
-.venv/bin/hotkernel --offline explain results/energy/search.json --summary
-.venv/bin/hotkernel --offline analyze examples/swiglu_model.py > model.json
-.venv/bin/hotkernel --offline explain model.json --summary
+.venv/bin/hotkernel --offline analyze examples/swiglu_model.py --html results/model.html > model.json
+.venv/bin/hotkernel --offline explain model.json
+.venv/bin/hotkernel --offline report model.json results/energy/search.json --output results/overview.html
 ```
 
-`explain` reads a CPU `search.json` snapshot or JSON from `cpu-profile`, `cpu-verify` or
-`analyze` without executing the saved command. All four measurements, including
-`cpu-search`, also accept `--summary`. Omit it for JSON.
+`analyze`, `cpu-profile` and `cpu-verify` can save a chart during measurement with
+`--html PATH`. `cpu-search` writes `report.html` and `search.json` in its output directory.
+`explain` reads one saved result. `report` combines saved results in tabs. Both read the
+original JSON from the three commands above or the search directory's `search.json`
+without rerunning the workloads. Use an unused `.html` path. The file embeds measurements,
+commands and paths.
+
+In an interactive terminal these commands and `cpu-report` use a Russian display with
+charts for measurements and a file path for generated reports. Redirecting stdout or
+piping it to another program gives JSON. Force a format with `--visual` or `--json`.
+Set `NO_COLOR=1` to disable color. The four measurement commands and `explain` also
+accept `--summary` for plain text.
 
 Read the whole-run verdict first. A stage share uses the sum of reported stages in a
 separate run. A perf share uses sampled user-space cycles and excludes off-CPU waits.
@@ -45,6 +55,8 @@ a JSON path, `cpu` with a trusted command, `search` with a reviewed plan or `mod
 PyTorch script. Paths are local to the server. Tools return JSON as both `structuredContent`
 and text. Look for `diagnosis` with the finding, scope, limitations and next measurement.
 Subscribe to progress for CPU searches, or call `explain_result` on the saved snapshot.
+For a visual report, call `report_results(results=["model.json", "results/energy/search.json"],
+output="results/review.html")` and give the user the local path in `report`.
 
 `--offline` or `HOTKERNEL_OFFLINE=1` disables the Hub integration and sets `HF_HUB_OFFLINE=1`
 and `UV_OFFLINE=1` for subprocesses. The Claude Code plugin starts the installed copy
@@ -172,7 +184,7 @@ uv run hotkernel analyze examples/swiglu_model.py --summary
 
 [The example](examples/swiglu_model.py) runs four SwiGLU blocks on a fixed 512 × 1024 input. Look for `Whole model` with median and 95th-percentile latency, `Peak PyTorch allocation` and the CUDA kernel breakdown. Kernel times can overlap. Use whole-model latency for the end-to-end result.
 
-Add `--try-compile` to check the output of `torch.compile` and time both variants in alternating order. Omit `--summary` for JSON. A comparison can fail even when the baseline succeeds, so inspect the `torch.compile` line or the JSON `compile` field.
+Add `--try-compile` to check the output of `torch.compile` and time both variants in alternating order. Replace `--summary` with `--json` for JSON. A comparison can fail even when the baseline succeeds, so inspect the `torch.compile` line or the JSON `compile` field.
 
 ## Verify a kernel change
 
@@ -260,6 +272,8 @@ On a shared GPU, point `HOTKERNEL_LOCK` at a common lock file for all participat
 | `verify_cpu` | `cpu-verify` | Compare two commands and check every output. |
 | `search_cpu(plan_file, out_dir)` | `cpu-search` | Explore a trusted plan, confirm one configuration and save JSON and HTML. |
 | `report_cpu(results, output)` | `cpu-report` | Render one or more `search.json` paths as an offline HTML report. |
+| `explain_result(result_file)` | `explain` | Summarize a saved CPU or model result. |
+| `report_results(results, output)` | `report` | Combine CPU and model results in a tabbed offline HTML report. |
 | `analyze_model` | `analyze` | Time a model, rank operations and compare variants. |
 | `profile_tensorrt` | `tensorrt` | Run `trtexec` or read saved timing and layer exports. |
 | `new_target` | `new` | Generate baseline, candidate and contract files. |

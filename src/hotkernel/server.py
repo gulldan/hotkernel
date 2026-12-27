@@ -4,6 +4,7 @@ Tools (all return JSON-serialisable dicts; errors come back as {"error": ...} so
 can read them instead of crashing):
 
   explain_result inspect a saved CPU or model result without executing a workload
+  report_results turn saved CPU and model results into a local interactive HTML report
   search_cpu    explore CPU settings, shortlist and recheck a finalist on held-out data
   report_cpu    render portable HTML from one or more CPU searches
   cpu_info      Linux CPU model, allowed logical CPUs, SMT siblings and ISA flags
@@ -60,6 +61,7 @@ from hotkernel.profiling.nsight import profile
 from hotkernel.profiling.reports import top_kernels
 from hotkernel.profiling.torch_profiler import torch_trace
 from hotkernel.profiling.transfers import memory_transfers
+from hotkernel.report import report_results
 from hotkernel.roofline.tool import roofline
 from hotkernel.runtime.offline import is_offline
 from hotkernel.targets.scaffold import new_target
@@ -73,7 +75,8 @@ _INSTRUCTIONS = (
     "For a trusted Linux command choose an allowed core with cpu_info, then profile_cpu. "
     "Use verify_cpu on identical nonempty output, first baseline against itself. For a "
     "reviewed parameter plan use search_cpu with a fresh directory. Only confirmed passes "
-    "all gates. report_cpu combines saved searches in a local HTML file. "
+    "all gates. For charts use report_results on saved CPU or model JSON, with a fresh "
+    "local .html path. Link the report and explain the main finding in plain language. "
     "For PyTorch prepare_profile() use analyze_model. Add prepare_candidate() to check "
     "the effect on the entire model. For TensorRT use profile_tensorrt. "
     "For an isolated GPU target use gpu_info, bench, torch_trace, roofline and disasm, "
@@ -84,7 +87,10 @@ _INSTRUCTIONS = (
     "Sample shares are not predicted speedups. Do not claim a gain after a failed check. "
 )
 _WORKFLOWS = {
-    "saved": "Only call explain_result(result_file=target). Never run the saved commands.",
+    "saved": (
+        "Call explain_result(result_file=target). Never run the saved commands. "
+        "If asked for charts, use report_results on the same file and link the local HTML."
+    ),
     "cpu": (
         "Use cpu_info and profile_cpu(command=target) on the reviewed command. "
         "If perf is unavailable, report the missing evidence. Check proposed changes "
@@ -118,6 +124,7 @@ def bottleneck(kind: str, target: str) -> str:
 
 _TOOLS = (
     explain_result,
+    report_results,
     cpu_info,
     search_cpu,
     report_cpu,

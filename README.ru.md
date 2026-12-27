@@ -17,17 +17,27 @@
 Подготовьте окружение в каталоге репозитория командой `uv sync --frozen`. Если Python
 и пакеты уже есть в кеше, подойдёт `uv sync --offline --frozen`. Для GPU отдельно нужны
 локальный интерпретатор с PyTorch в `HOTKERNEL_PYTHON`, веса и входные данные.
-Чтобы прочитать готовый отчёт, достаточно установленного hotkernel.
+Готовый HTML открывается в браузере без сети. Для последней команды понадобится
+`search.json` из примера подбора настроек CPU ниже.
 
 ```sh
-.venv/bin/hotkernel --offline explain results/energy/search.json --summary
-.venv/bin/hotkernel --offline analyze examples/swiglu_model.py > model.json
-.venv/bin/hotkernel --offline explain model.json --summary
+.venv/bin/hotkernel --offline analyze examples/swiglu_model.py --html results/model.html > model.json
+.venv/bin/hotkernel --offline explain model.json
+.venv/bin/hotkernel --offline report model.json results/energy/search.json --output results/overview.html
 ```
 
-Команда `explain` читает снимок `search.json` или JSON из `cpu-profile`, `cpu-verify`
-и `analyze`. Она не запускает программы из файла. Флаг `--summary` также доступен при
-самом замере и в `cpu-search`. Без флага команды печатают JSON.
+Команды `analyze`, `cpu-profile` и `cpu-verify` с флагом `--html ПУТЬ` сохраняют отчёт
+с графиками при замере. Команда `cpu-search` сама создаёт `report.html` и `search.json`
+в каталоге результатов. Чтобы разобрать один замер, используйте `explain`, чтобы собрать
+несколько замеров в один HTML с вкладками — `report`. Обе команды читают JSON первых
+трёх команд или файл `search.json` без повторного запуска программ. Выберите свободное
+имя с расширением `.html`. Внутри файла остаются исходные замеры, команды и пути.
+
+В интерактивном терминале эти команды и `cpu-report` показывают результаты по-русски.
+Для замеров выводятся графики, для созданных отчётов — путь к файлу. При перенаправлении
+вывода в файл или другую программу вы получите JSON. Чтобы выбрать формат явно, укажите
+`--visual` или `--json`. Переменная `NO_COLOR=1` отключает цвет. Четыре команды замеров
+и `explain` также поддерживают краткую текстовую сводку по флагу `--summary`.
 
 | Что видно | Как читать |
 | --- | --- |
@@ -51,6 +61,9 @@ codex mcp add --env HOTKERNEL_PYTHON="$HOTKERNEL_PYTHON" hotkernel -- "$PWD/.ven
 и предложи следующий замер». Клиент получает JSON в `structuredContent` и в тексте.
 В `diagnosis` есть наблюдение, область замера, ограничения и следующий шаг. При поиске
 клиент может подписаться на уведомления о ходе проверки.
+Если нужен отчёт с графиками, вызовите `report_results(results=["model.json",
+"results/energy/search.json"], output="results/review.html")` и дайте пользователю
+локальный путь из поля `report`.
 
 `--offline` или `HOTKERNEL_OFFLINE=1` отключает интеграцию с Hugging Face Hub.
 Дочерние процессы получают `HF_HUB_OFFLINE=1` и `UV_OFFLINE=1`. Сам плагин запускает
@@ -178,7 +191,7 @@ uv run hotkernel analyze examples/swiglu_model.py --summary
 
 [В примере](examples/swiglu_model.py) четыре блока SwiGLU обрабатывают фиксированный вход размером 512 × 1024. Строка `Whole model` показывает медиану и 95-й процентиль времени выполнения, `Peak PyTorch allocation` показывает пиковое потребление памяти PyTorch. Ниже идут затраты времени по ядрам CUDA. Ядра могут работать параллельно, поэтому для оценки всей модели смотрите на `Whole model`.
 
-Добавьте `--try-compile`, чтобы проверить результат `torch.compile` и поочерёдно измерить обе версии. Уберите `--summary`, чтобы получить JSON. Сравнение иногда завершается ошибкой даже при успешном замере исходной модели. Проверьте строку `torch.compile` или поле `compile` в JSON.
+Добавьте `--try-compile`, чтобы проверить результат `torch.compile` и поочерёдно измерить обе версии. Для JSON замените `--summary` на `--json`. Сравнение иногда завершается ошибкой даже при успешном замере исходной модели. Проверьте строку `torch.compile` или поле `compile` в JSON.
 
 ## Как проверить изменение ядра
 
@@ -266,6 +279,8 @@ claude plugin install hotkernel --marketplace gulldan/hotkernel --config hotkern
 | `verify_cpu` | `cpu-verify` | Сравнение двух команд с проверкой каждого результата. |
 | `search_cpu(plan_file, out_dir)` | `cpu-search` | Подбор настроек по доверенному плану, проверка финалиста, JSON и HTML. |
 | `report_cpu(results, output)` | `cpu-report` | Объединение одного или нескольких файлов `search.json` в автономный HTML. |
+| `explain_result(result_file)` | `explain` | Разбор сохранённого результата CPU или модели. |
+| `report_results(results, output)` | `report` | Объединение замеров CPU и модели в автономный HTML с вкладками. |
 | `analyze_model` | `analyze` | Замер времени модели, поиск дорогих операций и сравнение вариантов. |
 | `profile_tensorrt` | `tensorrt` | Запуск `trtexec` или чтение сохранённых замеров и данных по слоям. |
 | `new_target` | `new` | Создание файлов исходной реализации, изменяемой версии и общих условий проверки. |

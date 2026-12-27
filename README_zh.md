@@ -8,6 +8,17 @@ hotkernel 是一个 MCP server 加一个 skill（`kernel-speedrun`），给 Clau
 
 从仓库运行 `uv sync --frozen` 准备环境。依赖已缓存时也可使用 `uv sync --offline --frozen`。随后执行 `.venv/bin/hotkernel --offline explain results/energy/search.json --summary` 即可离线查看瓶颈，无需重新运行程序。也可读取 `cpu-profile`、`cpu-verify` 或 `analyze` 保存的 JSON。MCP 提供 `explain_result` 和 `bottleneck` 提示模板。离线模式禁用 Hub，外部脚本和客户端仍需自行控制网络访问。
 
+在交互式终端中，`analyze`、`cpu-profile`、`cpu-verify`、`cpu-search` 和 `explain` 默认用俄语显示图表，`report` 和 `cpu-report` 显示生成的报告路径。将标准输出重定向到文件或管道时默认输出 JSON。用 `--visual` 或 `--json` 指定格式，设置 `NO_COLOR=1` 关闭颜色。前五条命令也支持 `--summary` 文本摘要。
+
+`analyze`、`cpu-profile` 和 `cpu-verify` 可加 `--html PATH` 在测量时保存图表。`cpu-search` 自动保存 `report.html` 和 `search.json`。完成下文的 CPU 搜索后，可将模型和 CPU 结果放在同一个离线 HTML 的不同标签页中。
+
+```sh
+.venv/bin/hotkernel --offline analyze examples/swiglu_model.py --html results/model.html > model.json
+.venv/bin/hotkernel --offline report model.json results/energy/search.json --output results/overview.html
+```
+
+MCP 客户端可调用 `report_results(results=["model.json", "results/energy/search.json"], output="results/review.html")`，并将返回的 `report` 本地路径交给用户。请选择尚不存在的 `.html` 文件。报告内含原始测量数据、命令和路径。
+
 Linux CPU 工具无需 GPU。用 `cpu-info` 查看可用的逻辑处理器，用 `cpu-profile` 通过 perf 查找热点，再用 `cpu-verify` 交替运行两条命令并核对每次的完整标准输出。参见[测量方法](README.md#compare-linux-cpu-programs)和[音频示例](examples/cpu/README.md)。
 
 编译音频示例后，在仓库根目录运行 `uv run hotkernel cpu-search examples/cpu/energy.json --out-dir results/energy`。只运行可信的[计划](examples/cpu/energy.json)，每组参数的第一项构成基线。先在 `screen` 上筛选，再对一个候选在 `holdout` 上验证三次。三次加速比的 95% 置信区间下限都必须超过 1.01。如果启用 `audit`，完整输出必须一致，两对计时的中位加速比也必须大于 1.01。示例只改变同一段音频的重复次数，实际任务请使用独立的验证数据。
@@ -58,7 +69,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 
 用于你自己的模型和 kernel：
 
-- 模型脚本需要 `prepare_profile()`：以 eval 模式加载模型，在一块 GPU 上准备有代表性的输入，返回一个无参函数，每次调用跑一次推理（[示例](./examples/swiglu_model.py)）。默认输出 JSON，`--summary` 在本地打印文本报告，无需连接 agent。
+- 模型脚本需要 `prepare_profile()`：以 eval 模式加载模型，在一块 GPU 上准备有代表性的输入，返回一个无参函数，每次调用跑一次推理（[示例](./examples/swiglu_model.py)）。`--json` 输出 JSON，`--summary` 在本地打印文本报告，无需连接 agent。
 - `ROOFLINE = {"dtype": "bf16"}` 指定用于比较整模型 p50 有效吞吐量的硬件精度。默认估算涵盖 PyTorch 能统计的 GPU 运算。后端不提供运算计数时，可以指定每次推理的 `flops`，已知流量时可指定 `bytes` 来估算有效带宽。`hotkernel calibrate` 提供实测参考值。`--try-compile` 可用 `assert_output(actual, expected)` 检查精度。
 - 要测量一处改动对整个模型的效果，加上 `prepare_candidate()`：同一个工作负载，但已换上改动，返回它自己的无参函数。报告里会多出 `candidate`：与 `prepare_profile()` 的工作负载对比输出（定义了 `assert_output` 就用它），并交替计时两者，给出裁决。两个模型同时在 GPU 上，显存紧张时请共享权重。
 - `hotkernel new` 也接受你自己的函数：`--from ./mykernels.py:fused --extra w:4096`。结果必须逐位一致时加 `--exact`。
@@ -68,8 +79,13 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 
 | 工具 | 命令行 | 做什么 |
 |---|---|---|
+| `cpu_info` | `hotkernel cpu-info` | 查看 CPU 特性、可用逻辑处理器和同核线程 |
+| `profile_cpu` | `hotkernel cpu-profile` | 用 Linux perf 查找热点函数并读取硬件计数器 |
+| `verify_cpu` | `hotkernel cpu-verify` | 比较两条命令的耗时并逐次核对完整输出 |
 | `search_cpu(plan_file, out_dir)` | `hotkernel cpu-search` | 自动筛选 CPU 参数，在独立输入上复核一个候选，保存 JSON 和 HTML |
 | `report_cpu(results, output)` | `hotkernel cpu-report` | 将一个或多个 `search.json` 整理为离线 HTML 报告 |
+| `explain_result(result_file)` | `hotkernel explain` | 解读已保存的 CPU 或模型测量结果 |
+| `report_results(results, output)` | `hotkernel report` | 将 CPU 和模型的 JSON 结果按标签页整理为离线 HTML 报告 |
 | `analyze_model` | `hotkernel analyze` | 测量完整模型调用，剖析 CPU 和 CUDA 活动，并将有效吞吐量与 GPU 峰值对比。为热点算子给出现成的 `new_target` 参数，对 `prepare_candidate()` 相对原模型给出裁决，可选文本摘要和 `torch.compile` 对比 |
 | `profile_tensorrt` | `hotkernel tensorrt` | 用 `trtexec` 测 TensorRT 引擎并按耗时排列各层，或重读已保存的导出文件 |
 | `compare_hub` | `hotkernel hub` | 针对你的基线，核对并计时固定版本的 Hugging Face `silu_and_mul` 和 `rmsnorm` kernel |

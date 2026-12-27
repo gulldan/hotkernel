@@ -26,6 +26,22 @@ Keep the denominators separate. A share of sampled cycles, a share of stage time
 a share of summed CUDA event time describe different measurements. If the GPU was shared
 or throttled, repeat on an idle card before drawing a speed conclusion.
 
+## Give the user a local report
+
+When asked for a report, link the local HTML with charts and summarize the main finding.
+Keep the source JSON for replay. If the user already has saved measurements, use
+`report_results(results=["model.json", "results/run/search.json"], output="results/overview.html")`
+or `hotkernel --offline report model.json results/run/search.json --output results/overview.html`.
+Each file opens in a separate tab. Supply the original JSON from `analyze`, `cpu-profile`
+or `cpu-verify`, or the `search.json` file from `cpu-search`. Choose an unused `.html`
+path and return the path in `report`. The HTML embeds measurements, commands and paths.
+
+For a live run, use `--html PATH` with `analyze`, `cpu-profile` or `cpu-verify`.
+`cpu-search` already writes `report.html`. These commands, `explain`, `report` and
+`cpu-report` default to a Russian terminal view when interactive and JSON when redirected.
+Use `--json` for parsing or `--visual` for the terminal view. Set `NO_COLOR=1` to disable
+color. The four measurement commands and `explain` also support `--summary`.
+
 ## Linux CPU commands
 
 1. Use `cpu_info` to choose a quiet allowed logical CPU with an idle sibling. Pin the inputs,

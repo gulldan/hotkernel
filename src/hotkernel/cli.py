@@ -21,8 +21,10 @@ from hotkernel.hub.compare import compare_hub
 from hotkernel.models.analyze import analyze_model
 from hotkernel.models.summary import render_summary
 from hotkernel.profiling.transfers import memory_transfers
+from hotkernel.report import check_output, render_report, report_results
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
+from hotkernel.terminal import render_terminal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -106,12 +108,20 @@ def new_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _summary_option(
-    parser: argparse.ArgumentParser, renderer: Callable[[dict[str, Any]], str]
+def _output_options(
+    parser: argparse.ArgumentParser, renderer: Callable[[dict[str, Any]], str] | None = None
 ) -> None:
-    parser.add_argument(
-        "--summary", action="store_const", const=renderer, help="Print a text report."
-    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--visual", action="store_true", default=None, help="Show terminal charts.")
+    group.add_argument("--json", dest="visual", action="store_false", help="Always print JSON.")
+    if renderer:
+        group.add_argument(
+            "--summary", action="store_const", const=renderer, help="Print a text report."
+        )
+
+
+def _html_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--html", metavar="PATH", help="Also create a standalone .html file.")
 
 
 def _cpu_commands(
@@ -120,11 +130,6 @@ def _cpu_commands(
     search = command("cpu-search", search_cpu, "Tune a trusted CPU plan and confirm one finalist.")
     search.add_argument("plan_file", help="JSON plan. Commands run in the current directory.")
     search.add_argument("--out-dir", required=True, help="Unused directory for JSON and HTML.")
-    report = command(
-        "cpu-report", report_cpu, "Compare CPU searches in a self-contained HTML file."
-    )
-    report.add_argument("results", nargs="+", help="One or more search.json files.")
-    report.add_argument("--output", required=True, help="Unused HTML path.")
     info = command("cpu-info", cpu_info, "List CPU capabilities, affinity and SMT siblings.")
     profile = command("cpu-profile", profile_cpu, "Find CPU hotspots with Linux perf.")
     profile.add_argument("command", help="Quoted command and arguments, no shell.")
@@ -134,12 +139,13 @@ def _cpu_commands(
     verify.add_argument("candidate", help="Quoted candidate command, no shell.")
     verify.add_argument("-n", type=int, default=16, help="Measured pairs (6 to 1000).")
     verify.add_argument("--warmup", type=int, default=2, help="Untimed pairs.")
-    _summary_option(search, render_search_summary)
-    _summary_option(profile, render_profile_summary)
-    _summary_option(verify, render_verify_summary)
+    _output_options(search, render_search_summary)
+    _output_options(profile, render_profile_summary)
+    _output_options(verify, render_verify_summary)
     for tool_parser in (info, profile, verify):
         tool_parser.add_argument("--core", type=int, help="Logical CPU (default: first allowed).")
     for tool_parser in (profile, verify):
+        _html_option(tool_parser)
         tool_parser.add_argument("--timeout", type=int, default=60, help="Seconds per process.")
 
 
@@ -164,13 +170,20 @@ def _parser() -> argparse.ArgumentParser:
         return sub
 
     _cpu_commands(command)
+    for report in (
+        command("report", report_results, "Create an offline HTML report from CPU or model JSON."),
+        command("cpu-report", report_cpu, "Compare CPU searches in a self-contained HTML file."),
+    ):
+        report.add_argument("results", nargs="+", help="One or more saved JSON files.")
+        report.add_argument("--output", required=True, help="Unused HTML path.")
+        _output_options(report)
     explain = command(
         "explain", explain_result, "Explain saved results without rerunning any workload."
     )
     explain.add_argument(
         "result_file", help="CPU search.json, cpu-profile, cpu-verify or analyze JSON."
     )
-    _summary_option(explain, lambda result: result["summary"])
+    _output_options(explain, lambda result: result["summary"])
     hub = command("hub", compare_hub, "Compare pinned Hub kernels with a HotKernel target.")
     hub.add_argument("baseline")
     hub.add_argument("--operation", help="Defaults to the name of the baseline target.")
@@ -181,7 +194,8 @@ def _parser() -> argparse.ArgumentParser:
     analyze.add_argument("-n", type=int, default=20, help="Number of measured calls.")
     analyze.add_argument("--top", type=int, default=10, help="Rows per profile table.")
     analyze.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
-    _summary_option(analyze, render_summary)
+    _output_options(analyze, render_summary)
+    _html_option(analyze)
     trt = command("tensorrt", profile_tensorrt, "Profile an engine or read trtexec exports.")
     trt.add_argument("engine", nargs="?", default="")
     trt.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")
@@ -204,6 +218,20 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run(tool: Callable[..., dict[str, Any]], options: dict[str, Any]) -> dict[str, Any]:
+    html = options.pop("html", None)
+    if html is not None and (error := check_output(html)) is not None:
+        return {"error": error}
+    result = tool(**options)
+    if html and ("error" not in result or "event" in result or "pairs_requested" in result):
+        report = render_report([result], html)
+        if "report" in report:
+            result["report"] = report["report"]
+        else:
+            result.setdefault("error", report["error"])
+    return result
+
+
 def main() -> None:
     """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
     options = vars(_parser().parse_args())
@@ -214,11 +242,16 @@ def main() -> None:
     if tool is None:
         server.mcp.run()
         return
-    result = tool(**options)
+    visual = options.pop("visual", False)
+    tty = sys.stdout.isatty()
+    result = _run(tool, options)
     if summary and ("error" not in result or "diagnosis" in result):
         output = summary(result)
     elif summary:
         output = result["error"]
+    elif visual or (visual is None and tty):
+        color = tty and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+        output = render_terminal(result, color=color)
     else:
         output = json.dumps(result, indent=2)
     print(output)  # noqa: T201 -- CLI output

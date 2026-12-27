@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING, Any
 from hotkernel.cpu.audit import audit_cpu, collect_stages
 from hotkernel.cpu.host import cpu_info
 from hotkernel.cpu.profile import profile_cpu
-from hotkernel.cpu.report import write_report
 from hotkernel.cpu.space import Space
 from hotkernel.cpu.summary import summarize_search
 from hotkernel.cpu.verify import _MARGIN, verify_cpu
+from hotkernel.report import write_report
 
 if TYPE_CHECKING:
     from collections.abc import Callable

@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 from mcp import ClientSession, StdioServerParameters, stdio_client, types
@@ -17,9 +17,6 @@ from hotkernel import server
 from hotkernel.cpu.host import cpu_env
 from hotkernel.hub.compare import compare_hub
 from hotkernel.runtime import process
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def test_offline_workload_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -91,6 +88,14 @@ async def _offline_session(path: str) -> None:
         message = result.content[0]
         assert isinstance(message, types.TextContent)
         assert json.loads(message.text) == value
+        output = Path(path).with_suffix(".html")
+        assert not output.exists()
+        report = await client.call_tool(
+            "report_results", {"results": [path], "output": str(output)}
+        )
+        assert isinstance(report, types.CallToolResult)
+        assert report.structured_content == {"report": str(output), "workloads": 1}
+        assert "snapshot" in output.read_text(encoding="utf-8")
 
 
 def test_offline_mcp_replays_progress_without_launching_a_command(tmp_path: Path) -> None:

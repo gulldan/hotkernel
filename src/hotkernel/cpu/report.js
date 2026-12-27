@@ -1,26 +1,3 @@
-"use strict";
-
-const byId = (id) => document.getElementById(id);
-const runs = JSON.parse(byId("runs").textContent);
-const esc = (value) =>
-  String(value ?? "").replace(
-    /[&<>"']/g,
-    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
-  );
-const fmt = (v, places = 1) =>
-  Number(v).toLocaleString("ru-RU", { maximumFractionDigits: places, minimumFractionDigits: places });
-const scale = (ratio) => (ratio > 0 ? fmt(ratio, 3) + "×" : "—");
-const time = (ms) =>
-  !Number.isFinite(ms)
-    ? "—"
-    : ms >= 1000
-      ? fmt(ms / 1000, 3) + " с"
-      : ms > 0 && ms < 0.01
-        ? "<0,01 мс"
-        : fmt(ms, ms >= 100 ? 1 : 2) + " мс";
-const pct = (value) => (value > 0 && value < 0.1 ? "<0,1 %" : fmt(value) + " %");
-const delta = (ratio) =>
-  ratio > 0 ? (ratio > 1 ? "−" : ratio < 1 ? "+" : "") + pct(Math.abs(100 / ratio - 100)) : "—";
 const colors = ["#157561", "#4162a2", "#b15b28", "#8260a4", "#627c46", "#517888", "#97455c", "#717971"];
 const statusNames = {
   confirmed: "Прирост подтверждён",
@@ -43,21 +20,6 @@ function label(p, params = {}) {
   return Object.entries(params)
     .map(([k, v]) => esc(p.labels?.[v] ?? k + "=" + v))
     .join(" · ");
-}
-function bars(before, after, max = Math.max(before, after)) {
-  if (!(before > 0 && after > 0)) return "";
-  return (
-    '<div class="times">' +
-    [before, after]
-      .map(
-        (ms, i) => `
-    <span>${i ? "Кандидат" : "Исходный"}</span>
-    <div class="rail"><i class="bar ${i ? (after <= before ? "after" : "slower") : ""}" style="width:${(100 * ms) / max}%"></i></div>
-    <b>${time(ms)}</b>`,
-      )
-      .join("") +
-    "</div>"
-  );
 }
 function overview(r) {
   const p = r.plan,
@@ -341,17 +303,6 @@ function auditBlock(r) {
     ${groupComparison(extra.groups)}
     ${extra.advice ? `<p class="hint">${esc(extra.advice)}</p>` : ""}</section>`;
 }
-const verdicts = {
-  faster: "Быстрее",
-  slower: "Медленнее",
-  inconclusive: "Неясно",
-  incorrect: "Вывод изменился",
-  invalid: "Ошибка эталона",
-};
-function verdict(result) {
-  const color = result?.verdict === "faster" ? "yes" : result?.verdict === "inconclusive" ? "" : "no";
-  return `<span class="${color}" title="${esc(result?.reason || result?.error)}">${esc(verdicts[result?.verdict] || "Ошибка")}</span>`;
-}
 function alternatives(r) {
   if (!r.trials.length) return "";
   const rows = [...r.trials].sort((a, b) => (b.screen?.speedup || 0) - (a.screen?.speedup || 0));
@@ -418,14 +369,7 @@ function confirmation(r) {
     <pre>${esc(JSON.stringify({ command: p.command, parameters: p.parameters, inputs: [p.screen, p.holdout, p.audit].filter(Boolean), selected: r.selected, commands: cuts[0]?.cmds, output: cuts[0]?.output, audit: a?.output }, null, 2))}</pre>
     </details></section>`;
 }
-function show(index) {
-  const r = runs[index];
-  document
-    .querySelectorAll("#tabs button")
-    .forEach((btn, i) => btn.setAttribute("aria-pressed", i === index));
-  byId("host").textContent = r.cpu?.model || "";
-  byId("date").textContent =
-    (r.started || "").slice(0, 10) + " · Поиск занял " + fmt(r.elapsed_s) + " с";
+function showSearch(r) {
   byId("dashboard").innerHTML =
     overview(r) +
     findings(r) +
@@ -437,11 +381,3 @@ function show(index) {
     diagnosticNotes(r);
   renderGraph(r);
 }
-if (runs.length > 1) {
-  byId("tabs").innerHTML = runs
-    .map((r) => `<button><i class="dot ${tone(r)}"></i>${esc(r.analysis?.tab || r.plan.name)}</button>`)
-    .join("");
-  [...byId("tabs").children].forEach((btn, i) => (btn.onclick = () => show(i)));
-}
-byId("print").onclick = () => window.print();
-show(0);

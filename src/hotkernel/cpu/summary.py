@@ -28,6 +28,8 @@ def _focus(data: Result, side: str) -> Result:
     diag = data["diagnostics"].get(side, {})
     result: Result = {}
     if (stage := _leading_stage(diag.get("stages", {}))) is not None:
+        if label := data["plan"].get("stage_labels", {}).get(stage["name"]):
+            stage["label"] = label
         result["stage"] = stage
     perf = diag.get("perf", {})
     if perf.get("hotspots"):
