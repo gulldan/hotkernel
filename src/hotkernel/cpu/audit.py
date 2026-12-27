@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import statistics
-import subprocess
+from tempfile import TemporaryFile
 from typing import Any
 
 from hotkernel.cpu.host import cpu_env, prepare
@@ -71,12 +71,13 @@ def collect_stages(command: str, *, core: int, timeout: int) -> dict[str, Any]:
         return {"error": "timeout must be positive"}
     try:
         argv, _ = prepare(command, core)
-        result = process.run(
-            argv,
-            timeout=timeout,
-            env={**cpu_env(), "HK_STAGES": "1"},
-            stdout_file=subprocess.DEVNULL,
-        )
+        with TemporaryFile() as output:
+            result = process.run(
+                argv,
+                timeout=timeout,
+                env={**cpu_env(), "HK_STAGES": "1"},
+                stdout_file=output,
+            )
         if "error" in result:
             return {"error": result["error"]}
         if result["returncode"] != 0:

@@ -118,11 +118,13 @@ def test_cpu_cli(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[
     not sys.platform.startswith("linux") or shutil.which("taskset") is None,
     reason="uses Linux affinity",
 )
-def test_pinned_binary_output(tmp_path: Path) -> None:
+def test_pinned_binary_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HK_STAGES", "1")
     core = host.cpu_info()["core"]
     code = (
         f"import os,sys; assert os.sched_getaffinity(0) == {{{core}}}; "
         "assert os.environ['OMP_NUM_THREADS']=='1'; "
+        "assert 'HK_STAGES' not in os.environ; "
         "sys.stdout.buffer.write(bytes([int(sys.argv[1])])+b'X'*25000)"
     )
     path = tmp_path / "print bytes.py"

@@ -41,6 +41,32 @@ The command includes startup, input generation and writing 8,000 bytes per round
 The input buffer is reused across rounds. These timings cover the frame energy
 example only. A speech recognizer would also run feature extraction and inference.
 
+## Locate the slow stage offline
+
+With hotkernel installed in the project's environment, run the [search plan](energy.json)
+from the repository root. Pick an unused output directory for each search.
+
+```sh
+uv run --offline hotkernel cpu-search examples/cpu/energy.json --out-dir results/energy
+```
+
+Open `results/energy/report.html` locally. The plan enables stage timings so the
+chart works even when Linux restricts access to `perf`. For each of the baseline
+and the selected candidate, hotkernel makes a separate run with `HK_STAGES=1`.
+It reads one JSON line from stderr and directs binary stdout to a temporary file.
+
+| Field | Timed work |
+| --- | --- |
+| `generate_ms` | Generate one synthetic clip before the loop |
+| `compute_ms` | Select the offset and compute the frame energies in every round |
+| `write_ms` | Write every result to stdout and flush the final buffer |
+
+These consecutive intervals use the monotonic clock. Their sum excludes process
+startup and includes timer overhead. The speed verdict comes from separate
+whole-command runs with stage timing disabled. The plans vary the number of
+repetitions of one clip. For a real application use independent inputs to confirm
+that the result generalizes.
+
 ## Check arbitrary lengths
 
 The shared library exposes the same four functions. Each takes a pointer to signed
@@ -67,11 +93,15 @@ gcc -std=c11 -O3 -march=native -DENERGY_ASM examples/cpu/energy.c examples/cpu/e
 gcc -std=c11 -O3 -march=native -DENERGY_ASM -DENERGY_LIBRARY -shared -fPIC \
     examples/cpu/energy.c examples/cpu/energy_asm.S -o build/energy.so
 uv run examples/cpu/check_energy.py
+uv run --offline hotkernel cpu-search examples/cpu/energy_asm.json --out-dir results/energy-asm
 uv run hotkernel cpu-verify 'build/energy avx2 1024' 'build/energy asm 1024' --core 12 -n 16
 uv run hotkernel cpu-verify 'build/energy unrolled 1024' 'build/energy asm 1024' --core 12 -n 16
 ```
 
-The first comparison includes the change in loop structure. The second holds
-that structure fixed. Check that GCC expanded the loop by inspecting
+The [assembly plan](energy_asm.json) screens `unrolled` and `asm` against `avx2`
+over 256 rounds, checks one finalist over 512 rounds and audits 1,024 rounds.
+Look at `selected` and `status` before attributing a gain to handwritten assembly.
+The first direct comparison includes the change in loop structure. The second
+holds that structure fixed. Check that GCC expanded the loop by inspecting
 `objdump -d --disassemble=energy_unrolled build/energy` for 25 `vpmaddwd`
 instructions in the full-window loop.

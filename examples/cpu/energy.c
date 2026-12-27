@@ -1,9 +1,12 @@
 // Frame energy for mono PCM16 at 16 kHz. Include every frame whose first sample exists.
+#define _POSIX_C_SOURCE 200809L
 #include <immintrin.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum { WINDOW = 400, HOP = 160, BLOCK = 80, SLOTS = WINDOW / BLOCK };
 
@@ -97,8 +100,62 @@ void energy_unrolled(const int16_t *pcm, size_t n, uint64_t *out) {
 #endif
 
 #ifndef ENERGY_LIBRARY
+typedef void (*Kernel)(const int16_t *, size_t, uint64_t *);
+
+static double now_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        perror("clock_gettime");
+        exit(EXIT_FAILURE);
+    }
+    return now.tv_sec * 1000.0 + now.tv_nsec * 1e-6;
+}
+
+static double elapsed_ms(double *start) {
+    double end = now_ms();
+    double elapsed = end - *start;
+    *start = end;
+    return elapsed;
+}
+
+// Specialize both loops at compile time so the benchmark has no per-round timer checks.
+static inline __attribute__((always_inline)) int run(Kernel kernel, long rounds, bool stages) {
+    double tick = stages ? now_ms() : 0;
+    enum { SAMPLES = 160000 };
+    static int16_t pcm[SAMPLES];
+    uint32_t state = 17;
+    for (size_t i = 0; i < SAMPLES; ++i) {
+        state = state * 1664525U + 1013904223U;
+        pcm[i] = (int16_t)((int32_t)(state >> 16) - 32768);
+    }
+    for (size_t i = 0; i < WINDOW; ++i) {
+        pcm[i] = INT16_MIN;
+        pcm[WINDOW + i] = INT16_MAX;
+        pcm[2 * WINDOW + i] = 0;
+    }
+
+    double generate_ms = stages ? elapsed_ms(&tick) : 0;
+    double compute_ms = 0, write_ms = 0;
+    uint64_t out[SAMPLES / HOP];
+    for (long r = 0; r < rounds; ++r) {
+        size_t offset = (size_t)r % 32;
+        kernel(pcm + offset, SAMPLES - offset, out);
+        if (stages) compute_ms += elapsed_ms(&tick);
+        if (fwrite(out, 1, sizeof out, stdout) != sizeof out)
+            return 1;
+        if (stages) write_ms += elapsed_ms(&tick);
+    }
+    if (fflush(stdout) != 0) return 1;
+    if (stages) {
+        write_ms += elapsed_ms(&tick);
+        fprintf(stderr, "{\"generate_ms\":%.6f,\"compute_ms\":%.6f,\"write_ms\":%.6f}\n",
+                generate_ms, compute_ms, write_ms);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    void (*kernel)(const int16_t *, size_t, uint64_t *) = NULL;
+    Kernel kernel = NULL;
     if (argc == 3) {
         if (!strcmp(argv[1], "portable")) kernel = energy_portable;
         if (!strcmp(argv[1], "avx2")) kernel = energy_avx2;
@@ -120,26 +177,8 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    enum { SAMPLES = 160000 };
-    static int16_t pcm[SAMPLES];
-    uint32_t state = 17;
-    for (size_t i = 0; i < SAMPLES; ++i) {
-        state = state * 1664525U + 1013904223U;
-        pcm[i] = (int16_t)((int32_t)(state >> 16) - 32768);
-    }
-    for (size_t i = 0; i < WINDOW; ++i) {
-        pcm[i] = INT16_MIN;
-        pcm[WINDOW + i] = INT16_MAX;
-        pcm[2 * WINDOW + i] = 0;
-    }
-
-    uint64_t out[SAMPLES / HOP];
-    for (long r = 0; r < rounds; ++r) {
-        size_t offset = (size_t)r % 32;
-        kernel(pcm + offset, SAMPLES - offset, out);
-        if (fwrite(out, 1, sizeof out, stdout) != sizeof out)
-            return 1;
-    }
-    return fflush(stdout) == 0 ? 0 : 1;
+    const char *setting = getenv("HK_STAGES");
+    if (setting && !strcmp(setting, "1")) return run(kernel, rounds, true);
+    return run(kernel, rounds, false);
 }
 #endif

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import subprocess
-from typing import Any
+from typing import IO, Any
 
 import pytest
 
@@ -70,12 +69,13 @@ def test_audit_rejects_changes_and_errors(monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_diagnostic_run(monkeypatch: pytest.MonkeyPatch) -> None:
     def run(
-        cmd: list[str], *, env: dict[str, str], stdout_file: int, timeout: int
+        cmd: list[str], *, env: dict[str, str], stdout_file: IO[bytes], timeout: int
     ) -> dict[str, Any]:
         assert timeout == 1
         assert cmd == ["app"]
         assert env["HK_STAGES"] == "1"
-        assert stdout_file == subprocess.DEVNULL
+        assert stdout_file.writable()
+        assert stdout_file.seekable()
         return {"returncode": 0, "stderr": 'log\n{"read_ms":1}\n{"read_ms":0,"tokens":5,"id":"x"}'}
 
     monkeypatch.setattr(audit.process, "run", run)

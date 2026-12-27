@@ -203,7 +203,10 @@ def verify(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     c_cmd = [py, candidate, *(args or [])]
     base_dir = str(Path(sources["baseline"]["path"]).parent)
     user_path = os.environ.get("PYTHONPATH", "")
-    env = {"PYTHONPATH": os.pathsep.join([base_dir, user_path] if user_path else [base_dir])}
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join([base_dir, user_path] if user_path else [base_dir]),
+    }
     t0 = time.perf_counter()
     runs: dict[str, list[dict[str, Any]]] = {"baseline": [], "candidate": []}
     with process.gpu_lock():

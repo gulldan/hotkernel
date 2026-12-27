@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
+from hotkernel.runtime.offline import is_offline
+
 if TYPE_CHECKING:
     from collections.abc import Generator
 
@@ -32,8 +34,10 @@ def run(  # noqa: PLR0913 -- keep the existing call shape for GPU tools
 
     Each keeps max_out chars, so a chatty script cannot blow up the MCP response; tools that need
     binary output pass an open file or DEVNULL as stdout_file. On a timeout the command's
-    whole process group is killed.
+    whole process group is killed. As with Popen, env replaces the complete environment.
     """
+    if is_offline():
+        env = {**(os.environ if env is None else env), "HF_HUB_OFFLINE": "1", "UV_OFFLINE": "1"}
     t0 = time.perf_counter_ns()
     try:
         p = subprocess.Popen(  # noqa: S603 -- argv list, no shell; running it is the tool's job
@@ -44,7 +48,7 @@ def run(  # noqa: PLR0913 -- keep the existing call shape for GPU tools
             stderr=subprocess.PIPE,
             text=True,
             errors="replace",
-            env={**os.environ, **(env or {})},
+            env=env,
             start_new_session=True,  # its own process group, so a timeout can end all of it
         )
     except FileNotFoundError:
