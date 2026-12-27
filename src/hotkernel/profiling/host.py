@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -89,7 +91,7 @@ class _Host:
     sync: dict[tuple[int, int], _Call] = field(default_factory=dict)
     calls: Counter[str] = field(default_factory=Counter)
     durations: Counter[str] = field(default_factory=Counter)
-    ranges: dict[tuple[int, int], str | None] = field(default_factory=dict)
+    entries: dict[tuple[int, int], list[Result]] = field(default_factory=dict)
 
     def read(self, gaps: list[_Gap], pids: set[int], start: int, end: int) -> None:
         wanted = {
@@ -97,75 +99,103 @@ class _Host:
             for g in gaps
             if g.after and isinstance(g.after.correlation, int) and g.after.correlation > 0
         }
-        ids = [key for _, key in wanted]
+        ids = {key for _, key in wanted}
         slots = ", ".join("?" for _ in ids) or "NULL"
+
+        @lru_cache(maxsize=4096)
+        def sync_name(key: int) -> str | None:
+            name = self.lookup(key)
+            self.available |= bool(name)
+            return name if name is not None and _SYNC.fullmatch(name) else None
+
         # Launch API calls can precede the selected window, including its GPU origin.
         rows = self.db.execute(
             "SELECT start, end, globalTid, correlationId, nameId FROM CUPTI_ACTIVITY_KIND_RUNTIME "  # noqa: S608
-            f"WHERE end >= start AND ((start < ? AND end > ?) OR correlationId IN ({slots}))",
+            f"WHERE end >= start AND ((start < ? AND end > ?) OR correlationId IN ({slots})) "
+            "AND typeof(start)='integer' AND typeof(end)='integer' "
+            "AND typeof(globalTid)='integer' AND typeof(nameId)='integer'",
             (self.origin + end, self.origin + start, *ids),
         )
         for begin, finish, tid, correlation, key in rows:
-            if not all(isinstance(v, int) for v in (begin, finish, tid, key)):
-                continue
             # Nsight encodes the thread in the low 24 bits of globalTid.
             pid = tid & ~0xFFFFFF
             if pid not in pids:
                 continue
-            name = self.lookup(key)
-            self.available |= bool(name)
-            call = _Call(begin - self.origin, finish - self.origin, tid, name or "")
-            pair = (pid, correlation)
-            if pair in wanted:
-                self.launches[pair] = None if pair in self.launches else call
-            if call.end > start and call.start < end and name is not None and _SYNC.fullmatch(name):
+            if correlation in ids and (pid, correlation) in wanted:
+                pair = (pid, correlation)
+                self.launches[pair] = (
+                    None
+                    if pair in self.launches
+                    else _Call(
+                        begin - self.origin, finish - self.origin, tid, self.lookup(key) or ""
+                    )
+                )
+            if (
+                (name := sync_name(key)) is not None
+                and finish > self.origin + start
+                and begin < self.origin + end
+            ):
+                call = _Call(begin - self.origin, finish - self.origin, tid, name)
                 self.calls[name] += 1
                 self.durations[name] += min(end, call.end) - max(start, call.start)
                 for i, gap in enumerate(gaps):
+                    if call.end <= gap.start or call.start >= gap.end:
+                        continue
                     previous = self.sync.get((i, tid))
                     if call.overlap(gap) > (previous.overlap(gap) if previous else 0):
                         self.sync[i, tid] = call
 
-    def nvtx(self, call: _Call) -> str | None:
-        """Find the innermost unambiguous same-thread range enclosing API entry."""
-        try:
-            columns = {r[1] for r in self.db.execute("PRAGMA table_info(NVTX_EVENTS)")}
-            if not {"start", "end", "globalTid"} <= columns:
-                return None
-            text = "text" if "text" in columns else "NULL"
-            key = "textId" if "textId" in columns else "NULL"
-            thread = (
-                "AND (endGlobalTid IS NULL OR endGlobalTid = globalTid)"
-                if "endGlobalTid" in columns
-                else ""
-            )
-            when = self.origin + call.start
-            rows = self.db.execute(
-                f"SELECT start, end, {text}, {key} FROM NVTX_EVENTS "  # noqa: S608
-                f"WHERE globalTid = ? AND start <= ? AND end > ? {thread} "
-                "ORDER BY start DESC, end LIMIT 2",
-                (call.tid, when, when),
-            ).fetchall()
-            if not rows or (
-                len(rows) > 1 and (rows[0][:2] == rows[1][:2] or rows[0][1] > rows[1][1])
-            ):
-                return None
-            _, _, value, key_id = rows[0]
-            return value if isinstance(value, str) and value else self.lookup(key_id)
-        except sqlite3.Error:
-            return None
+    def annotate_nvtx(self) -> None:
+        """Look up all launch and wait labels in a single pass over the NVTX table."""
+        if not self.entries:
+            return
+        columns = {r[1] for r in self.db.execute("PRAGMA table_info(NVTX_EVENTS)")}
+        if not {"start", "end", "globalTid"} <= columns:
+            return
+        text = "text" if "text" in columns else "NULL"
+        key = "textId" if "textId" in columns else "NULL"
+        thread = (
+            "AND (endGlobalTid IS NULL OR endGlobalTid = globalTid)"
+            if "endGlobalTid" in columns
+            else ""
+        )
+        # CROSS JOIN keeps the unindexed trace table outside the loop over up to ten entries.
+        slots = ", ".join("(?, ?)" for _ in self.entries)
+        times = [time for _, time in self.entries]
+        rows = self.db.execute(
+            f"WITH entries(tid, instant) AS (VALUES {slots}) "  # noqa: S608
+            f"SELECT tid, instant, start, end, {text}, {key} FROM NVTX_EVENTS CROSS JOIN entries "
+            f"WHERE start <= ? AND end > ? {thread} AND globalTid = tid "
+            "AND start <= instant AND end > instant "
+            "AND typeof(start) = 'integer' AND typeof(end) = 'integer' "
+            "ORDER BY start DESC, end",
+            (*[v for pair in self.entries for v in pair], max(times), min(times)),
+        )
+        bounds: dict[tuple[int, int], tuple[int, int]] = {}
+        for tid, instant, begin, finish, value, key_id in rows:
+            point = tid, instant
+            if point not in bounds:
+                bounds[point] = begin, finish
+                label = value if isinstance(value, str) and value else self.lookup(key_id)
+            elif (begin, finish) == bounds[point] or finish < bounds[point][1]:
+                # The latest-starting range must be unique and nested inside all others.
+                label = None
+            else:
+                continue
+            for target in self.entries[point]:
+                target["nvtx"] = label
 
-    def describe(self, gap: _Gap, call: _Call) -> Result:
-        key = call.tid, call.start
-        if key not in self.ranges:
-            self.ranges[key] = self.nvtx(call)
-        return {
+    def describe(self, gap: _Gap, call: _Call, **extra: float) -> Result:
+        result = {
             "name": call.name,
             "start_us": call.start / 1000,
             "end_us": call.end / 1000,
             "overlap_us": call.overlap(gap) / 1000,
-            "nvtx": self.ranges[key],
+            "nvtx": None,
+            **extra,
         }
+        self.entries.setdefault((call.tid, self.origin + call.start), []).append(result)
+        return result
 
     def explain(self, i: int, gap: _Gap) -> Result:
         after = gap.after
@@ -185,11 +215,12 @@ class _Host:
             or not api.name.startswith((*_LAUNCH[after.kind], "cudaGraphLaunch", "cuGraphLaunch"))
         ):
             return row
-        row["api"] = {
-            **self.describe(gap, api),
-            "correlation_id": after.correlation,
-            "gpu_delay_us": (after.start - api.start) / 1000,
-        }
+        row["api"] = self.describe(
+            gap,
+            api,
+            correlation_id=after.correlation,
+            gpu_delay_us=(after.start - api.start) / 1000,
+        )
         if sync := self.sync.get((i, api.tid)):
             row["sync"] = self.describe(gap, sync)
         return row
@@ -261,6 +292,8 @@ class Gaps:
             except sqlite3.Error:
                 host = _Host(db, origin, lookup)
         rows = [host.explain(i, gap) for i, gap in enumerate(self.gaps)]
+        with suppress(sqlite3.Error):
+            host.annotate_nvtx()
         return {
             "longest_gap": self.gaps[0].times() if self.gaps else None,
             "gaps": rows,

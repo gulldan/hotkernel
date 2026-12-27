@@ -91,6 +91,8 @@ def _annotate(path: Path, kernels: list[_Result]) -> None:
                         target["line"] = line
                     if not selected:
                         break
+                case _:
+                    continue
 
 
 def _hot(row: _Row, samples: int, total: int) -> _Result:

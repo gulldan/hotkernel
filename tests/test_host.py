@@ -90,6 +90,51 @@ def test_window_clips_sync_and_gaps(trace: str) -> None:
     assert last["after"] is last["api"] is last["sync"] is None
 
 
+def test_one_range_query_for_shared_launch_and_wait(
+    trace: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(sqlite3.connect(trace)) as db, db:
+        db.executescript("""
+            UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET correlationId=13 WHERE correlationId=14;
+            UPDATE CUPTI_ACTIVITY_KIND_RUNTIME SET end=23500 WHERE correlationId=20;
+        """)
+    statements: list[str] = []
+    with closing(sqlite3.connect(trace)) as db:
+        db.set_trace_callback(statements.append)
+        monkeypatch.setattr(sqlite3, "connect", lambda *_args, **_kwargs: db)
+        gaps = read_timeline(trace)["timeline"]["gaps"]
+    assert [g["api"]["nvtx"] for g in gaps] == ["inner", "inner"]
+    assert [g["sync"]["nvtx"] for g in gaps] == ["outer", "outer"]
+    assert [g["sync"]["overlap_us"] for g in gaps] == [6, 1]
+    assert sum("FROM NVTX_EVENTS" in sql for sql in statements) == 1
+
+
+@pytest.mark.parametrize(
+    "ranges",
+    [
+        [(15000, 17000)],  # Duplicate innermost interval.
+        [(14000, 18000), (13000, 16500)],  # A crossing interval beyond the first two matches.
+    ],
+)
+def test_ambiguous_ranges_keep_api_without_label(trace: str, ranges: list[tuple[int, int]]) -> None:
+    with closing(sqlite3.connect(trace)) as db, db:
+        db.executemany(
+            "INSERT INTO NVTX_EVENTS VALUES (?, ?, 16777217, NULL, 'conflict', NULL)", ranges
+        )
+    first, last = read_timeline(trace)["timeline"]["gaps"]
+    assert first["api"]["nvtx"] is None
+    assert first["api"]["correlation_id"] == 13
+    assert last["api"]["nvtx"] == first["sync"]["nvtx"] == "outer"
+
+
+def test_missing_nvtx_keeps_host_evidence(trace: str) -> None:
+    with closing(sqlite3.connect(trace)) as db, db:
+        db.execute("DROP TABLE NVTX_EVENTS")
+    first = read_timeline(trace)["timeline"]["gaps"][0]
+    assert first["api"]["nvtx"] is first["sync"]["nvtx"] is None
+    assert first["sync"]["overlap_us"] == 2
+
+
 @pytest.mark.parametrize(
     "statement",
     [

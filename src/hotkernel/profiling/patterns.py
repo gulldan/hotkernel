@@ -31,9 +31,19 @@ _CATEGORIES = {
 
 
 @lru_cache(maxsize=4096)
-def _category(name: str) -> str:
+def kernel_category(name: str) -> str:
+    """Classify one kernel consistently for timing and experiment selection."""
     lower = name.lower()
     return next((label for label, pattern in _CATEGORIES.items() if pattern.search(lower)), "other")
+
+
+def _covered(names: tuple[str, ...], selected: tuple[str, ...]) -> bool:
+    """Check for a contiguous sub-run or rotation of a repeated sequence."""
+    size = len(selected)
+    return any(
+        all(selected[(offset + i) % size] == name for i, name in enumerate(names))
+        for offset in range(size)
+    )
 
 
 @dataclass(slots=True)
@@ -148,7 +158,7 @@ class Patterns:
             track.tail.clear()
             return
 
-        category = _category(name)
+        category = kernel_category(name)
         communication = category == "communication"
         (self._communication if communication else self._compute).add(start, end)
         self._kernels.add(start, end)
@@ -194,8 +204,7 @@ class Patterns:
         rows: list[_Result] = []
         selected: list[_Key] = []
         for (scope, graph, names), seq in candidates:
-            # A rotation or sub-run of the top sequence would repeat the same evidence.
-            if any(s == scope and g == graph and set(names) <= set(n) for s, g, n in selected):
+            if any(s == scope and g == graph and _covered(names, n) for s, g, n in selected):
                 continue
             selected.append((scope, graph, names))
             rows.append(

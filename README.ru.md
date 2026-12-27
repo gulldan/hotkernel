@@ -366,7 +366,7 @@ claude plugin install hotkernel --marketplace gulldan/hotkernel --config hotkern
 | `analyze_model` | `analyze` | Замер времени модели, поиск дорогих операций и сравнение вариантов. |
 | `profile_tensorrt` | `tensorrt` | Запуск `trtexec` или чтение сохранённых замеров и данных по слоям. |
 | `new_target` | `new` | Создание файлов исходной реализации, изменяемой версии и общих условий проверки. |
-| `compare_hub` | `hub` | Сравнение конкретных версий ядер Hugging Face для `silu_and_mul` и `rmsnorm`. В окружении модели нужен `kernels>=0.19.1`. |
+| `compare_hub` | `hub` | Сравнение конкретных версий ядер Hugging Face для `silu_and_mul` и `rmsnorm`. В окружении модели нужен `kernels>=0.19.3`. |
 | `gpu_info`, `roofline` | — | Характеристики GPU и оценка времени по числу операций и объёму обращений к памяти. |
 | `calibrate` | `calibrate` | Замер пропускной способности памяти и скорости матричного умножения. |
 | `bench`, `torch_trace` | — | Замер времени, проверка состояния GPU и поиск самых затратных ядер через PyTorch Profiler. |
@@ -380,5 +380,17 @@ claude plugin install hotkernel --marketplace gulldan/hotkernel --config hotkern
 [Командная строка](src/hotkernel/cli.py) · [MCP-сервер](src/hotkernel/server.py) · [Тесты](tests)
 
 </details>
+
+## Проверка кода
+
+Запускайте команды из корня проекта. Bun нужен только для разработки отчётов. Ruff проверяет и форматирует Python, ty проверяет типы, Biome проверяет и форматирует JavaScript и CSS. Отдельная проверка собранного отчёта находит ошибки в ссылках между скриптами.
+
+```sh
+uv sync --locked --extra dev
+bun install --frozen-lockfile --ignore-scripts
+bun run format
+bun run check
+uv run --locked --extra dev pytest -q
+```
 
 [Лицензия Apache 2.0](LICENSE)

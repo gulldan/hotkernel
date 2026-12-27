@@ -1,0 +1,12 @@
+{
+  "name": "hotkernel-report-tools",
+  "private": true,
+  "packageManager": "bun@1.5.0",
+  "scripts": {
+    "check": "bash scripts/check.sh",
+    "format": "uv run --locked --extra dev ruff format src tests examples scripts && biome format --write src"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12"
+  }
+}

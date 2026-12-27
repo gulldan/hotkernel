@@ -8,15 +8,30 @@
   text-align: left;
   border-radius: 5px;
 }
-#cpu-spots b { text-align: right; font: .87rem var(--mono) }
-#cpu-spots .track { grid-column: auto; height: 14px }
-#cpu-spots i { min-width: 1px; background: var(--blue-light) }
-#cpu-spots [aria-pressed=true] i { background: var(--blue) }
-#cpu-spots [aria-pressed=true], #cpu-pairs [aria-pressed=true] {
+#cpu-spots b {
+  text-align: right;
+  font: 0.87rem var(--mono);
+}
+#cpu-spots .track {
+  grid-column: auto;
+  height: 14px;
+}
+#cpu-spots i {
+  min-width: 1px;
+  background: var(--blue-light);
+}
+#cpu-spots [aria-pressed="true"] i {
+  background: var(--blue);
+}
+#cpu-spots [aria-pressed="true"],
+#cpu-pairs [aria-pressed="true"] {
   background: color-mix(in srgb, var(--blue) 10%, transparent);
   color: var(--blue);
 }
-#cpu-spots button:hover, #cpu-pairs button:hover { background-color: var(--soft) }
+#cpu-spots button:hover,
+#cpu-pairs button:hover {
+  background-color: var(--soft);
+}
 .cpu-chart {
   --plot: 185px;
   display: grid;
@@ -31,22 +46,24 @@
   text-align: right;
   height: var(--plot);
   color: var(--muted);
-  font: .75rem/0 var(--mono);
+  font: 0.75rem / 0 var(--mono);
 }
 #cpu-pairs {
   display: flex;
   overflow-x: auto;
-  background: linear-gradient(var(--rule) 1px, transparent 1px)
-    0 0 / 100% calc(var(--plot) / 5) repeat-y;
+  background:
+    linear-gradient(var(--rule) 1px, transparent 1px) 0 0 / 100% calc(var(--plot) / 5) repeat-y;
   padding-bottom: 5px;
 }
 #cpu-pairs button {
   flex: 1 0 29px;
   color: var(--muted);
-  font: .76rem/28px var(--mono);
+  font: 0.76rem / 28px var(--mono);
   border-radius: 4px;
 }
-#cpu-pairs button:focus-visible { outline-offset: -2px }
+#cpu-pairs button:focus-visible {
+  outline-offset: -2px;
+}
 #cpu-pairs button > span {
   display: flex;
   align-items: flex-end;
@@ -55,8 +72,15 @@
   height: var(--plot);
   border-bottom: 1px solid var(--rule);
 }
-#cpu-pairs i { width: min(30%, 24px); border-radius: 2px 2px 0 0 }
-.cpu-key { display: flex; flex-wrap: wrap; gap: 16px }
+#cpu-pairs i {
+  width: min(30%, 24px);
+  border-radius: 2px 2px 0 0;
+}
+.cpu-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
 .cpu-key span::before {
   content: "";
   display: inline-block;
@@ -65,11 +89,29 @@
   border-radius: 2px;
   margin-right: 6px;
 }
-.cpu-key span:first-child::before, #cpu-pairs i:first-child { background: #6a7280 }
-.cpu-key span:last-child::before, #cpu-pairs i:last-child { background: var(--blue) }
-.cpu-loss .cpu-key span:last-child::before, .cpu-loss #cpu-pairs i:last-child { background: var(--red) }
+.cpu-key span:first-child::before,
+#cpu-pairs i:first-child {
+  background: #6a7280;
+}
+.cpu-key span:last-child::before,
+#cpu-pairs i:last-child {
+  background: var(--blue);
+}
+.cpu-loss .cpu-key span:last-child::before,
+.cpu-loss #cpu-pairs i:last-child {
+  background: var(--red);
+}
 @media (max-width: 760px) {
-  #cpu-spots button { grid-template-columns: minmax(0, 1fr) auto; padding: 10px }
-  #cpu-spots .track { grid-column: 1 / -1; grid-row: 2; height: 11px }
-  .cpu-chart { --plot: 155px }
+  #cpu-spots button {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 10px;
+  }
+  #cpu-spots .track {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    height: 11px;
+  }
+  .cpu-chart {
+    --plot: 155px;
+  }
 }

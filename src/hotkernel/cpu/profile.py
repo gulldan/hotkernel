@@ -32,6 +32,8 @@ def _counters(text: str) -> dict[str, int | None]:
                 key = event.strip().removesuffix(":u")
                 if key in counts:
                     counts[key] = int(value)
+            case _:
+                continue
     return counts
 
 
@@ -59,6 +61,8 @@ def _hotspots(text: str, top: int) -> dict[str, Any]:
                             "symbol": symbol.strip().removeprefix("[.] "),
                         }
                     )
+            case _:
+                continue
     if not samples:
         msg = "perf report returned no usable samples. Try a longer workload."
         raise ValueError(msg)

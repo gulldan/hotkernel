@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
+from hotkernel.profiling.patterns import kernel_category
+
 Result = dict[str, Any]
 _NEAR_PEAK = 80
 _DOMINANT_STALL = 30
@@ -31,6 +33,19 @@ class Experiment:
     verify: str = _VERIFY
     target_us: float | None = None
     target: str | None = None
+
+
+@dataclass(frozen=True)
+class Analysis:
+    """Use one ranking for the measured headline and the suggested experiments."""
+
+    kernel: Result | None
+    focus: str
+    choices: list[Experiment]
+
+    def opportunities(self) -> list[Result]:
+        """Return up to three non-additive experiments, highest priority first."""
+        return [asdict(choice) for choice in self.choices[:3]]
 
 
 def _scenario(experiment: Result, window_us: float, reduction_pct: float) -> Result | None:
@@ -161,7 +176,7 @@ def has_outlier(row: Result) -> bool:
     )
 
 
-def kernel_time(row: Result, t: Result) -> float:
+def _kernel_time(row: Result, t: Result) -> float:
     """Use wall time covered by the kernel when comparing it with elapsed gaps."""
     summed = row["total_ns"] / 1000
     return float(row.get("active_us", min(summed, t.get("kernel_us", summed))))
@@ -173,9 +188,17 @@ def _kernel(row: Result, t: Result) -> Experiment:
     streams = t.get("patterns", {}).get("streams", [])
     budget = (
         total
-        if len(streams) == 1 and total <= t.get("kernel_us", 0) and total == kernel_time(row, t)
+        if len(streams) == 1 and total <= t.get("kernel_us", 0) and total == _kernel_time(row, t)
         else None
     )
+    if kernel_category(row["name"]) == "communication":
+        return Experiment(
+            "communication",
+            "Measure communication overlap",
+            f"{label} accounts for {row['time_pct']:.1f}% of summed kernel time.",
+            "Use a Systems timeline to identify collectives running outside computation.",
+            "kernels",
+        )
     if has_outlier(row):
         return Experiment(
             "outlier",
@@ -234,18 +257,19 @@ def _replay(t: Result, patterns: Result) -> Experiment | None:
     )
 
 
-def _systems(data: Result) -> list[Experiment]:
-    rows = data["kernels"]
-    t = data.get("timeline") or {}
-    if not t:
-        return [_kernel(rows[0], {})] if rows else []
+def _systems(data: Result, t: Result) -> Analysis:
     span = t["end_us"] - t["start_us"]
     patterns = t.get("patterns", {})
     options: list[tuple[float, Experiment]] = []
-    if rows:
-        cost = kernel_time(rows[0], t)
-        options.append((cost, _kernel(rows[0], t)))
-    if t["idle_us"] > 0 and (not rows or t["idle_us"] >= span * _MATERIAL_SHARE):
+    rows = data["kernels"]
+    if "exposed_communication_us" in patterns:
+        rows = (r for r in rows if kernel_category(r["name"]) != "communication")
+    first = max(rows, key=lambda r: _kernel_time(r, t), default=None)
+    cost = _kernel_time(first, t) if first else 0
+    threshold = min(cost, span * _MATERIAL_SHARE)
+    if first:
+        options.append((cost, _kernel(first, t)))
+    if t["idle_us"] > 0 and t["idle_us"] >= threshold:
         options.append((t["idle_us"], _gap(t)))
     for key, title, change in (
         (
@@ -260,7 +284,7 @@ def _systems(data: Result) -> list[Experiment]:
         ),
     ):
         exposed = patterns.get(f"exposed_{key}_us", 0)
-        if exposed and (not rows or exposed >= span * _MATERIAL_SHARE):
+        if exposed and exposed >= threshold:
             options.append(
                 (
                     exposed,
@@ -277,26 +301,42 @@ def _systems(data: Result) -> list[Experiment]:
             )
     options.sort(key=lambda item: -item[0])
     ranked = [experiment for _, experiment in options]
-    if (graph := _replay(t, patterns)) is not None:
-        long_gap = (t.get("longest_gap") or {}).get("duration_us", 0) >= span * _MATERIAL_SHARE
-        prefer = (
-            not long_gap
-            and (not ranked or ranked[0].kind in ("kernel", "gaps"))
-            and patterns["short_kernels"]["time_pct"] >= 100 * _SHORT_SHARE
-        )
-        if graph.kind == "replay" and any(item.view == "gaps" for item in ranked):
-            if prefer:
-                ranked = [item for item in ranked if item.view != "gaps"]
-            else:
-                graph = replace(graph, target_us=None, target=None)
-        ranked.insert(0 if prefer else 1, graph)
-    return ranked[:3]
+    focus = "kernel"
+    if ranked and ranked[0].view == "gaps":
+        focus = "gap"
+    elif ranked and ranked[0].view == "patterns":
+        focus = ranked[0].kind
+    return Analysis(first, focus, _with_replay(ranked, t))
 
 
-def opportunities(data: Result) -> list[Result]:
-    """Return up to three non-additive experiments, highest priority first."""
-    choices = [_compute(data["kernels"][0])] if data["tool"] == "ncu" else _systems(data)
-    return [asdict(choice) for choice in choices]
+def _with_replay(ranked: list[Experiment], t: Result) -> list[Experiment]:
+    patterns = t.get("patterns", {})
+    graph = _replay(t, patterns)
+    if graph is None:
+        return ranked
+    span = t["end_us"] - t["start_us"]
+    long_gap = (t.get("longest_gap") or {}).get("duration_us", 0) >= span * _MATERIAL_SHARE
+    prefer = (
+        not long_gap
+        and (not ranked or ranked[0].kind in ("kernel", "gaps"))
+        and patterns["short_kernels"]["time_pct"] >= 100 * _SHORT_SHARE
+    )
+    if graph.kind == "replay" and any(item.view == "gaps" for item in ranked):
+        if prefer:
+            ranked = [item for item in ranked if item.view != "gaps"]
+        else:
+            graph = replace(graph, target_us=None, target=None)
+    ranked.insert(0 if prefer else 1, graph)
+    return ranked
+
+
+def analyze(data: Result) -> Analysis:
+    """Rank comparable GPU intervals when present, otherwise use the timing table."""
+    if t := data.get("timeline"):
+        return _systems(data, t)
+    first = data["kernels"][0]
+    choice = _compute(first) if data["tool"] == "ncu" else _kernel(first, {})
+    return Analysis(first, "kernel", [choice])
 
 
 def analysis_page(data: Result, view: str, offset: int, limit: int, reduction_pct: float) -> Result:
@@ -307,7 +347,7 @@ def analysis_page(data: Result, view: str, offset: int, limit: int, reduction_pc
         if type(reduction_pct) not in (int, float) or not 0 <= reduction_pct <= _FULL:
             msg = "Choose a finite reduction_pct between 0 and 100."
             raise ValueError(msg)
-        rows = opportunities(data)
+        rows = analyze(data).opportunities()
         window = timeline.get("duration_us", 0)
         for row in rows:
             if (projection := _scenario(row, window, reduction_pct)) is not None:

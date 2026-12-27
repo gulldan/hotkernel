@@ -416,7 +416,7 @@ On a shared GPU, point `HOTKERNEL_LOCK` at a common lock file for all participat
 | `analyze_model` | `analyze` | Time a model, rank operations and compare variants. |
 | `profile_tensorrt` | `tensorrt` | Run `trtexec` or read saved timing and layer exports. |
 | `new_target` | `new` | Generate baseline, candidate and contract files. |
-| `compare_hub` | `hub` | Test pinned Hugging Face kernels for `silu_and_mul` or `rmsnorm`. Requires `kernels>=0.19.1` in the workload environment. |
+| `compare_hub` | `hub` | Test pinned Hugging Face kernels for `silu_and_mul` or `rmsnorm`. Requires `kernels>=0.19.3` in the workload environment. |
 | `gpu_info`, `roofline` | — | Inspect hardware limits and estimate time from arithmetic and memory traffic. |
 | `calibrate` | `calibrate` | Measure bandwidth and matrix multiplication throughput on this GPU. |
 | `bench`, `torch_trace` | — | Time a target, inspect GPU state and rank CUDA work with PyTorch Profiler. |
@@ -430,5 +430,17 @@ Set `HOTKERNEL_TOOL_DIRS` if the profiler tools are outside PATH, `/opt/nvidia` 
 [CLI](src/hotkernel/cli.py) · [MCP server](src/hotkernel/server.py) · [Tests](tests)
 
 </details>
+
+## Development checks
+
+Use uv and Bun from the repository root. Bun is only needed to develop the reports. Ruff checks and formats Python, ty checks types, and Biome checks and formats JavaScript and CSS. The checks also lint the assembled report script to catch missing references between views.
+
+```sh
+uv sync --locked --extra dev
+bun install --frozen-lockfile --ignore-scripts
+bun run format
+bun run check
+uv run --locked --extra dev pytest -q
+```
 
 [Apache License 2.0](LICENSE)

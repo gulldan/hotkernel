@@ -12,7 +12,7 @@ from typing import Any, Literal, get_args
 from hotkernel.diagnosis import diagnosis_lines
 from hotkernel.profiling import capture
 from hotkernel.profiling.labels import nsight_label
-from hotkernel.profiling.opportunities import analysis_page, has_outlier, kernel_time, opportunities
+from hotkernel.profiling.opportunities import Analysis, analysis_page, analyze, has_outlier
 from hotkernel.results import (
     COUNTERS,
     FULL_WINDOW,
@@ -102,27 +102,35 @@ def _compute(rows: list[Result]) -> Result:
     }
 
 
-def _systems(data: Result) -> Result:
-    rows = data["kernels"]
+def _systems(data: Result, analysis: Analysis) -> Result:
     t = data.get("timeline")
     limits = ["Kernel durations can overlap. Their sum is not elapsed time."]
     evidence = []
-    first = rows[0] if rows else None
+    first = analysis.kernel
     headline = "No kernels in this window"
-    focus = "kernel"
-    if first:
+    focus = analysis.focus
+    if first is not None:
         headline = f"{first['label']} · {first['time_pct']:.1f}% of kernel time"
         calls = first["calls"]
         launches = "1 launch" if calls == 1 else f"{calls:,} launches"
         evidence.append(f"{first['label']} · {launches} · {_time(first['total_ns'] / 1000)} summed")
     scope = "Nsight Systems · " + (data.get("range") or "recorded kernels")
     step = "Measure SM and DRAM throughput for the leading kernel in Nsight Compute."
-    if first and has_outlier(first):
+    if first is not None and has_outlier(first):
         headline = f"One {first['label']} launch took {_time(first['max_ns'] / 1000)}"
         evidence.insert(0, f"Median {_time(first['med_ns'] / 1000)} for this kernel")
         step = "Repeat on an idle GPU and check whether the long launch recurs."
     if t:
         span = t["end_us"] - t["start_us"]
+        if (
+            first is not None
+            and first is not data["kernels"][0]
+            and "active_us" in first
+            and not has_outlier(first)
+        ):
+            headline = (
+                f"{first['label']} ran during {100 * first['active_us'] / span:.1f}% of the window"
+            )
         scope = f"GPU {data['device']} · {_time(span)} window · {t['event_count']:,} CUDA events"
         evidence.extend(
             [
@@ -131,18 +139,27 @@ def _systems(data: Result) -> Result:
             ]
         )
         limits.append("Gaps describe the captured streams, not device-wide idleness.")
-        if t["idle_us"] and (not first or t["idle_us"] > kernel_time(first, t)):
-            focus = "gap"
+        if focus == "gap":
             headline = f"{100 * t['idle_us'] / span:.1f}% of the window has no recorded work"
             if gap := t.get("longest_gap"):
                 evidence.insert(
                     0, f"Longest gap · {_time(gap['duration_us'])} at {_time(gap['start_us'])}"
                 )
             step = "Check CPU launch times and synchronization across the gaps in Nsight Systems."
-        elif not first:
+        elif focus in ("copy", "communication"):
+            duration = _time(t["patterns"][f"exposed_{focus}_us"])
+            headline = (
+                f"Copies occupied {duration} outside kernel execution"
+                if focus == "copy"
+                else f"NCCL ran for {duration} outside computation"
+            )
+            step = analysis.choices[0].change
+        elif first is None:
             step = "Check transfer direction and synchronization in the trace."
     else:
         limits.append("Export a Systems timeline to measure gaps and overlap.")
+        if analysis.choices[0].kind == "communication":
+            step = analysis.choices[0].change
     return {
         "kind": "kernel_time",
         "focus": focus,
@@ -152,7 +169,7 @@ def _systems(data: Result) -> Result:
         "limitations": limits,
         "next_step": step,
         "next_tool": "profile",
-        "hotspot": _compact(first) if first else None,
+        "hotspot": _compact(first) if first is not None else None,
     }
 
 
@@ -164,6 +181,7 @@ def _compact(r: Result) -> Result:
         "duration_us",
         "calls",
         "total_ns",
+        "active_us",
         "time_pct",
         "avg_ns",
         "med_ns",
@@ -182,7 +200,8 @@ def _compact(r: Result) -> Result:
 def brief(data: Result, limit: int = 5) -> Result:
     """Build the same bounded finding for terminal, MCP and the HTML agent view."""
     rows = data["kernels"]
-    d = _compute(rows) if data["tool"] == "ncu" else _systems(data)
+    analysis = analyze(data)
+    d = _compute(rows) if data["tool"] == "ncu" else _systems(data, analysis)
     count = data.get("n_launches", data.get("n_kernels_total", len(rows)))
     if count > len(rows):
         d["limitations"].append(f"Only {len(rows)} of {count} rows are present in this export.")
@@ -236,7 +255,7 @@ def brief(data: Result, limit: int = 5) -> Result:
                 f"{peak['metrics']['dram_throughput_pct']:g}% of peak"
             )
     if limit:
-        experiments = opportunities(data)
+        experiments = analysis.opportunities()
         d["recommendation"] = next(iter(experiments), None)
         out["opportunities"] = experiments
         out["summary"] = "\n".join(diagnosis_lines(d))

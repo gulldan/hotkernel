@@ -1,45 +1,66 @@
 const kinds = __HOTKERNEL_KINDS__;
 const titles = runs.map((r, i) => {
   switch (kinds[i]) {
-    case "benchmark": return "Graph replay";
-    case "nsight": return r.tool === "nsys" ? "Nsight Systems" : "Nsight Compute";
-    case "search": return searchTitle(r);
-    case "model": return modelName(r);
-    case "verify": return "Run comparison";
-    case "profile": return "CPU profile";
+    case "benchmark":
+      return "Graph replay";
+    case "nsight":
+      return r.tool === "nsys" ? "Nsight Systems" : "Nsight Compute";
+    case "search":
+      return searchTitle(r);
+    case "model":
+      return modelName(r);
+    case "verify":
+      return "Run comparison";
+    case "profile":
+      return "CPU profile";
+    default:
+      throw new Error(`Unknown measurement type: ${kinds[i]}`);
   }
 });
 const uniqueTitles = titles.map((title, index) => {
   if (titles.indexOf(title) === titles.lastIndexOf(title)) return title;
   if (kinds[index] === "nsight") {
-    const stem = r=>nsFile(r.source).replace(/\.(sqlite|nsys-rep|ncu-repz?|json|csv)$/i,"");
+    const stem = (r) => nsFile(r.source).replace(/\.(sqlite|nsys-rep|ncu-repz?|json|csv)$/i, "");
     const label = stem(runs[index]);
-    const unique = runs.filter((r,i)=>titles[i]===title && stem(r)===label).length===1;
-    if (unique && label && label.length<=16) {
-      const tool = runs[index].tool==="nsys" ? "Systems" : "Compute";
-      return label.toLowerCase()===tool.toLowerCase() ? title : tool + " · " + label;
+    const unique = runs.filter((r, i) => titles[i] === title && stem(r) === label).length === 1;
+    if (unique && label && label.length <= 16) {
+      const tool = runs[index].tool === "nsys" ? "Systems" : "Compute";
+      return label.toLowerCase() === tool.toLowerCase() ? title : tool + " · " + label;
     }
   }
   const n = titles.slice(0, index + 1).filter((t) => t === title).length;
   return title + " · Run " + n;
 });
-const tabs = byId("tabs"), picker = byId("picker");
+const tabs = byId("tabs"),
+  picker = byId("picker");
 let resizeChart;
 function show(index) {
   const r = runs[index];
   resizeChart = null;
-  [...tabs.querySelectorAll("button")].forEach((btn, i) => btn.setAttribute("aria-pressed", i === index));
+  markSelection(tabs.querySelectorAll("button"), index);
   picker.selectedIndex = index;
-  byId("host").textContent = kinds[index] === "nsight" ? nsFile(r.source) :
-    kinds[index]==="benchmark" ? r.device : r.device?.name || r.cpu?.model || (r.core != null ? "CPU " + r.core : "");
+  byId("host").textContent =
+    kinds[index] === "nsight"
+      ? nsFile(r.source)
+      : kinds[index] === "benchmark"
+        ? r.device
+        : r.device?.name || r.cpu?.model || (r.core != null ? "CPU " + r.core : "");
   byId("active-title").textContent = uniqueTitles[index];
   document.title = uniqueTitles[index] + " | HotKernel";
   const dashboard = byId("dashboard");
   switch (kinds[index]) {
-    case "benchmark": showBenchmark(r); break;
-    case "nsight": showNsight(r); break;
-    case "model": showModel(r, index); break;
-    case "search": showSearch(r); break;
+    case "benchmark":
+      showBenchmark(r);
+      break;
+    case "nsight":
+      showNsight(r);
+      break;
+    case "model":
+      showModel(r, index);
+      break;
+    case "search":
+      showSearch(r);
+      break;
     case "profile":
     case "verify":
       dashboard.innerHTML = kinds[index] === "profile" ? cpuProfileView(r) : cpuVerifyView(r);
@@ -59,8 +80,8 @@ if (runs.length > 1) {
   picker.hidden = false;
   document.body.classList.add("multi");
   uniqueTitles.forEach((title, index) => {
-    const group = (i) => ["model", "nsight", "benchmark"].includes(kinds[i]) ? "GPU" : "CPU";
-    if (index === 0 || group(index) !== group(index-1)) {
+    const group = (i) => (["model", "nsight", "benchmark"].includes(kinds[i]) ? "GPU" : "CPU");
+    if (index === 0 || group(index) !== group(index - 1)) {
       const label = document.createElement("div");
       label.textContent = group(index) + " measurements";
       tabs.append(label);
@@ -69,7 +90,10 @@ if (runs.length > 1) {
     button.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"
       stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="${icons[kinds[index]]}"/></svg>`;
     button.append(title);
-    button.onclick = () => { show(index); window.scrollTo(0, 0); };
+    button.onclick = () => {
+      show(index);
+      window.scrollTo(0, 0);
+    };
     tabs.append(button);
     picker.add(new Option(button.textContent, index));
   });

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
+  "files": {
+    "includes": ["src/hotkernel/**/*.js", "src/hotkernel/**/*.css", "build/quality/*.js"]
+  },
+  "formatter": {
+    "indentStyle": "space",
+    "lineWidth": 100
+  },
+  "linter": {
+    "rules": {
+      "preset": "recommended"
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["build/quality/*.js"],
+      "linter": { "rules": { "correctness": { "noUndeclaredVariables": "error" } } }
+    }
+  ]
+}

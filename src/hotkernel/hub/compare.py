@@ -24,7 +24,7 @@ def _hub_python(cwd: str | None, timeout: int) -> str | dict[str, Any]:
     if "error" in probe:
         return probe
     if probe["returncode"]:
-        return {"error": f"Install kernels>=0.19.1 in {py}, the HOTKERNEL_PYTHON interpreter."}
+        return {"error": f"Install kernels>=0.19.3 in {py}, the HOTKERNEL_PYTHON interpreter."}
     return py
 
 

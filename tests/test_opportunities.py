@@ -129,7 +129,74 @@ def test_only_exposed_copy_and_communication_get_multistream_projections(tmp_pat
     assert comm["kind"] == "communication"
     assert comm["scenario"]["saved_us"] == 8
     assert kernel["kind"] == "kernel"
+    assert "Matrix multiplication" in kernel["title"]
     assert "scenario" not in kernel
+    diagnosis = inspect_nsight(str(path))["diagnosis"]
+    assert diagnosis["focus"] == "copy"
+    assert "20.000 µs" in diagnosis["headline"]
+    assert diagnosis["hotspot"]["active_us"] == 12
+
+
+def test_hotspot_uses_active_time_even_when_summed_ranking_differs(tmp_path: Path) -> None:
+    path = tmp_path / "parallel.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (deviceId, streamId, start, end, name)")
+        db.executemany(
+            "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, ?, 0, 10000, 'gemm')",
+            [(i,) for i in range(10)],
+        )
+        db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 1, 10000, 100000, 'tail')")
+    result = inspect_nsight(str(path), limit=1)
+    assert result["ranking"][0]["active_us"] == 10
+    diagnosis = result["diagnosis"]
+    assert diagnosis["hotspot"]["active_us"] == 90
+    assert diagnosis["headline"] == "tail ran during 90.0% of the window"
+    assert diagnosis["recommendation"]["title"] == "Target tail"
+
+
+@pytest.mark.parametrize(("overlap", "focus"), [(0, "communication"), (80, "kernel")])
+def test_collectives_are_ranked_only_by_exposed_time(
+    tmp_path: Path, overlap: int, focus: str
+) -> None:
+    path = tmp_path / "collective.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (deviceId, streamId, start, end, name);
+            INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 1, 0, 100000, 'ncclAllReduce');
+        """)
+        if overlap:
+            db.execute(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 2, 0, ?, 'gemm')",
+                (1000 * overlap,),
+            )
+    result = inspect_nsight(str(path))
+    diagnosis = result["diagnosis"]
+    assert diagnosis["focus"] == diagnosis["recommendation"]["kind"] == focus
+    assert [r["kind"] for r in result["opportunities"]] == (
+        ["kernel", "communication"] if overlap else ["communication"]
+    )
+    assert result["opportunities"][-1]["target_us"] == 100 - overlap
+    if overlap:
+        assert diagnosis["hotspot"]["active_us"] == overlap
+    else:
+        assert diagnosis["hotspot"] is None
+        assert "NCCL" in diagnosis["headline"]
+
+
+def test_sequence_order_matters_even_with_the_same_kernel_names(tmp_path: Path) -> None:
+    path = tmp_path / "order.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (deviceId, streamId, start, end, name)")
+        db.executemany(
+            "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 1, ?, ?, ?)",
+            [
+                (run * 100000 + 2000 * i, run * 100000 + 2000 * i + 1000, kernel)
+                for run, seq in enumerate(["ABCD", "ACBD"] * 4)
+                for i, kernel in enumerate(seq)
+            ],
+        )
+    rows = inspect_nsight(str(path), view="patterns")["patterns"]
+    assert [("".join(r["kernels"]), r["repeats"]) for r in rows] == [("ABCD", 4), ("ACBD", 4)]
 
 
 def test_parallel_launches_of_same_kernel_count_once_against_gaps(tmp_path: Path) -> None:

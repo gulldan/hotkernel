@@ -12,3 +12,4 @@ build/
 *.cubin
 .DS_Store
 docs/plan-*.md
+node_modules/
