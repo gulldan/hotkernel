@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any
 
@@ -15,7 +15,13 @@ _MAX_RESULTS = 5
 _MIN_REPEATS = 2
 _Result = dict[str, Any]
 _Scope = tuple[int | None, int | None, int | None]
-_Key = tuple[_Scope, bool, tuple[str, ...]]
+_Graph = tuple[bool, int | None]
+_Key = tuple[_Scope, _Graph, tuple[str, ...]]
+_ACTIVATION = re.compile(
+    r"(?:^|\W|_)(?:bias(?:add)?|add(?:bias)?|relu|silu|gelu|tanh|sigmoid|swish|activation)"
+    r"(?:kernel|functor|op)?(?:\W|_|$)"
+)
+_BACKWARD = re.compile(r"backward|(?:^|\W|_)(?:bwd|dgrad|wgrad)(?:\W|_|$)")
 
 # A convolution can use an implicit GEMM. A collective may contain a reduction.
 _CATEGORIES = {
@@ -25,7 +31,7 @@ _CATEGORIES = {
     "normalization": re.compile(r"(?:layer|rms|group|batch|instance)_?norm|normalization|softmax"),
     "reduction": re.compile(r"reduc(?:e|tion)|triton_(?:per|red)_"),
     "pointwise": re.compile(
-        r"pointwise|elementwise|triton_poi_|(?:^|::|_)(?:add|mul|relu|silu|gelu|tanh|sigmoid)(?:\W|_|$)"
+        r"pointwise|elementwise|triton_poi_|(?:^|::|_)(?:mul|sub|add|div)(?:\W|_|$)"
     ),
 }
 
@@ -34,7 +40,25 @@ _CATEGORIES = {
 def kernel_category(name: str) -> str:
     """Classify one kernel consistently for timing and experiment selection."""
     lower = name.lower()
-    return next((label for label, pattern in _CATEGORIES.items() if pattern.search(lower)), "other")
+    for label, pattern in _CATEGORIES.items():
+        if pattern.search(lower):
+            return label
+    return "pointwise" if _ACTIVATION.search(lower) else "other"
+
+
+@lru_cache(maxsize=_SEQUENCE_LIMIT)
+def _fusion_kind(names: tuple[str, ...]) -> str | None:
+    """Find plausible arithmetic chains by name. Adjacency cannot prove data flow."""
+    if not all(kernel_category(name) == "pointwise" for name in names[1:]):
+        return None
+    producer = kernel_category(names[0])
+    if producer == "pointwise":
+        return "pointwise"
+    if producer not in ("matmul", "convolution") or "gemv" in names[0].lower():
+        return None
+    if any(_BACKWARD.search(name.lower()) for name in names):
+        return None
+    return "epilogue" if all(_ACTIVATION.search(n.lower()) for n in names[1:]) else None
 
 
 def _covered(names: tuple[str, ...], selected: tuple[str, ...]) -> bool:
@@ -65,7 +89,8 @@ class _Stream:
     busy: Coverage = field(default_factory=Coverage)
     kernels: Coverage = field(default_factory=Coverage)
     tail: list[tuple[str, int, int]] = field(default_factory=list)
-    graph: bool = False
+    graph: _Graph = (False, None)
+    graph_launch: int | None = None
 
 
 @dataclass(slots=True)
@@ -91,8 +116,17 @@ class _Sequence:
     duration: int = 0
     gap: int = 0
     last: int = 0
+    short_only: _Sequence | None = None
 
-    def add(self, start: int, end: int, duration: int) -> None:
+    def add(self, start: int, end: int, duration: int, *, short: bool) -> None:
+        # Short-run and fusion counts diverge only once a long occurrence is seen.
+        if not short and self.short_only is None:
+            self.short_only = replace(self)
+        if short and self.short_only is not None:
+            self.short_only.record(start, end, duration)
+        self.record(start, end, duration)
+
+    def record(self, start: int, end: int, duration: int) -> None:
         # Sliding windows such as A,A in A,A,A must not reuse the middle launch.
         if start >= self.last:
             self.repeats += 1
@@ -141,6 +175,8 @@ class Patterns:
         pid: int | None = None,
         context: int | None = None,
         graph: bool = False,
+        graph_id: int | None = None,
+        graph_launch: int | None = None,
     ) -> None:
         """Record a window-clipped event. Only complete launches qualify as short."""
         scope = (stream, pid, context)
@@ -168,24 +204,38 @@ class Patterns:
         short = not clipped and duration <= _SHORT_NS
         if short:
             self._short.add(duration)
-        if not short or communication or stream is None or gap < 0 or name == "Unknown kernel":
+        if (
+            clipped
+            or communication
+            or stream is None
+            or gap < 0
+            or name == "Unknown kernel"
+            or (not short and category not in ("matmul", "convolution", "pointwise"))
+        ):
             track.tail.clear()
             return
-        if gap > _SHORT_NS or graph != track.graph:
+        owner = (graph or bool(graph_id), graph_id or None)
+        # The graph identity groups repeats. A new invocation starts a fresh chain.
+        if gap > _SHORT_NS or owner != track.graph or graph_launch != track.graph_launch:
             track.tail.clear()
-        track.graph = graph
+        track.graph = owner
+        track.graph_launch = graph_launch
         self._extend(scope, track, start, end, name)
 
     def _extend(self, scope: _Scope, track: _Stream, start: int, end: int, name: str) -> None:
         names = (name,)
         duration = end - start
+        short = duration <= _SHORT_NS
         for previous, begin, finish in reversed(track.tail):
             names = (previous, *names)
+            short = short and finish - begin <= _SHORT_NS
+            if not short and _fusion_kind(names) is None:
+                break
             duration += finish - begin
             key = scope, track.graph, names
             if key not in self._sequences:
                 self._sequences[key] = _Sequence()
-            self._sequences[key].add(begin, end, duration)
+            self._sequences[key].add(begin, end, duration, short=short)
         track.tail.append((name, start, end))
         if len(track.tail) == _MAX_LENGTH:
             track.tail.pop(0)
@@ -196,22 +246,28 @@ class Patterns:
             self._sequences = dict(ranked[-_SEQUENCE_LIMIT:])
             self._evicted = True
 
-    def _repeated(self) -> list[_Result]:
-        candidates = sorted(
-            ((key, seq) for key, seq in self._sequences.items() if seq.repeats >= _MIN_REPEATS),
-            key=lambda it: (-it[1].duration, -it[1].repeats, it[0][2]),
-        )
+    def _repeated(self, *, fusion: bool = False) -> list[_Result]:
+        candidates = []
+        for key, sequence in self._sequences.items():
+            seq = sequence if fusion else sequence.short_only or sequence
+            if seq.repeats < _MIN_REPEATS:
+                continue
+            kind = _fusion_kind(key[2]) if fusion else None
+            if not fusion or kind is not None:
+                candidates.append((key, seq, kind))
+        candidates.sort(key=lambda it: (-it[1].duration, -it[1].repeats, it[0][2]))
         rows: list[_Result] = []
         selected: list[_Key] = []
-        for (scope, graph, names), seq in candidates:
+        for (scope, graph, names), seq, kind in candidates:
             if any(s == scope and g == graph and _covered(names, n) for s, g, n in selected):
                 continue
             selected.append((scope, graph, names))
             rows.append(
                 {
                     "stream": scope[0],
+                    **({"kind": kind} if kind is not None else {}),
                     **self.stream_fields(*scope),
-                    **({"graph_nodes": seq.repeats * len(names)} if graph else {}),
+                    **({"graph_nodes": seq.repeats * len(names)} if graph[0] else {}),
                     "kernels": list(names),
                     "repeats": seq.repeats,
                     "total_us": seq.duration / 1000,
@@ -228,6 +284,7 @@ class Patterns:
         Exposed copies exclude any kernel time. Exposed NCCL excludes non-NCCL kernels.
         Repeats count disjoint occurrences of 2-4 short non-NCCL launches on one stream,
         with at most 10 us between launches. Their gap is internal to the sequence.
+        Fusion candidates also include longer kernels. Total time covers the whole chain.
         If the candidate table filled, repeat counts are lower bounds.
         """
         total = sum(stats.duration for stats in self._categories.values())
@@ -255,5 +312,6 @@ class Patterns:
             ],
             "short_kernels": {"threshold_us": _SHORT_NS / 1000, **self._short.summary(total)},
             "repeated_sequences": self._repeated(),
+            "fusion_candidates": self._repeated(fusion=True),
             "sequence_limit_reached": self._evicted,
         }

@@ -231,6 +231,8 @@ class _Window:
                 pid=pid,
                 context=context,
                 graph=bool(graph or node),
+                graph_id=graph,
+                graph_launch=correlation if graph or node else None,
             )
             activity = _ScopedActivity(
                 start, end, kind, stream, name, pid, correlation, context, patterns

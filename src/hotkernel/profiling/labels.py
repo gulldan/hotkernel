@@ -3,7 +3,6 @@
 import re
 
 _NAMES = {
-    "memcpy": "Memory copy",
     "memset": "Memory fill",
     "silu_kernel": "SiLU activation",
     "layer_norm": "Layer normalization",
@@ -32,14 +31,33 @@ def short_kernel_name(name: str) -> str:
 def kernel_label(name: str, *, compact: bool = False) -> str | None:
     """Describe a known kernel, preserving the tile size that distinguishes GEMM variants."""
     name = name.lower()
+    if "memcpy" in name:
+        return _copy_label(name, compact=compact)
     if "gemm" in name:
         tile = re.search(r"(?:_|^)(\d+)x(\d+)(?:_|$)", name)
         if tile and compact:
             return f"Matmul {tile[1]}\N{MULTIPLICATION SIGN}{tile[2]}"
         size = f" · {tile[1]} \N{MULTIPLICATION SIGN} {tile[2]}" if tile else ""
         return "Matrix multiplication" + size
-    if compact and "elementwise_kernel" in name:
+    if compact and (label := _compact_label(name)) is not None:
+        return label
+    return next((title for key, title in _NAMES.items() if key in name), None)
+
+
+def _copy_label(name: str, *, compact: bool) -> str:
+    for code, direction in (("memcpy dtoh", "GPU → CPU"), ("memcpy htod", "CPU → GPU")):
+        if code in name:
+            return direction if compact else f"Memory copy · {direction}"
+    return "Memory copy"
+
+
+def _compact_label(name: str) -> str | None:
+    if "argmaxops" in name:
+        return "Argmax"
+    if "elementwise_kernel" in name:
         for symbol, label in (
+            ("direct_copy_kernel", "Copy or cast"),
+            ("cudafunctoronself_add", "Add"),
             ("sigmoid_kernel", "Sigmoid"),
             ("tanh_kernel", "Tanh"),
             ("mulfunctor", "Multiply"),
@@ -49,7 +67,7 @@ def kernel_label(name: str, *, compact: bool = False) -> str | None:
             if symbol in name:
                 return label
         return "Element-wise"
-    return next((title for key, title in _NAMES.items() if key in name), None)
+    return None
 
 
 def nsight_label(name: str) -> str:

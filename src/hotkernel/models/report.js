@@ -1,10 +1,14 @@
-const gpuLabels = __HOTKERNEL_LABELS__;
+const modelViews = __HOTKERNEL_MODELS__;
 function modelName(r) {
   const pos = Array.isArray(r.cmd) ? r.cmd.indexOf("analyze") : -1;
   const path = r.script || (pos >= 0 && r.cmd[pos + 1]);
   if (!path) return "PyTorch model";
   const name = String(path).split(/[/\\]/).pop().replace(/\.py$/, "");
-  return name === "swiglu_model" ? "SwiGLU" : name;
+  if (name === "swiglu_model") return "SwiGLU";
+  return name
+    .replace(/_model$/, "")
+    .replaceAll("_", " ")
+    .replace(/^./, (c) => c.toUpperCase());
 }
 
 const latencyMs = (v) => (v < 0.1 ? time(v) : fmt(v, 3) + " ms");
@@ -364,13 +368,7 @@ function gpuBreakdown(profile, key) {
     root.textContent = "No durations recorded.";
     return;
   }
-  const label = (r) =>
-    esc(
-      String(r.label || r.name || "Unnamed operation")
-        .replace(/^Matrix multiplication · (\d+) × (\d+)$/, "Matmul $1×$2")
-        .replace(/^Element-wise operation$/, "Element-wise")
-        .replace(/^Element-wise addition$/, "Element-wise add"),
-    );
+  const label = (r) => esc(r.label || r.name || "Unnamed operation");
   const avg = (r) => (r.calls > 0 ? fmt(r[field] / r.calls, 2) + " µs" : "—");
   root.innerHTML =
     `<div class="gpu-row columns"><span>${key === "kernels" ? "Kernel" : "Operation"}</span>
@@ -418,11 +416,13 @@ function modelTrial(trial, title) {
     ["faster", "slower", "inconclusive"].includes(pair?.verdict) &&
     Number.isFinite(pair.speedup) &&
     pair.speedup > 0;
-  const text = valid
-    ? `<h3>${verdict(pair)} · ${scale(pair.speedup)}</h3><p class="note">Mean time for the whole model</p>
-      ${bars(pair.baseline?.mean_ms, pair.candidate?.mean_ms)}`
-    : `<p class="caution">${esc(trial.error || pair?.reason || "No valid comparison")}</p>`;
-  return `<section class="split"><h2>${title}</h2><div>${text}</div></section>`;
+  if (!valid)
+    return `<section><h2>${title}</h2><p class="caution">${esc(trial.error || pair?.reason || "No valid comparison")}</p></section>`;
+  return `<section class="trial">
+    <div><h2>${title} · ${verdict(pair)} · ${scale(pair.speedup)}</h2>
+      <p>Mean latency per model call</p></div>
+    ${bars(pair.baseline?.mean_ms, pair.candidate?.mean_ms)}
+  </section>`;
 }
 
 function showModel(r, index) {
@@ -441,7 +441,7 @@ function showModel(r, index) {
       ? `Median latency rose <b>${fmt(story.ratio)}×</b> at <b>call&nbsp;${story.index + 1}</b>`
       : story.text);
   profile.kernels.forEach((row, i) => {
-    row.label = gpuLabels[index][i] || row.short_name || row.name;
+    row.label = modelViews[index].labels[i] || row.short_name || row.name;
   });
   const keys = Object.keys(gpuViews).filter((key) => profile[key]?.length);
   const environment = [
@@ -453,9 +453,10 @@ function showModel(r, index) {
 
   byId("dashboard").innerHTML =
     lead(summary, explanation) +
-    latencyView(r, peers, story) +
     modelTrial(r.candidate, "Candidate model") +
     modelTrial(r.compile, "torch.compile") +
+    pipelineIdeas(modelViews[index].pipeline, true) +
+    latencyView(r, peers, story) +
     (!profile.kernels.length
       ? "<p>No CUDA events recorded. Check that the model runs on the GPU and CUPTI is available.</p>"
       : "") +

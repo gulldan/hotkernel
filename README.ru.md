@@ -130,6 +130,7 @@ Compute (raw в базовых единицах или details) и Systems (`cud
 hotkernel --offline nsight run.sqlite --view opportunities --reduction-pct 25
 hotkernel --offline nsight run.sqlite --view gaps
 hotkernel --offline nsight run.sqlite --view patterns
+hotkernel --offline nsight run.sqlite --view pipeline --summary
 ```
 
 | Режим | Что проверить |
@@ -137,12 +138,29 @@ hotkernel --offline nsight run.sqlite --view patterns
 | `opportunities` | До трёх экспериментов с обоснованием, предлагаемым изменением и способом проверки. Работает и с профилями Compute. |
 | `gaps` | Пять самых длинных пауз. Если есть данные, проверьте следующий запуск, синхронизацию и диапазон NVTX. Совпадение по времени ещё не устанавливает причину паузы. |
 | `patterns` | Категории ядер по именам, время по потокам, перекрытие NCCL с вычислениями, копирование вне работы ядер и повторы цепочек из 2–4 коротких запусков (до 10 мкс каждый) в одном потоке. |
+| `pipeline` | Повторные копирования подсказывают, где проверить объём входов и выходов. Соседние ядра в одном потоке иногда можно объединить. Сначала проверьте в коде, как передаются данные. |
 
 В MCP вызовите `inspect_nsight(result_file="run.sqlite", view="opportunities", reduction_pct=25)`.
 Если можно выделить отдельный интервал, команда моделирует только его сокращение.
 Например, за 1 мс набралось 200 мкс пауз. Если сократить их на 25% при прочих равных,
 получится экономия 50 мкс, или 5%. **Не складывайте оценки** для разных экспериментов.
 Они могут относиться к одним и тем же паузам.
+
+**Проверка всей обработки.** В MCP вызовите `inspect_nsight(result_file="run.sqlite", view="pipeline")`.
+На машине с CUDA [классификатор изображений](examples/pipeline_model.py) сравнит два варианта.
+В первом CPU нормализует пиксели и выбирает класс. Во втором GPU получает исходные пиксели
+и возвращает только индексы выбранных классов.
+
+```sh
+mkdir -p results
+hotkernel --offline analyze examples/pipeline_model.py --json > results/pipeline.json
+hotkernel --offline report results/pipeline.json --output results/pipeline.html
+```
+
+В своей модели поместите подготовку данных на CPU в блок `with torch.profiler.record_function("preprocess"):`,
+а обработку результата на CPU в отдельный блок `"postprocess"`. Меткой `"roundtrip"` охватите
+обе пересылки промежуточного результата GPU → CPU → GPU. Проверьте подсказки в `diagnosis.pipeline`,
+совпадение результатов и парные замеры полного вызова.
 
 **Проверка CUDA Graphs.** На GPU-машине укажите в `HOTKERNEL_PYTHON` путь к Python
 с PyTorch и CUDA. Без профилировщика запустите

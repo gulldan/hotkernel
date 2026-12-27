@@ -65,6 +65,9 @@ omit launches. Read the original capture when those rows matter.
   and copies outside kernel activity. Categories are name-based. Repeated runs of
   2–4 short kernels (≤10 µs each) on one stream suggest a replay or fusion experiment.
   Treat counts as lower bounds if `breakdown.sequence_limit_reached` is true.
+- Use `view="pipeline"` or `hotkernel --offline nsight run.sqlite --view pipeline --summary`.
+  Repeated transfers and adjacent kernels on one stream suggest experiments. Confirm
+  which tensors cross devices and whether the next operation consumes the previous output.
 - For exact rows, set `view="kernels"`, filter by `kernel` substring and choose
   `order_by="time"` or a measured Compute metric (`dram`, `traffic`, `sm`). Follow
   `next_offset` with `offset` and `limit` (1–100). The diagnosis covers the full window.
@@ -84,6 +87,13 @@ omit launches. Read the original capture when those rows matter.
 For a requested live capture, `profile(cmd=["python", "examples/profile_swiglu.py"],
 tool="nsys", capture_range=True)` records warmed calls. Use this option with scripts
 that invoke `cudaProfilerStart()` after warmup and `cudaProfilerStop()` after synchronization.
+
+For the CUDA classifier example, run `mkdir -p results`, then
+`hotkernel --offline analyze examples/pipeline_model.py --json > results/pipeline.json` and
+`hotkernel --offline report results/pipeline.json --output results/pipeline.html`.
+Check `diagnosis.pipeline`, output agreement and paired call latency. In a model, use
+`torch.profiler.record_function` with `"preprocess"` and `"postprocess"` for CPU stages.
+Use one `"roundtrip"` block around both copies of an intermediate GPU → CPU → GPU transfer.
 
 To test the CUDA Graph example on a GPU, run
 `"$HOTKERNEL_PYTHON" examples/launch_overhead.py --mode compare` without profiling.

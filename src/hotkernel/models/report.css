@@ -10,7 +10,44 @@ h2 em {
   color: var(--ink);
   font-weight: 550;
 }
-.lead + .timeline {
+.trial {
+  display: grid;
+  grid-template-columns: minmax(230px, 1fr) minmax(0, 1.8fr);
+  align-items: center;
+  gap: 18px;
+}
+.trial h2 {
+  font-size: 1rem;
+}
+.trial p {
+  color: var(--muted);
+  margin-top: 5px;
+  font-size: 0.85rem;
+}
+.trial .timings {
+  gap: 10px;
+}
+.trial .timings > div {
+  grid-template-columns: 75px 1fr 84px;
+  align-items: center;
+  font-size: 0.84rem;
+}
+.trial .timings b {
+  text-align: right;
+  font: 500 0.83rem var(--mono);
+}
+.trial .track {
+  grid-area: 1 / 2;
+  height: 9px;
+}
+@container (max-width: 650px) {
+  .trial {
+    grid-template-columns: 1fr;
+    gap: 13px;
+  }
+}
+
+.timeline {
   background: var(--panel);
   border-radius: 10px;
   border: 1px solid var(--rule);
@@ -248,7 +285,7 @@ button.gpu-row[aria-expanded="true"] svg {
   }
 }
 @container (max-width: 540px) {
-  .lead + .timeline {
+  .timeline {
     padding: 12px 12px 0;
   }
   .chart-foot {

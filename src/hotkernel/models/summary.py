@@ -72,11 +72,12 @@ def render_summary(report: dict[str, Any]) -> str:
         share = 100 * top_us / trace["total_kernel_time_us"]
         lines.append(f"  Shown CUDA rows account for {share:.1f}% of summed CUDA time.")
     for key, time_key, heading in (
+        ("cpu_stages", "cpu_time_us", "Annotated model stages by inclusive CPU time"),
         ("stages", "device_time_us", "Annotated model stages by inclusive CUDA time"),
         ("ops", "device_time_us", "PyTorch ops by inclusive CUDA time"),
         ("cpu_ops", "self_cpu_time_us", "PyTorch ops by self CPU time"),
     ):
-        if trace[key]:
+        if trace.get(key):
             lines.extend(("", heading))
             lines.extend(
                 f"  {row[time_key] / steps:9.2f} us/call  {row['name']}" for row in trace[key]

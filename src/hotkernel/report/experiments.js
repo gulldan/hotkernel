@@ -4,9 +4,12 @@ const nsText = (value) =>
     .replace(/Matmul (\d+×\d+)/g, "Matmul&nbsp;$1");
 
 function nsExperiments(r) {
-  const [first, ...rest] = r.brief.opportunities;
+  const [first, ...others] = r.brief.opportunities;
+  const rest = others.filter((item) => item.view !== "pipeline");
   if (!first) return "";
-  const showChange = ["kernel", "outlier", "compute", "memory", "measure"].includes(first.kind);
+  const showChange = ["copy", "kernel", "outlier", "compute", "memory", "measure"].includes(
+    first.kind,
+  );
   function plan(item) {
     const slider =
       item.target_us > 0 && r.timeline?.duration_us
@@ -21,11 +24,16 @@ function nsExperiments(r) {
     const action = item === first && showChange ? "" : nsText(item.change) + " ";
     return `<p>${action}${nsText(item.verify)}</p>${slider}`;
   }
-  return `<details class="ns-plan">
+  const ideas = (r.brief.diagnosis.pipeline || []).filter(
+    (item) => item.evidence !== first.evidence,
+  );
+  return (
+    `<details class="ns-plan">
     <summary><span><strong>${nsText(first.title)}</strong>${nsText(showChange ? first.change : first.evidence)}</span>
       <span>How to test ${nsArrow}</span></summary>
     ${plan(first)}${rest.map((item) => detail(item.title, `<p>${nsText(item.evidence)}</p>` + plan(item))).join("")}
-    </details>`;
+    </details>` + pipelineIdeas(ideas)
+  );
 }
 
 function bindScenarios(r) {

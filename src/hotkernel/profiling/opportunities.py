@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from hotkernel.profiling.patterns import kernel_category
+from hotkernel.profiling.pipeline import Experiment, pipeline_experiments
 
 Result = dict[str, Any]
 _NEAR_PEAK = 80
@@ -18,21 +19,6 @@ _OUTLIER_FACTOR = 3
 _HALF = 0.5
 _FULL = 100
 _MILLISECOND = 1000
-_VERIFY = "Check identical outputs and compare paired step times without profiling."
-
-
-@dataclass(frozen=True)
-class Experiment:
-    """The supporting observation, a specific change, and the test of that hypothesis."""
-
-    kind: str
-    title: str
-    evidence: str
-    change: str
-    view: str
-    verify: str = _VERIFY
-    target_us: float | None = None
-    target: str | None = None
 
 
 @dataclass(frozen=True)
@@ -42,10 +28,11 @@ class Analysis:
     kernel: Result | None
     focus: str
     choices: list[Experiment]
+    pipeline: list[Experiment]
 
     def opportunities(self) -> list[Result]:
         """Return up to three non-additive experiments, highest priority first."""
-        return [asdict(choice) for choice in self.choices[:3]]
+        return [choice.public() for choice in self.choices[:3]]
 
 
 def _scenario(experiment: Result, window_us: float, reduction_pct: float) -> Result | None:
@@ -238,13 +225,7 @@ def _replay(t: Result, patterns: Result) -> Experiment | None:
         f"{'at least ' if patterns.get('sequence_limit_reached') else ''}{seq['repeats']} times."
     )
     if seq.get("graph_nodes"):
-        return Experiment(
-            "fusion",
-            "Test operator fusion",
-            evidence,
-            "Graph replay is active. Fuse compatible operations to avoid intermediate writes.",
-            "patterns",
-        )
+        return None
     return Experiment(
         "replay",
         "Test CUDA Graph replay",
@@ -306,7 +287,29 @@ def _systems(data: Result, t: Result) -> Analysis:
         focus = "gap"
     elif ranked and ranked[0].view == "patterns":
         focus = ranked[0].kind
-    return Analysis(first, focus, _with_replay(ranked, t))
+    ranked = _with_replay(ranked, t)
+    pipeline = pipeline_experiments(data)
+    _rank_fusion(ranked, first, t, pipeline)
+    return Analysis(first, focus, ranked, pipeline)
+
+
+def _rank_fusion(
+    ranked: list[Experiment], first: Result | None, t: Result, pipeline: list[Experiment]
+) -> None:
+    fusion = next((item for item in pipeline if item.kind == "fusion"), None)
+    if not fusion:
+        return
+    if not ranked:
+        ranked.append(fusion)
+        return
+    seq = t["patterns"]["fusion_candidates"][0]
+    leading = bool(first and ranked[0].kind == "kernel" and first["name"] in seq["kernels"])
+    short_gaps = (
+        ranked[0].kind == "gaps"
+        and seq.get("graph_nodes")
+        and (t.get("longest_gap") or {}).get("duration_us", 0) < t["duration_us"] * _MATERIAL_SHARE
+    )
+    ranked.insert(0 if leading or short_gaps else 1, fusion)
 
 
 def _with_replay(ranked: list[Experiment], t: Result) -> list[Experiment]:
@@ -321,7 +324,7 @@ def _with_replay(ranked: list[Experiment], t: Result) -> list[Experiment]:
         and (not ranked or ranked[0].kind in ("kernel", "gaps"))
         and patterns["short_kernels"]["time_pct"] >= 100 * _SHORT_SHARE
     )
-    if graph.kind == "replay" and any(item.view == "gaps" for item in ranked):
+    if any(item.view == "gaps" for item in ranked):
         if prefer:
             ranked = [item for item in ranked if item.view != "gaps"]
         else:
@@ -336,14 +339,19 @@ def analyze(data: Result) -> Analysis:
         return _systems(data, t)
     first = data["kernels"][0]
     choice = _compute(first) if data["tool"] == "ncu" else _kernel(first, {})
-    return Analysis(first, "kernel", [choice])
+    return Analysis(first, "kernel", [choice], [])
 
 
 def analysis_page(data: Result, view: str, offset: int, limit: int, reduction_pct: float) -> Result:
     """Return bounded evidence for a selected experiment, gap or pattern."""
     timeline = data.get("timeline", {})
     result = {"tool": data["tool"], "source": data["source"], "view": view, "offset": offset}
-    if view == "opportunities":
+    if view == "pipeline":
+        if not timeline or not timeline.get("patterns"):
+            msg = "Pipeline analysis needs a Systems SQLite or native trace."
+            raise ValueError(msg)
+        rows = [item.public() for item in pipeline_experiments(data)]
+    elif view == "opportunities":
         if type(reduction_pct) not in (int, float) or not 0 <= reduction_pct <= _FULL:
             msg = "Choose a finite reduction_pct between 0 and 100."
             raise ValueError(msg)

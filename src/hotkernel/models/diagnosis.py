@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from hotkernel.models.pipeline import pipeline_checks
+
 _TRANSFER = re.compile(r"\[?(?:CUDA )?(memcpy|memset)\b", re.IGNORECASE)
 
 
@@ -43,7 +45,14 @@ def _evidence(trace: dict[str, Any], steps: int, first: dict[str, Any]) -> list[
 
 
 def diagnose_model(report: dict[str, Any]) -> dict[str, Any]:
-    """Locate the largest measured CUDA activity without inferring a latency bottleneck."""
+    """Keep annotated CPU experiments separate from the model's largest CUDA event."""
+    diagnosis = _cuda_diagnosis(report)
+    if checks := pipeline_checks(report["profile"]):
+        diagnosis["pipeline"] = checks
+    return diagnosis
+
+
+def _cuda_diagnosis(report: dict[str, Any]) -> dict[str, Any]:
     trace = report["profile"]
     first = trace["kernels"][0] if trace["kernels"] else {}
     steps = trace.get("profiled_calls")

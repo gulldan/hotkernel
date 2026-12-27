@@ -28,7 +28,14 @@ from hotkernel.terminal import render_terminal
 
 Result = dict[str, Any]
 View = Literal[
-    "summary", "kernels", "timeline", "instructions", "opportunities", "gaps", "patterns"
+    "summary",
+    "kernels",
+    "timeline",
+    "instructions",
+    "opportunities",
+    "gaps",
+    "patterns",
+    "pipeline",
 ]
 Order = Literal["time", "dram", "traffic", "sm"]
 _MAX_PAGE = 100
@@ -256,6 +263,7 @@ def brief(data: Result, limit: int = 5) -> Result:
             )
     if limit:
         experiments = analysis.opportunities()
+        d["pipeline"] = [item.public() for item in analysis.pipeline]
         d["recommendation"] = next(iter(experiments), None)
         out["opportunities"] = experiments
         out["summary"] = "\n".join(diagnosis_lines(d))
@@ -466,6 +474,8 @@ def inspect_nsight(  # noqa: PLR0913
     stalls with ncu_source=True, or timeline for Systems events. Filter kernels and
     instructions by name. Sort kernels by time, dram, traffic or sm. Diagnosis covers
     the whole selected window. Times in µs start at this device's first event.
+    Choose pipeline for possible fusion chains and GPU pre/postprocessing. Same-stream
+    order cannot prove data flow. Copy direction alone cannot identify CPU operations.
     Choose opportunities for ranked experiments. Optional reduction_pct models a
     shorter target interval with other work fixed (default 50%). Choose gaps for
     the five longest gaps with correlated CUDA APIs, patterns for repeated sequences,
@@ -493,7 +503,7 @@ def inspect_nsight(  # noqa: PLR0913
                 event_offset=offset if view == "timeline" else 0,
             )
             data = normalize(raw, result_file)
-            if view in ("timeline", "gaps", "patterns", "opportunities"):
+            if view in ("timeline", "gaps", "patterns", "pipeline", "opportunities"):
                 out = _profile_page(
                     data, view, offset, limit, 50 if reduction_pct is None else reduction_pct
                 )

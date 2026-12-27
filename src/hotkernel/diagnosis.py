@@ -19,11 +19,17 @@ def diagnosis_lines(diagnosis: dict[str, Any]) -> list[str]:
         if experiment
         else []
     )
+    ideas = [
+        f"Pipeline  {item['title']} · {item['evidence']} {item['change']}"
+        for item in diagnosis.get("pipeline", [])
+        if item != experiment
+    ]
     return [
         diagnosis["headline"],
         diagnosis["scope"],
         *diagnosis.get("evidence", []),
         *test,
+        *ideas[:2],
         *(f"Limit  {note}" for note in diagnosis["limitations"]),
         *([] if experiment else [f"{action}  {diagnosis['next_step']}"]),
     ]

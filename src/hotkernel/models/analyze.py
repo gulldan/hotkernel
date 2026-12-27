@@ -156,7 +156,8 @@ def analyze_model(  # noqa: PLR0913 -- each parameter is an MCP tool argument
     warmed CPU/CUDA hotspots, effective throughput against GPU peaks, and Hub kernel leads
     unless HOTKERNEL_OFFLINE is enabled.
     diagnosis explains the leading CUDA event, what its timing can establish and which
-    measurement to take next.
+    measurement to take next. Use record_function("preprocess"), "postprocess" or
+    "roundtrip" on the corresponding parts of the model call for diagnosis.pipeline.
     gpu_state reports clock throttling and a count of other GPU processes observed before
     or after the worker, or null when the card cannot be matched to both readings.
     A profile.ops row whose call new_target() can rebuild from shapes alone carries its

@@ -57,6 +57,7 @@ MCP 支持 `bottleneck(kind="nsight", target="run.sqlite")` 和 `inspect_nsight(
 hotkernel --offline nsight run.sqlite --view opportunities --reduction-pct 25
 hotkernel --offline nsight run.sqlite --view gaps
 hotkernel --offline nsight run.sqlite --view patterns
+hotkernel --offline nsight run.sqlite --view pipeline --summary
 ```
 
 | 视图 | 检查内容 |
@@ -64,8 +65,19 @@ hotkernel --offline nsight run.sqlite --view patterns
 | `opportunities` | 最多列出三项实验，分别说明依据、改动和验证方法。也支持 Compute 报告。 |
 | `gaps` | 最长的五段 GPU 活动空白期。若有记录，可查看下一次启动、与空白期重叠的同步调用及 NVTX 区间。仅凭时间重叠无法确定原因。 |
 | `patterns` | 按名称推断的 kernel 类别、各条流的耗时、NCCL 与计算重叠的时长、未与 kernel 重叠的拷贝时间，以及同一条流中反复出现的 2–4 个短 kernel 序列（每个不超过 10 µs）。 |
+| `pipeline` | 重复拷贝提示应检查输入和输出的数据量。同一条流中相邻的 kernel 可能适合融合。请先在模型代码中确认数据依赖。 |
 
 通过 MCP 调用 `inspect_nsight(result_file="run.sqlite", view="opportunities", reduction_pct=25)`。若能单独确定目标区间，工具会估算只缩短该区间的效果。例如，1 ms 内有 200 µs 的空白期。其他工作耗时不变时，空白期缩短 25% 可节省 50 µs，即总时长的 5%。**各项估算不能相加**，因为不同实验可能针对同一段时间。
+
+**验证完整流程。** 在 MCP 中调用 `inspect_nsight(result_file="run.sqlite", view="pipeline")`。在 CUDA 主机上，[图像分类示例](examples/pipeline_model.py)将 CPU 归一化和类别选择与 GPU 方案进行比较。后者只上传原始像素，只下载预测类别的索引。
+
+```sh
+mkdir -p results
+hotkernel --offline analyze examples/pipeline_model.py --json > results/pipeline.json
+hotkernel --offline report results/pipeline.json --output results/pipeline.html
+```
+
+在自己的模型中，用 `with torch.profiler.record_function("preprocess"):` 标记 CPU 预处理，用单独的 `"postprocess"` 区间标记 CPU 后处理。若中间结果从 GPU 传到 CPU 再传回 GPU，用同一个 `"roundtrip"` 区间覆盖两次拷贝。查看 `diagnosis.pipeline`，核对输出并比较端到端配对耗时。
 
 **验证 CUDA Graph 回放。** 在 GPU 主机上，将 `HOTKERNEL_PYTHON` 设为装有 CUDA 版 PyTorch 的 Python 路径。关闭性能分析器后运行 `"$HOTKERNEL_PYTHON" examples/launch_overhead.py --mode compare`。[示例](examples/launch_overhead.py)先更换输入检查输出是否一致，再以固定形状进行 21 组配对计时。若要分别采集轨迹，调用 `profile(cmd=["python", "examples/launch_overhead.py", "--mode", "eager"], tool="nsys", capture_range=True)`，然后将 `"eager"` 换成 `"graph"` 再采集一次。使用 `patterns` 查看两个 `sqlite_file`。
 

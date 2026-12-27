@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from hotkernel.models.pipeline import pipeline_checks
 from hotkernel.profiling import insights
 from hotkernel.profiling.benchmark import summarize_graph
 from hotkernel.profiling.labels import kernel_label
@@ -93,6 +94,9 @@ def _page(runs: list[Result], kinds: list[str]) -> str:
     if "benchmark" in kinds:
         scripts.append(_ASSETS / "benchmark.js")
         styles.append(_ASSETS / "benchmark.css")
+    if {"nsight", "model"}.intersection(kinds):
+        scripts.append(_ASSETS / "pipeline.js")
+        styles.append(_ASSETS / "pipeline.css")
     if "nsight" in kinds:
         scripts.append(_ASSETS / "experiments.js")
         styles.append(_ASSETS / "experiments.css")
@@ -115,15 +119,22 @@ def _page(runs: list[Result], kinds: list[str]) -> str:
         template = template.replace(f"__HOTKERNEL_{token}__", content)
     template = template.replace("__HOTKERNEL_KINDS__", json.dumps(kinds))
     if "model" in kinds:
-        labels = [
-            [kernel_label(str(row.get("name"))) for row in run["profile"]["kernels"]]
+        models = [
+            {
+                "labels": [
+                    kernel_label(str(row.get("name")), compact=True)
+                    for row in run["profile"]["kernels"]
+                ],
+                "pipeline": pipeline_checks(run["profile"]),
+            }
             if kind == "model"
-            else []
+            else None
             for run, kind in zip(runs, kinds, strict=True)
         ]
-        template = template.replace("__HOTKERNEL_LABELS__", json.dumps(labels))
+        metadata = json.dumps(models, allow_nan=False).replace("<", "\\u003c")
+        template = template.replace("__HOTKERNEL_MODELS__", metadata)
     payload = json.dumps(runs, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
-    return template.replace("__HOTKERNEL_DATA__", payload)
+    return template.replace("__HOTKERNEL_DATA__", payload, 1)
 
 
 def write_report(runs: list[Result], output: Path) -> None:

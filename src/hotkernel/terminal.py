@@ -232,6 +232,16 @@ def _model(data: Result) -> list[str]:
             "",
         ]
     )
+    for tip in diag.get("pipeline", []):
+        lines.extend(
+            [
+                f"→ {tip['title']}",
+                *textwrap.wrap(tip["evidence"], 76),
+                *textwrap.wrap(tip["change"], 76),
+                *textwrap.wrap(tip["verify"], 76),
+                "",
+            ]
+        )
     if not lead:
         return [*lines, "→ Check GPU execution and access to CUDA profiling tools (CUPTI)."]
     lines.append("Share of total CUDA event time  ·  baseline events can overlap")
@@ -454,15 +464,20 @@ def _nsight_rows(data: Result, title: str) -> list[str]:
     return lines
 
 
-def _analysis_rows(data: Result) -> list[str]:
+def _experiment_rows(data: Result) -> list[str]:
     lines: list[str] = []
-    for step in data.get("opportunities", []):
+    for step in data.get("opportunities", data.get("pipeline", [])):
         lines.extend([f"→ {step['title']}", step["evidence"], step["change"], step["verify"]])
         if model := step.get("scenario"):
             lines.append(f"  What if {model['target']} fell by {model['reduction_pct']:g}%?")
             lines.append(
                 f"  {_duration(model['saved_us'])} less in this window with other work fixed."
             )
+    return lines
+
+
+def _analysis_rows(data: Result) -> list[str]:
+    lines = _experiment_rows(data)
     for gap in data.get("gaps", []):
         lines.append(f"  {_duration(gap['duration_us'])} gap at {_duration(gap['start_us'])}")
         if api := gap.get("api"):
@@ -473,6 +488,8 @@ def _analysis_rows(data: Result) -> list[str]:
             lines.append("    No matched launch API")
         if sync := gap.get("sync"):
             lines.append(f"    {sync['name']} · {_duration(sync['overlap_us'])} overlap")
+    if "pipeline" in data and not data["matched"]:
+        lines.append("No repeated fusion chains or large directional transfers in this window.")
     if "gaps" in data:
         lines.append("  Overlap alone cannot establish the cause.")
     if stats := data.get("breakdown"):

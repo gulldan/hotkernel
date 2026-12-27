@@ -148,6 +148,7 @@ Use a Systems SQLite export offline, even on a machine without a GPU.
 hotkernel --offline nsight run.sqlite --view opportunities --reduction-pct 25
 hotkernel --offline nsight run.sqlite --view gaps
 hotkernel --offline nsight run.sqlite --view patterns
+hotkernel --offline nsight run.sqlite --view pipeline --summary
 ```
 
 | View | What to check |
@@ -155,11 +156,27 @@ hotkernel --offline nsight run.sqlite --view patterns
 | `opportunities` | Up to three experiments with evidence, a proposed change and a verification step. Compute profiles also support this view. |
 | `gaps` | The five longest gaps in recorded GPU work. Where available, check the next launch, overlapping synchronization and the NVTX range. Timing alone cannot establish cause. |
 | `patterns` | Kernel categories inferred from names, time by stream, NCCL overlap with compute, copies outside kernel activity and repeated runs of 2–4 short kernels (≤10 µs each) on one stream. |
+| `pipeline` | Repeated copies suggest checking where inputs expand or outputs shrink. Adjacent kernels on one stream may be candidates for fusion. Confirm the data flow in the model before changing either. |
 
 The MCP equivalent is `inspect_nsight(result_file="run.sqlite", view="opportunities", reduction_pct=25)`.
 Where an interval can be isolated, this models shortening just that interval. Cutting
 200 µs of gaps by 25% saves 50 µs in a 1 ms window (5%) if all other work stays fixed.
 **Never add scenarios.** Two experiments may target the same time.
+
+**Check the full pipeline.** In MCP, use `inspect_nsight(result_file="run.sqlite", view="pipeline")`.
+On a CUDA host, the [image classifier](examples/pipeline_model.py) compares CPU normalization
+and class selection with uploading raw pixels and downloading only the winning class indices.
+
+```sh
+mkdir -p results
+hotkernel --offline analyze examples/pipeline_model.py --json > results/pipeline.json
+hotkernel --offline report results/pipeline.json --output results/pipeline.html
+```
+
+In your model, wrap CPU input preparation in `with torch.profiler.record_function("preprocess"):`
+and CPU output processing in a separate `"postprocess"` block. Use `"roundtrip"` around an
+intermediate GPU → CPU → GPU transfer, including both copies. Check `diagnosis.pipeline`,
+output agreement and paired end-to-end timing.
 
 **Test CUDA Graph replay.** On a GPU host, set `HOTKERNEL_PYTHON` to a CUDA-enabled
 PyTorch interpreter. Collect timings outside the profiler and open the local report.
