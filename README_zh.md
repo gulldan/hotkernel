@@ -6,6 +6,8 @@
 
 hotkernel 是一个 MCP server 加一个 skill（`kernel-speedrun`），给 Claude Code、Codex 这类编程 agent 用。它让 agent 在你 Linux 机器里的 NVIDIA GPU 上加速 PyTorch 或 TensorRT 工作负载：agent 剖析模型，挑出最耗时的 kernel，每次只改一处，只有严格的基准测试判定它更快且结果仍然正确时才保留改动。
 
+Linux CPU 工具无需 GPU。用 `cpu-info` 查看可用的逻辑处理器，用 `cpu-profile` 通过 perf 查找热点，再用 `cpu-verify` 交替运行两条命令并核对每次的完整标准输出。参见[测量方法](README.md#compare-linux-cpu-programs)和[音频示例](examples/cpu/README.md)。
+
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg"><img alt="hotkernel 的工作流程：分析模型，隔离一个热点算子，了解这块 GPU，然后观察、修改、验证、保留或回滚，最后把胜出的版本放回模型" src="docs/how-it-works.svg"></picture>
 
 ## 工作流程

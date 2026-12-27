@@ -1,12 +1,12 @@
 [project]
 name = "hotkernel"
 version = "0.1.1"
-description = "MCP server and skill that let a coding agent take a PyTorch or TensorRT model apart, find its hot GPU kernels and make them faster, verified on your NVIDIA GPU."
+description = "Profile Linux CPU commands and NVIDIA GPU workloads and verify optimizations with paired measurements."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 authors = [{ name = "Xinhua Gu" }]
-keywords = ["mcp", "cuda", "triton", "nsight", "gpu", "profiling", "kernel", "claude-code", "codex"]
+keywords = ["mcp", "cpu", "perf", "cuda", "triton", "nsight", "gpu", "profiling", "kernel", "claude-code", "codex"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: GPU :: NVIDIA CUDA",
@@ -37,7 +37,7 @@ build-backend = "hatchling.build"
 packages = ["src/hotkernel"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/hotkernel", "skills", "README.md", "README.ru.md", "README_zh.md", "LICENSE", "pyproject.toml"]
+include = ["src/hotkernel", "skills", "examples/cpu", "README.md", "README.ru.md", "README_zh.md", "LICENSE", "pyproject.toml"]
 
 [tool.ruff]
 line-length = 100

@@ -1,12 +1,12 @@
 {
   "name": "hotkernel",
   "version": "0.1.1",
-  "description": "Take a PyTorch or TensorRT model apart, find its hot GPU kernels and make them faster with the kernel-speedrun loop, every speedup verified on your NVIDIA GPU.",
+  "description": "Profile Linux CPU commands and NVIDIA GPU workloads. Check outputs and compare implementations with hotkernel on your hardware.",
   "author": { "name": "Xinhua Gu", "url": "https://github.com/xinhuagu" },
   "homepage": "https://github.com/gulldan/hotkernel",
   "repository": "https://github.com/gulldan/hotkernel",
   "license": "Apache-2.0",
-  "keywords": ["gpu", "cuda", "triton", "nsight", "profiling", "kernel", "mcp", "benchmark"],
+  "keywords": ["cpu", "perf", "gpu", "cuda", "triton", "nsight", "profiling", "kernel", "mcp", "benchmark"],
   "mcpServers": {
     "hotkernel": {
       "command": "uvx",

@@ -19,7 +19,17 @@ def test_help_lists_every_command(
         cli.main()
     assert exit_.value.code == 0
     out = capsys.readouterr().out
-    for name in ("hub", "analyze", "tensorrt", "transfers", "calibrate", "new"):
+    for name in (
+        "cpu-info",
+        "cpu-profile",
+        "cpu-verify",
+        "hub",
+        "analyze",
+        "tensorrt",
+        "transfers",
+        "calibrate",
+        "new",
+    ):
         assert re.search(rf"^\s+{name}\s", out, re.MULTILINE), name
 
 

@@ -12,7 +12,44 @@ Use the command line for the first profile. The MCP server lets a coding agent r
 
 This repository builds on [Xinhua Gu’s original hotkernel](https://github.com/gulldan/hotkernel/tree/5df1f7c6c9dbf6d79e7487b27edb487fbeeb66f2). Here, **@gulldan** added [TensorRT profiling](https://github.com/gulldan/hotkernel/commit/7f7d48dab93943a001414369ca88363cc3343574), [Nsight diagnostics on RTX 4090 and GB10](https://github.com/gulldan/hotkernel/pull/11), [stricter output checks and whole-model comparisons](https://github.com/gulldan/hotkernel/pull/12).
 
-## Profile the example
+## Compare Linux CPU programs
+
+Use a Linux host with `taskset` from util-linux. Only profiling requires `perf` and access to
+user-space performance counters. The CPU tools run without CUDA, PyTorch or an NVIDIA GPU.
+The [audio example](examples/cpu/README.md) includes build commands for an x86-64 AVX2 CPU.
+
+```sh
+uv run hotkernel cpu-info
+uv run hotkernel cpu-profile 'build/energy portable 4096'
+uv run hotkernel cpu-verify 'build/energy portable 2048' 'build/energy reuse-avx2 2048' > comparison.json
+```
+
+Pass each command as a quoted argument. hotkernel splits arguments without a shell. Use
+trusted programs, the same fixed inputs and a deterministic, nonempty result on standard
+output. Send diagnostics to standard error. Set `--core` to an allowed logical CPU, or use
+the first one. Keep its sibling idle. The workload starts with one CPU in its affinity
+mask and one thread requested from OpenMP, OpenBLAS, MKL and Rayon.
+
+- `cpu-profile` runs the command twice with stdout discarded. It samples user-space cycles
+  for function names, then counts instructions, cycles, branches and branch misses. Keep
+  symbols in the executable. A missing counter is null. Use a long enough workload to
+  collect samples.
+- `cpu-verify` alternates AB and BA for two warmup pairs and 16 measured pairs by default.
+  A separate process runs each command. The wall clock includes startup, computation and
+  writing stdout to a temporary file. SHA-256 and length checks happen after timing, on
+  every run including warmups. A changed baseline is invalid. A different candidate is
+  incorrect. Both return a nonzero status without a speedup.
+- `speedup` is the median of the paired baseline/candidate time ratios. A two-sided
+  distribution-free 95% interval for the median must lie above 1.01 for `faster` or below
+  1/1.01 for `slower`. Other results are `inconclusive`. The interval assumes independent
+  pairs. Run a control with the same command on both sides and repeat a win twice.
+- Save JSON using redirection. It includes samples, commands and executable hashes. For a
+  script the executable may be the interpreter. Keep the scripts, libraries, input hashes
+  and build flags separately. Use read-only inputs and avoid caches shared across launches.
+  A matching result establishes parity on those inputs only. CPU results stay separate
+  from the GPU leaderboard.
+
+## Profile the GPU example
 
 Use Linux, an NVIDIA GPU with BF16 support for this example, Git, `uv` and Python 3.11+ for hotkernel. The workload runs in a separate Python environment with CUDA-enabled PyTorch and `torch.nn.RMSNorm`. Windows and WSL2 are unsupported.
 
@@ -110,6 +147,9 @@ On a shared GPU, point `HOTKERNEL_LOCK` at a common lock file for all participat
 
 | MCP tool | CLI subcommand | Purpose |
 | --- | --- | --- |
+| `cpu_info` | `cpu-info` | List CPU capabilities, affinity and siblings. |
+| `profile_cpu` | `cpu-profile` | Find hot functions and count hardware events with Linux perf. |
+| `verify_cpu` | `cpu-verify` | Compare two commands and check every output. |
 | `analyze_model` | `analyze` | Time a model, rank operations and compare variants. |
 | `profile_tensorrt` | `tensorrt` | Run `trtexec` or read saved timing and layer exports. |
 | `new_target` | `new` | Generate baseline, candidate and contract files. |

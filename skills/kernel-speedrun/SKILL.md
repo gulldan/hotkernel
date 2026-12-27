@@ -1,9 +1,26 @@
 ---
 name: kernel-speedrun
-description: Overnight loop that makes one GPU kernel faster on the GPU in this machine using the hotkernel MCP tools. Use when the user asks to speed up a CUDA/Triton/PyTorch kernel or script, to find out why a GPU workload is slow, or to run the kernel-speedrun loop on a target. Measured, not claimed - every number comes from verify() with n>=5 and lands on the board through record().
+description: Profile Linux CPU commands and verify their output and runtime with hotkernel. Overnight loop that makes one GPU kernel faster on the GPU in this machine using the hotkernel MCP tools. Use when the user asks to speed up a CUDA/Triton/PyTorch kernel or script, to find out why a GPU workload is slow, or to run the kernel-speedrun loop on a target. Measured, not claimed - every number comes from verify() with n>=5 and lands on the board through record().
 ---
 
 # kernel-speedrun
+
+## Linux CPU commands
+
+1. Use `cpu_info` and choose a quiet allowed logical CPU. Keep the same core and inputs for
+   every comparison. Use trusted commands, quoted arguments and no shell operators.
+2. Call `profile_cpu(command, core=...)` for sampled functions and hardware counters. Keep
+   symbols. A missing perf installation or missing counter access still allows timing.
+3. Require deterministic full stdout from both programs. Put diagnostics on stderr.
+   Start with `verify_cpu(command, command, core=...)` as a noise check. Then change one
+   thing and call `verify_cpu(baseline, candidate, core=..., n=16)`. Each run includes
+   startup and writing output. For fast operations, process more real inputs per invocation.
+4. Keep a change only after three independent `faster` results on a representative workload.
+   Save all JSON responses, sources, build flags and input hashes. Report the median paired
+   ratio and its interval, plus the effect on the entire workload. The GPU `record` tool
+   accepts GPU results only.
+
+## NVIDIA GPU workloads
 
 You have the `hotkernel` MCP tools: `gpu_info`, `roofline`, `calibrate`, `bench`, `torch_trace`, `profile`,
 `top_kernels`, `disasm`, `verify`, `compare_hub`, `record`, and `new_target` (scaffold a target from the

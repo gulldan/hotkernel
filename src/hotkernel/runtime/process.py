@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -19,26 +19,31 @@ DEFAULT_TIMEOUT = 600
 _held = threading.local()
 
 
-def run(
+def run(  # noqa: PLR0913 -- keep the existing call shape for GPU tools
     cmd: list[str],
     cwd: str | None = None,
     timeout: int = DEFAULT_TIMEOUT,
     env: dict[str, Any] | None = None,
     max_out: int = 20000,
+    *,
+    stdout_file: IO[bytes] | int | None = None,
 ) -> dict[str, Any]:
     """Run a command and return the tail of its stdout and stderr.
 
     Each keeps max_out chars, so a chatty script cannot blow up the MCP response; tools that need
-    whole files write them to disk. On a timeout the command's whole process group is killed.
+    binary output pass an open file or DEVNULL as stdout_file. On a timeout the command's
+    whole process group is killed.
     """
-    t0 = time.perf_counter()
+    t0 = time.perf_counter_ns()
     try:
         p = subprocess.Popen(  # noqa: S603 -- argv list, no shell; running it is the tool's job
             cmd,
             cwd=cwd,
-            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL if stdout_file is not None else None,
+            stdout=subprocess.PIPE if stdout_file is None else stdout_file,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             env={**os.environ, **(env or {})},
             start_new_session=True,  # its own process group, so a timeout can end all of it
         )
@@ -55,12 +60,14 @@ def run(
         if not isinstance(stopped, subprocess.TimeoutExpired):
             raise
         return {"error": f"timed out after {timeout}s", "cmd": cmd}
+    elapsed = time.perf_counter_ns() - t0
     return {
         "cmd": cmd,
         "returncode": p.returncode,
-        "stdout": stdout[-max_out:],
+        "stdout": (stdout or "")[-max_out:],
         "stderr": stderr[-max_out:],
-        "wall_s": round(time.perf_counter() - t0, 3),
+        "wall_s": round(elapsed / 1e9, 3),
+        "wall_ns": elapsed,
     }
 
 

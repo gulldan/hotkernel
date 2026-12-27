@@ -8,6 +8,9 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 from hotkernel import __version__, server
+from hotkernel.cpu.host import cpu_info
+from hotkernel.cpu.profile import profile_cpu
+from hotkernel.cpu.verify import verify_cpu
 from hotkernel.device.calibration import calibrate
 from hotkernel.hub.compare import compare_hub
 from hotkernel.models.analyze import analyze_model
@@ -123,6 +126,24 @@ def _new(argv: list[str]) -> int:
     return 1 if "error" in result else 0
 
 
+def _cpu_commands(
+    command: Callable[[str, Callable[..., dict[str, Any]], str], argparse.ArgumentParser],
+) -> None:
+    info = command("cpu-info", cpu_info, "List CPU capabilities, affinity and SMT siblings.")
+    profile = command("cpu-profile", profile_cpu, "Find CPU hotspots with Linux perf.")
+    profile.add_argument("command", help="Quoted command and arguments, no shell.")
+    profile.add_argument("--top", type=int, default=10)
+    verify = command("cpu-verify", verify_cpu, "Time two commands and check their full stdout.")
+    verify.add_argument("baseline", help="Quoted baseline command, no shell.")
+    verify.add_argument("candidate", help="Quoted candidate command, no shell.")
+    verify.add_argument("-n", type=int, default=16, help="Measured pairs (6 to 1000).")
+    verify.add_argument("--warmup", type=int, default=2, help="Untimed pairs.")
+    for tool_parser in (info, profile, verify):
+        tool_parser.add_argument("--core", type=int, help="Logical CPU (default: first allowed).")
+    for tool_parser in (profile, verify):
+        tool_parser.add_argument("--timeout", type=int, default=60, help="Seconds per process.")
+
+
 def main() -> None:
     """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
     argv = sys.argv[1:]
@@ -142,6 +163,7 @@ def main() -> None:
         sub.set_defaults(tool=tool)
         return sub
 
+    _cpu_commands(command)
     hub = command("hub", compare_hub, "Compare pinned Hub kernels with a HotKernel target.")
     hub.add_argument("baseline")
     hub.add_argument("--operation", help="Defaults to the name of the baseline target.")
@@ -185,7 +207,8 @@ def main() -> None:
         else json.dumps(result, indent=2)
     )
     print(output)  # noqa: T201 -- CLI output
-    sys.exit(int("error" in result or result.get("status") == "unavailable"))
+    failed = "error" in result or result.get("status") == "unavailable"
+    sys.exit(int(failed or result.get("verdict") in {"incorrect", "invalid"}))
 
 
 if __name__ == "__main__":
