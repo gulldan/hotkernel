@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from hotkernel.device import calibration, info
-from hotkernel.profiling import reports, transfers
+from hotkernel.profiling import capture, reports, transfers
 from hotkernel.runtime import interpreter, parsing, process, toolchain
 
 TIMED_RANGE = "hotkernel:timed"  # the NVTX range a hotkernel target opens around its timed loop
@@ -47,15 +47,8 @@ _DEVICE_CHIP = re.compile(r"^Device .+ \((\w+)\)\s*$", re.MULTILINE)
 _METRIC_NAME = re.compile(r"^(\w+__\w+)\s", re.MULTILINE)
 _OFFERED: dict[tuple[str, str], frozenset[str]] = {}
 _MISSING_METRIC = "Failed to find metric"  # ncu 2025.3.1 to 2026.4; it then profiles nothing
-_PAGES = {
-    "details": ("--page", "details"),
-    "raw": ("--page", "raw", "--print-units", "base"),  # raw scales units even with --csv
-    "source": ("--page", "source", "--print-source", "sass"),
-    "lines": ("--page", "source", "--print-source", "cuda,sass"),
-}
 _NSYS_NOTE = (
-    "top covers the whole script: setup, reference, correctness check, warmup and the timed "
-    "calls. timed, when the target opened the hotkernel:timed NVTX range, holds only the kernels "
+    "timed, when the target opened the hotkernel:timed NVTX range, holds only the kernels "
     "launched inside it, the timed loop: their per-call avg_ns should match bench()/verify() "
     "(rotated buffers, no L2 flush), which are the numbers that count. "
     "nsys_cuda_graph_trace='node' lists the kernels inside CUDA Graphs one by one; nsys warns "
@@ -85,11 +78,17 @@ def profile(  # noqa: PLR0913 -- one keyword per profiler option the agent may s
     ncu_triage: bool = False,
     ncu_source: bool = False,
     nsys_cuda_graph_trace: str = "node",
+    capture_range: bool = False,
 ) -> dict[str, Any]:
     """Run a command under Nsight Systems or Nsight Compute and summarize its kernels.
 
-    tool='nsys': per-kernel GPU time. `top` covers the whole script; `timed` only the kernels
+    With capture_range=True both profilers wait for cudaProfilerStart(). Use a script
+    that calls it after warmup and cudaProfilerStop() after the last synchronization,
+    such as examples/profile_swiglu.py. Otherwise capture starts at launch.
+
+    tool='nsys': per-kernel GPU time. `top` covers the capture; `timed` only the kernels
     launched inside the target's hotkernel:timed NVTX range, the timed loop.
+    sqlite_file points to the exported trace when available.
     nsys_cuda_graph_trace='node' (default) counts the kernels inside CUDA Graphs, at some
     tracing overhead; 'graph' is cheaper and hides them.
 
@@ -152,7 +151,9 @@ def profile(  # noqa: PLR0913 -- one keyword per profiler option the agent may s
             "--force-overwrite",
             "true",
         ]
-        return _nsys([*nsys_cmd, *cmd], rep, cwd, timeout)
+        if capture_range:
+            nsys_cmd += ["--capture-range=cudaProfilerApi", "--capture-range-end=stop"]
+        return _nsys([*nsys_cmd, *cmd], rep, cwd, timeout, capture_range=capture_range)
     pages = ("raw", "source") if ncu_source else ("raw",) if ncu_triage else ("details",)
     collect = ["--set", "basic"]
     if pages != ("details",):
@@ -175,12 +176,15 @@ def profile(  # noqa: PLR0913 -- one keyword per profiler option the agent may s
         rep,
         "--force-overwrite",
     ]
+    ncu_cmd += ["--profile-from-start", "off"] if capture_range else []
     if ncu_kernel_regex:
         ncu_cmd += ["--kernel-name", f"regex:{ncu_kernel_regex}"]
     return _ncu([*ncu_cmd, *cmd], rep, pages, cwd, timeout)
 
 
-def _nsys(nsys_cmd: list[str], rep: str, cwd: str | None, timeout: int) -> dict[str, Any]:
+def _nsys(
+    nsys_cmd: list[str], rep: str, cwd: str | None, timeout: int, *, capture_range: bool
+) -> dict[str, Any]:
     exe = nsys_cmd[0]
     r = process.run_gpu(nsys_cmd, cwd=cwd, timeout=timeout)
     if "error" in r or r["returncode"] != 0:
@@ -215,6 +219,11 @@ def _nsys(nsys_cmd: list[str], rep: str, cwd: str | None, timeout: int) -> dict[
     else:  # older nsys that ignored --output: fall back to captured stdout
         Path(csv_path).write_text(stats["stdout"])
     parsed = reports.top_kernels(csv_path, 10)
+    scope = (
+        "top covers the range between cudaProfilerStart() and cudaProfilerStop(). "
+        if capture_range
+        else "top covers the whole script, including setup, reference, checks and warmup. "
+    )
     out = {
         "tool": "nsys",
         "nsys": exe,
@@ -225,8 +234,10 @@ def _nsys(nsys_cmd: list[str], rep: str, cwd: str | None, timeout: int) -> dict[
         "n_kernels_total": parsed.get("n_kernels_total"),
         "total_gpu_time_ns": parsed.get("total_gpu_time_ns"),
         "memory_transfers": transfers.memory_transfers(rep + ".sqlite"),
-        "note": _NSYS_NOTE,
+        "note": scope + _NSYS_NOTE,
     }
+    if Path(rep + ".sqlite").is_file():
+        out["sqlite_file"] = rep + ".sqlite"
     timed = reports.timed_kernels(rep + "_nvtx_kern_sum.csv", 10, TIMED_RANGE)
     if timed is not None:
         out["timed"] = timed
@@ -273,7 +284,7 @@ def _ncu(
         return {"error": "ncu failed", "detail": r}
     page = pages[0]
     csv_path = f"{rep}.{page}.csv"
-    failed = _ncu_import(exe, report, csv_path, page, timeout)
+    failed = capture.import_compute(exe, report, csv_path, page, timeout)
     if failed is not None:
         return {"error": "ncu --import failed", "detail": failed, "report": report}
     target = parsing.last_json_line(r["stdout"]) or {}
@@ -299,11 +310,13 @@ def _ncu(
         out["metrics_absent"] = [m for m in _TRIAGE_METRICS if m not in asked]
     if "source" in pages:
         sass_csv, lines_csv = f"{rep}.source.csv", f"{rep}.lines.csv"
-        failed = _ncu_import(exe, report, sass_csv, "source", timeout)
+        failed = capture.import_compute(exe, report, sass_csv, "source", timeout)
         if failed is not None:
             out["source_error"] = failed
             return out
-        _ncu_import(exe, report, lines_csv, "lines", timeout)  # no line info: no line names
+        capture.import_compute(
+            exe, report, lines_csv, "lines", timeout
+        )  # no line info: no line names
         out["source_csv"] = sass_csv
         out["hot_instructions"] = reports.hot_instructions(sass_csv, lines_csv)
     return out
@@ -326,22 +339,6 @@ def _offered_metrics(exe: str) -> frozenset[str] | None:
         _OFFERED[exe, chip] = names
     offered = [_OFFERED[exe, c] for c in chips]
     return offered[0].intersection(*offered[1:]) if offered else None
-
-
-def _ncu_import(
-    exe: str, report: str, csv_path: str, page: str, timeout: int
-) -> dict[str, Any] | None:
-    """Write one page of a saved report as CSV to csv_path; return the failed run, or None.
-
-    --log-file makes ncu write the CSV itself; a details page is one row per metric per launch
-    (hundreds of KB for a few launches) and would not survive the stdout tail.
-    """
-    imp = process.run(
-        [exe, "--import", report, "--csv", *_PAGES[page], "--log-file", csv_path], timeout=timeout
-    )
-    if "error" in imp or imp["returncode"] != 0 or not Path(csv_path).exists():
-        return imp
-    return None
 
 
 def _ncu_report(rep: str) -> str | None:

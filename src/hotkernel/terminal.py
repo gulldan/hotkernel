@@ -6,6 +6,7 @@ import math
 import re
 from typing import Any
 
+from hotkernel.profiling.reports import short_kernel_name
 from hotkernel.report.labels import kernel_label
 
 Result = dict[str, Any]
@@ -36,6 +37,8 @@ _STAGES = {
     "transfer_ms": "Data transfer",
 }
 _WIDTH = 14
+_MICROS_PER_MS = 1000
+_MISSING = "—"
 _TIMES = "\N{MULTIPLICATION SIGN}"
 _DASH = "\N{EN DASH}"
 
@@ -245,10 +248,208 @@ def _model(data: Result) -> list[str]:
     return [*lines, "", f"→ {step}"]
 
 
+def _duration(us: float | None) -> str:
+    if us is None:
+        return _MISSING
+    return f"{us / _MICROS_PER_MS:.4g} ms" if us >= _MICROS_PER_MS else f"{us:.4g} µs"
+
+
+def _traffic(size: float | None) -> str:
+    if size is None:
+        return _MISSING
+    for unit, factor in (("TB", 1e12), ("GB", 1e9), ("MB", 1e6), ("kB", 1e3)):
+        if size >= factor:
+            return f"{size / factor:.3g} {unit}"
+    return f"{size:g} B"
+
+
+def _nsight_label(row: Result, width: int = 18) -> str:
+    name = str(row.get("name") or "")
+    if row.get("kind") == "copy":
+        label = name or "Copy"
+    else:
+        label = (
+            row.get("label")
+            or kernel_label(name)
+            or row.get("short_name")
+            or short_kernel_name(name)
+        )
+    label = str(label or row.get("kind") or "Kernel").replace("Matrix multiplication · ", "Matmul ")
+    label = label.replace(f" {_TIMES} ", _TIMES).removesuffix("_kernel")
+    suffix = f" #{row['id']}" if row.get("id") is not None else ""
+    if len(label) + len(suffix) > width:
+        label = label[: max(1, width - len(suffix) - 1)] + "…"
+    return (label + suffix)[:width]
+
+
+def _compute_table(rows: list[Result]) -> list[str]:
+    counters = (
+        ("DRAM", "dram_throughput_pct"),
+        ("SM", "sm_throughput_pct"),
+        ("Tensor", "tensor_pipe_pct"),
+    )
+    if len(rows) == 1:
+        row = rows[0]
+        metrics = row.get("metrics") or {}
+        values = [_nsight_label(row, 32)]
+        if row.get("duration_us") is not None:
+            values.append(_duration(row["duration_us"]) + " replay")
+        if metrics.get("dram_bytes") is not None:
+            values.append(_traffic(metrics["dram_bytes"]) + " moved")
+        lines = ["  ·  ".join(values)]
+        for label, key in (
+            *counters,
+            ("Memory", "memory_throughput_pct"),
+            ("Occupancy", "achieved_occupancy_pct"),
+        ):
+            if (pct := metrics.get(key)) is not None:
+                lines.append(f"  {label:<10} {_bar(pct / 100)}  {pct:>6.4g}%")
+        return lines
+    maximum = max((r.get("duration_us") or 0 for r in rows), default=0)
+    lines = [
+        f"  {'Launch':18} {'Replay time':24} {'DRAM':>7} {'SM':>7} {'Tensor':>7} {'Traffic':>9}"
+    ]
+    for i, row in enumerate(rows):
+        metrics = row.get("metrics") or {}
+        us = row.get("duration_us")
+        bar = _bar(us / maximum) if us is not None and maximum else " " * _WIDTH
+        columns = [
+            f"{pct:.4g}%" if (pct := metrics.get(key)) is not None else _MISSING
+            for _, key in counters
+        ]
+        readings = " ".join(f"{value:>7}" for value in columns)
+        lines.append(
+            f"{'▸' if i == 0 else ' '} {_nsight_label(row):18} {bar} {_duration(us):>9} {readings} "
+            f"{_traffic(metrics.get('dram_bytes')):>9}"
+        )
+    return lines
+
+
+def _systems_table(rows: list[Result]) -> list[str]:
+    lines = ["  Kernel time (summed)       Total      Calls   Kernel"]
+    for i, row in enumerate(rows):
+        pct = row["time_pct"]
+        duration = _duration(row["total_ns"] / 1000)
+        lines.append(
+            f"{'▸' if i == 0 else ' '} {_bar(pct / 100)} {pct:>6.4g}%  {duration:>9}  "
+            f"{row['calls']:>8,}   "
+            f"{_nsight_label(row, 26)}"
+        )
+    return lines
+
+
+def _window(t: Result) -> list[str]:
+    span = t["end_us"] - t["start_us"]
+    lines = [
+        (
+            f"  {_duration(span)} window  ·  {_duration(t['idle_us'])} gaps"
+            f"  ·  {_duration(t['overlap_us'])} kernel/copy overlap"
+        )
+    ]
+    if "events" not in t:
+        return lines
+    lines.extend(("", "  Event span          Start     Duration   Stream  Operation"))
+    for event in t["events"]:
+        start, end = event["start_us"], event["end_us"]
+        left = min(_WIDTH - 1, math.floor(_WIDTH * (start - t["start_us"]) / span))
+        right = max(left + 1, math.ceil(_WIDTH * (end - t["start_us"]) / span))
+        bar = "░" * left + "█" * (right - left) + "░" * (_WIDTH - right)
+        stream = event.get("stream")
+        lines.append(
+            f"  {bar} {_duration(start):>10}  {_duration(end - start):>10}  "
+            f"{stream if stream is not None else _MISSING:>7}  {_nsight_label(event, 26)}"
+        )
+    return lines
+
+
+def _nsight_diff(data: Result) -> list[str]:
+    rows = data["rows"]
+    lines = [f"{data['scope']}  ·  {data['matched']} matched"]
+    if data["only_before"] or data["only_after"]:
+        lines.append(f"  Only before  {data['only_before']}  ·  Only after  {data['only_after']}")
+    if not rows:
+        return lines
+    size = max(abs(row["delta_us"]) for row in rows) or 1
+    lines.extend(("", f"  {'Kernel':22} {'Before':>10}  {'After':>10}  {'Change':>8}  Absolute Δ"))
+    for row in rows:
+        pct = row.get("change_pct")
+        change = _MISSING if pct is None else (f"{pct:+.2f}%" if pct else "0%")
+        lines.append(
+            f"  {_nsight_label(row, 22):22} {_duration(row['before_us']):>10}  "
+            f"{_duration(row['after_us']):>10}  {change:>8}  {_bar(abs(row['delta_us']) / size)}"
+        )
+    return lines
+
+
+def _nsight_summary(diag: Result) -> list[str]:
+    lead = diag.get("hotspot") or {}
+    if diag.get("kind") == "launch":
+        if missing := diag.get("missing"):
+            names = {
+                "dram_throughput_pct": "DRAM throughput",
+                "sm_throughput_pct": "SM throughput",
+                "duration_us": "replay time",
+            }
+            metrics = ", ".join(names[k] for k in missing if k in names)
+            return [f"→ Measure {metrics} for this launch."]
+        return [f"→ {diag['next_step']}"] if diag.get("next_step") else []
+    lines = []
+    if lead.get("med_ns") and lead.get("max_ns") and lead.get("calls", 0) > 1:
+        longest = _duration(lead["max_ns"] / 1000)
+        median = _duration(lead["med_ns"] / 1000)
+        lines.append(f"  Leading kernel  ·  Median {median}  ·  Longest call {longest}")
+    if step := diag.get("next_step"):
+        lines.append(f"→ {step}")
+    return lines
+
+
+def _nsight_rows(data: Result, title: str) -> list[str]:
+    timeline = data.get("timeline") or {}
+    diag = data.get("diagnosis") or {}
+    page = "kernels" in data or "events" in timeline
+    rows = data["kernels"] if "kernels" in data else data.get("ranking", [])
+    if not rows and not page and diag.get("hotspot"):
+        rows = [diag["hotspot"]]
+    compute = data["tool"] == "ncu"
+    if timeline and "kernels" not in data:
+        events = timeline["event_count"]
+        unit = "event" if events == 1 else "events"
+        lines = [f"{title}  ·  GPU {data['device']}  ·  {events:,} recorded {unit}"]
+        lines.extend(_window(timeline))
+    else:
+        count = data.get("matched", data.get("row_count", len(rows)))
+        unit = (
+            ("launch" if count == 1 else "launches")
+            if compute
+            else ("kernel" if count == 1 else "kernels")
+        )
+        lines = [f"{title}  ·  {count} {unit}"]
+    if rows and "events" not in timeline:
+        lines.extend(("", *(_compute_table(rows) if compute else _systems_table(rows))))
+    if page and not (data.get("kernels") or timeline.get("events")):
+        lines.append("  No rows on this page.")
+    if not page and diag:
+        lines.extend(("", *_nsight_summary(diag)))
+    return lines
+
+
+def _nsight(data: Result) -> list[str]:
+    title = "Nsight Compute" if data["tool"] == "ncu" else "Nsight Systems"
+    if comparison := data.get("comparison"):
+        lines = [title, *_nsight_diff(comparison)]
+    else:
+        lines = _nsight_rows(data, title)
+    if data.get("next_offset") is not None:
+        lines.append(f"→ Next page  --offset {data['next_offset']}")
+    return lines
+
+
 def render_terminal(result: Result, *, color: bool = False) -> str:
     """Render a compact local report, allowing only our own terminal escapes."""
     lines = []
-    if "latency" in result:
+    if result.get("tool") in ("ncu", "nsys"):
+        lines = _nsight(result)
+    elif "latency" in result:
         lines = _model(result)
     elif result.get("event") == "cycles:u" or result.get("source") == "profile_cpu":
         lines = _profile(result)

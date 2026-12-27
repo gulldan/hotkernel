@@ -30,7 +30,8 @@
 с графиками при замере. Команда `cpu-search` сама создаёт `report.html` и `search.json`
 в каталоге результатов. Чтобы разобрать один замер, используйте `explain`, чтобы собрать
 несколько замеров в один HTML — `report`. Обе команды читают JSON первых
-трёх команд или файл `search.json` без повторного запуска программ. Выберите свободное
+трёх команд, файл `search.json` или [профиль Nsight](#как-разобрать-профиль-nsight-без-сети)
+без повторного запуска программ. Выберите свободное
 имя с расширением `.html`. Внутри файла остаются исходные замеры, команды и пути.
 
 Для сравнения прогонов GPU передайте несколько файлов в `report`. Режим **Compare**
@@ -62,9 +63,10 @@ codex mcp add --env HOTKERNEL_PYTHON="$HOTKERNEL_PYTHON" hotkernel -- "$PWD/.ven
 
 В клиенте с поддержкой шаблонов MCP выберите `bottleneck` и передайте `kind` и `target`.
 Для `saved` нужен путь к JSON, для `cpu` — команда, для `search` — проверенный план,
-для `model` — скрипт PyTorch. Пути разрешаются на машине с сервером. Например,
+для `model` — скрипт PyTorch, для `nsight` — файл профилировщика. Пути разрешаются на машине с сервером. Например,
 «Прочитай results/energy/search.json через explain_result, назови главный расход времени
-и предложи следующий замер». Клиент получает JSON в `structuredContent` и в тексте.
+и предложи следующий замер». Клиент получает JSON в `structuredContent`.
+В текстовой части ответа `inspect_nsight` есть краткий вывод или график для терминала.
 В `diagnosis` есть наблюдение, область замера, ограничения и следующий шаг. При поиске
 клиент может подписаться на уведомления о ходе проверки.
 Если нужен отчёт с графиками, вызовите `report_results(results=["model.json",
@@ -77,6 +79,36 @@ codex mcp add --env HOTKERNEL_PYTHON="$HOTKERNEL_PYTHON" hotkernel -- "$PWD/.ven
 установленную копию через `uv`. Для автономного запуска плагина задайте также
 `UV_OFFLINE=1` до старта клиента. Этот режим не блокирует сеть у произвольного
 скрипта или самого клиента. Для полностью автономного диалога нужна локальная модель.
+
+## Как разобрать профиль Nsight без сети
+
+Первые три команды работают с файлами из репозитория без GPU и утилит NVIDIA.
+В последней команде замените `run.sqlite` на свой экспорт Nsight Systems.
+
+```sh
+source .venv/bin/activate
+hotkernel --offline explain tests/fixtures/nsys_cuda_gpu_kern_sum.csv --summary
+hotkernel --offline nsight tests/fixtures/ncu_raw.csv --view kernels --kernel transpose --order-by dram
+hotkernel --offline report tests/fixtures/nsys_cuda_gpu_kern_sum.csv tests/fixtures/ncu_raw.csv --output report.html
+hotkernel --offline nsight run.sqlite --view timeline --device 0 --start-us 100 --end-us 600
+```
+
+Подойдут исходные JSON от MCP-инструментов `profile` и `top_kernels`, CSV из Nsight
+Compute (raw в базовых единицах или details) и Systems (`cuda_gpu_kern_sum` или
+`nvtx_kern_sum` с диапазоном `hotkernel:timed`), а также SQLite из Systems.
+Для `.nsys-rep` нужна локальная утилита `nsys`, для `.ncu-rep` и `.ncu-repz` — `ncu`.
+
+На временной шкале отсчёт идёт в микросекундах от первого события выбранного GPU.
+Наложение показывает, сколько времени ядра и копирование работали одновременно.
+В паузах нет записанных ядер, копирований и заполнений памяти. GPU мог выполнять
+другую работу. Флаг `--baseline-file before.sqlite` сравнивает совпавшие группы ядер.
+Сверьте входы и условия записи, затем отдельно проверьте время всей модели.
+
+Агенту доступны шаблон `bottleneck(kind="nsight", target="run.sqlite")` и инструмент
+`inspect_nsight(result_file="run.sqlite", view="timeline")`. Для нового замера
+на GPU вызовите `profile(cmd=["python", "examples/profile_swiglu.py"], tool="nsys", capture_range=True)`.
+[Пример](examples/profile_swiglu.py) включает запись после прогрева через
+`cudaProfilerStart()` и останавливает её после синхронизации через `cudaProfilerStop()`.
 
 ## Как сравнить программы на CPU
 
@@ -286,8 +318,9 @@ claude plugin install hotkernel --marketplace gulldan/hotkernel --config hotkern
 | `verify_cpu` | `cpu-verify` | Сравнение двух команд с проверкой каждого результата. |
 | `search_cpu(plan_file, out_dir)` | `cpu-search` | Подбор настроек по доверенному плану, проверка финалиста, JSON и HTML. |
 | `report_cpu(results, output)` | `cpu-report` | Объединение одного или нескольких файлов `search.json` в автономный HTML. |
-| `explain_result(result_file)` | `explain` | Разбор сохранённого результата CPU или модели. |
-| `report_results(results, output)` | `report` | Объединение замеров CPU и модели в автономный HTML. |
+| `explain_result(result_file)` | `explain` | Разбор сохранённого результата CPU, модели или Nsight. |
+| `report_results(results, output)` | `report` | Объединение замеров CPU, модели и Nsight в автономный HTML. |
+| `inspect_nsight` | `nsight` | Поиск ядер, просмотр временной шкалы и сравнение профилей. |
 | `analyze_model` | `analyze` | Замер времени модели, поиск дорогих операций и сравнение вариантов. |
 | `profile_tensorrt` | `tensorrt` | Запуск `trtexec` или чтение сохранённых замеров и данных по слоям. |
 | `new_target` | `new` | Создание файлов исходной реализации, изменяемой версии и общих условий проверки. |

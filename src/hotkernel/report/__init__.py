@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import json
 import math
 from functools import cache
@@ -10,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from hotkernel.profiling import insights
 from hotkernel.report.labels import kernel_label
 
 Result = dict[str, Any]
@@ -44,6 +46,8 @@ def _model(data: Result) -> bool:
 
 
 def _kind(data: Result) -> str:
+    if data.get("tool") in ("nsys", "ncu"):
+        return "nsight"
     if (
         data.get("schema") == 1
         and isinstance(data.get("plan"), dict)
@@ -85,6 +89,9 @@ def _font_css() -> str:
 def _page(runs: list[Result], kinds: list[str]) -> str:
     styles = [_ASSETS / "report.css"]
     scripts = [_ASSETS / "format.js"]
+    if "nsight" in kinds:
+        scripts.append(_ASSETS / "nsight.js")
+        styles.append(_ASSETS / "nsight.css")
     if "search" in kinds:
         scripts.append(_ASSETS.parent / "cpu/report.js")
         styles.append(_ASSETS.parent / "cpu/report.css")
@@ -132,6 +139,24 @@ def check_output(output: str) -> str | None:
     return "choose an unused .html output path"
 
 
+def _nsight_views(runs: list[Result], kinds: list[str]) -> list[Result]:
+    views = []
+    first: dict[tuple[str, str], Result] = {}
+    for data, kind in zip(runs, kinds, strict=True):
+        if kind != "nsight":
+            views.append(data)
+            continue
+        capture = insights.normalize(data, data.get("source") or data.get("report") or "Profile")
+        capture["brief"] = insights.brief(capture)
+        key = capture["tool"], str(capture.get("range", ""))
+        if key in first:
+            capture["comparison"] = insights.compare_profiles(first[key], capture)
+        else:
+            first[key] = capture
+        views.append(capture)
+    return views
+
+
 def render_report(runs: list[Result], output: str, *, searches_only: bool = False) -> Result:
     """Render a fresh report without overwriting existing files or executing saved commands."""
     try:
@@ -143,11 +168,19 @@ def render_report(runs: list[Result], output: str, *, searches_only: bool = Fals
         kinds = [_kind(run) for run in runs]
         if searches_only and set(kinds) != {"search"}:
             return {"error": "expected one or more hotkernel search.json files"}
-        html = _page(runs, kinds)
+        html = _page(_nsight_views(runs, kinds), kinds)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x", encoding="utf-8") as file:
             file.write(html)
-    except (TypeError, ValueError, OverflowError, OSError, RecursionError) as exc:
+    except (
+        TypeError,
+        ValueError,
+        ArithmeticError,
+        OSError,
+        RecursionError,
+        LookupError,
+        AttributeError,
+    ) as exc:
         return {"error": str(exc)}
     return {"report": str(path), "workloads": len(runs)}
 
@@ -155,17 +188,32 @@ def render_report(runs: list[Result], output: str, *, searches_only: bool = Fals
 def from_files(results: list[str], output: str, *, searches_only: bool = False) -> Result:
     """Load all inputs before creating the output file."""
     try:
-        runs = [json.loads(Path(f).read_text(encoding="utf-8")) for f in results]
-    except (ValueError, OSError, RecursionError) as exc:
+        runs = [
+            json.loads(Path(f).read_text(encoding="utf-8"))
+            if searches_only
+            else insights.load_result(f)
+            for f in results
+        ]
+    except (
+        TypeError,
+        ValueError,
+        ArithmeticError,
+        OSError,
+        RecursionError,
+        LookupError,
+        AttributeError,
+        csv.Error,
+    ) as exc:
         return {"error": str(exc)}
     return render_report(runs, output, searches_only=searches_only)
 
 
 def report_results(results: list[str], output: str) -> Result:
-    """Turn saved JSON into a portable interactive HTML report without running workloads.
+    """Turn saved results into an offline interactive HTML report without running workloads.
 
-    Pass one or more files from analyze, cpu-profile, cpu-verify or CPU search.json, in
-    tab order. Use an unused .html path. Give the user the returned local report path.
+    Supply CPU or model JSON, profile/top_kernels JSON, Nsight CSV or SQLite exports,
+    or native reports via local nsys/ncu, in tab order. Compare like captures against
+    the first of their kind. Use an unused .html path. Give the user the local path.
     The file embeds the supplied measurements and may include paths and commands.
     """
     return from_files(results, output)

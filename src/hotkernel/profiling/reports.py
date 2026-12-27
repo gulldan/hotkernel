@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -52,7 +53,7 @@ def _nsys_kernels(rows: list[dict[str, str]], n: int, name: str, calls: str) -> 
         if pct is None:
             pct = round(100 * ns / total_ns, 1) if total_ns else 0.0
         row = {
-            "name": full[:160],
+            "name": full,
             "short_name": short_kernel_name(full),
             "time_pct": pct,
             "total_ns": ns,
@@ -134,11 +135,73 @@ _DURATION_TO_US = {
     "ns": 1e-3,
     "usecond": 1.0,
     "us": 1.0,
+    "μs": 1.0,
     "msecond": 1e3,
     "ms": 1e3,
     "second": 1e6,
     "s": 1e6,
 }
+_BYTE_UNITS = {
+    suffix: factor
+    for prefix, factor in (
+        ("", 1),
+        ("k", 1e3),
+        ("m", 1e6),
+        ("g", 1e9),
+        ("t", 1e12),
+        ("ki", 1024),
+        ("mi", 1024**2),
+        ("gi", 1024**3),
+        ("ti", 1024**4),
+    )
+    for suffix in (prefix + "byte", prefix + "b")
+}
+_FREQUENCY_TO_MHZ = {
+    "hz": 1e-6,
+    "khz": 1e-3,
+    "mhz": 1,
+    "ghz": 1e3,
+    "cycle/second": 1e-6,
+    "cycle/usecond": 1,
+    "cycle/nsecond": 1e3,
+}
+_NCU_HEADER = ("ID,", '"ID",')
+
+
+def _ncu_value(name: str, cell: str | None, unit: str | None) -> float | None:
+    """Convert both CSV layouts to µs, bytes and MHz before computing derived metrics."""
+    value = parsing.num(cell)
+    if value is None or not math.isfinite(value):
+        return None
+    u = (unit or "").strip().casefold()
+    if ".pct" in name and u not in ("", "%"):
+        return None
+    if name in ("gpu__time_duration.sum", "Duration"):
+        scale = _DURATION_TO_US.get(u or ("us" if name == "Duration" else "ns"))
+    elif name.startswith("dram__bytes") and name.endswith(".sum"):
+        scale = _BYTE_UNITS.get(u or "byte")
+    elif name == "smsp__cycles_elapsed.avg.per_second":
+        scale = _FREQUENCY_TO_MHZ.get(u or "hz")
+    elif u and name.startswith("l1tex__") and name.endswith(".sum"):
+        scale = {"k": 1e3, "m": 1e6, "g": 1e9}.get(u[0], 1.0)
+    else:
+        return value
+    return value * scale if scale is not None and math.isfinite(value * scale) else None
+
+
+def _launch(row: dict[str, str]) -> dict[str, Any]:
+    full = row.get("Kernel Name") or ""
+    return {
+        "id": row["ID"].strip(),
+        "process_id": row.get("Process ID"),
+        "name": full,
+        "short_name": short_kernel_name(full),
+        "block_size": row.get("Block Size"),
+        "grid_size": row.get("Grid Size"),
+        "device": row.get("Device"),
+        "cc": row.get("CC"),
+        "metrics": {},
+    }
 
 
 # NVIDIA's speed-of-light rule (the SOLBottleneck rule in ncu's sections/SpeedOfLight.py): at
@@ -231,6 +294,18 @@ def _bound_hint(m: dict[str, Any]) -> str | None:
     return busier
 
 
+def _section_metric(k: dict[str, Any], name: str, unit: str, value: float) -> None:
+    key = _NCU_METRICS.get(name)
+    if key is None or (key.endswith("_pct") and unit not in ("", "%")):
+        return
+    if key == "duration":
+        k["duration_us"] = round(value, 4)
+        return
+    k["metrics"][key] = value
+    if unit and not key.endswith("_pct"):
+        k["metrics"][key + "_unit"] = unit
+
+
 def ncu_details_kernels(
     details_csv: str, n: int, min_bytes: float | None = None, measured_gbs: float | None = None
 ) -> dict[str, Any]:
@@ -241,70 +316,48 @@ def ncu_details_kernels(
     launch without DRAM metrics memory_share(), which bound_hint reads instead of DRAM.
     """
     p = Path(details_csv)
-    lines = p.read_text().splitlines()
-    start = next(
-        (i for i, line in enumerate(lines) if '"Metric Name"' in line or "Metric Name" in line),
-        None,
-    )
-    if start is None:
+    lines = p.read_text(encoding="utf-8-sig").splitlines()
+    start = next((i for i, line in enumerate(lines) if line.startswith(_NCU_HEADER)), None)
+    if start is None or "Metric Name" not in lines[start]:
         return {
             "error": "could not find the ncu details CSV header (no 'Metric Name' column)",
             "head": lines[:5],
         }
-    rows = list(csv.DictReader(io.StringIO("\n".join(lines[start:]))))
-    launches: dict[str, dict[str, Any]] = {}
+    rows = csv.DictReader(io.StringIO("\n".join(lines[start:])))
+    launches: dict[tuple[str, str], dict[str, Any]] = {}
+    counters: dict[tuple[str, str], dict[str, float]] = {}
     for r in rows:
-        lid = r.get("ID") or r.get("﻿ID") or ""
-        full = r.get("Kernel Name") or ""
-        k = launches.setdefault(
-            lid,
-            {
-                "id": lid,
-                "name": full[:160],
-                "short_name": short_kernel_name(full),
-                "block_size": r.get("Block Size"),
-                "grid_size": r.get("Grid Size"),
-                "device": r.get("Device"),
-                "cc": r.get("CC"),
-                "metrics": {},
-            },
-        )
+        if not (r.get("ID") or "").strip().isdigit():
+            continue
+        lid = (r.get("Process ID") or "", r["ID"].strip())
+        if lid not in launches:
+            launches[lid] = _launch(r)
+        k = launches[lid]
         mname = (r.get("Metric Name") or "").strip()
         unit = (r.get("Metric Unit") or "").strip()
-        val = parsing.num(r.get("Metric Value"))
+        val = _ncu_value(mname, r.get("Metric Value"), unit)
         rule = (r.get("Rule Name") or "").strip()
         if rule and not mname:  # ncu's own advice rows: keep them, agents find them useful
             k.setdefault("hints", []).append(
                 {
                     "rule": rule,
                     "type": r.get("Rule Type"),
-                    "estimated_speedup_pct": parsing.num(r.get("Estimated Speedup")),
+                    "estimated_speedup_pct": _ncu_value(
+                        "Estimated Speedup", r.get("Estimated Speedup"), "%"
+                    ),
                     "text": (r.get("Rule Description") or "").strip()[:400],
                 }
             )
             continue
         if not mname or val is None:
             continue
-        key = _NCU_METRICS.get(mname)
-        if key == "duration":
-            k["duration_us"] = round(val * _DURATION_TO_US.get(unit, 1.0), 4)
-        elif key is not None:
-            k["metrics"][key] = val
-            if unit and key not in (
-                "dram_throughput_pct",
-                "memory_throughput_pct",
-                "sm_throughput_pct",
-                "achieved_occupancy_pct",
-                "theoretical_occupancy_pct",
-                "l1_throughput_pct",
-                "l2_throughput_pct",
-            ):
-                k["metrics"][key + "_unit"] = unit
+        if "__" in mname:
+            counters.setdefault(lid, {})[mname] = val
+        else:
+            _section_metric(k, mname, unit, val)
+    for lid, k in launches.items():
+        _populate_launch(k, counters.get(lid), min_bytes, measured_gbs)
     out = sorted(launches.values(), key=lambda k: -(k.get("duration_us") or 0.0))[:n]
-    for k in out:
-        _share_without_dram(k["metrics"], k.get("duration_us"), min_bytes, measured_gbs)
-        if (hint := _bound_hint(k["metrics"])) is not None:
-            k["bound_hint"] = hint
     return {
         "tool": "ncu",
         "source": str(p),
@@ -323,6 +376,7 @@ def ncu_details_kernels(
 _RAW_METRICS = {
     "sm__throughput.avg.pct_of_peak_sustained_elapsed": "sm_throughput_pct",
     "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed": "memory_throughput_pct",
+    "dram__throughput.avg.pct_of_peak_sustained_elapsed": "dram_throughput_pct",
     "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed": "dram_throughput_pct",
     "lts__throughput.avg.pct_of_peak_sustained_elapsed": "l2_throughput_pct",
     "l1tex__throughput.avg.pct_of_peak_sustained_active": "l1_throughput_pct",
@@ -398,8 +452,13 @@ def _issue_checks(
 ) -> list[str]:
     """Triage decisions 2-4: issue starvation, a dominant stall, occupancy, the tensor pipe."""
     checks = []
-    issue, tensor = m.get("issue_active_pct"), m.get("tensor_pipe_pct") or 0.0
-    if issue is not None and issue < _STARVED_ISSUE_PCT and tensor < _LATENCY_PCT:
+    issue, tensor = m.get("issue_active_pct"), m.get("tensor_pipe_pct")
+    if (
+        issue is not None
+        and issue < _STARVED_ISSUE_PCT
+        and tensor is not None
+        and tensor < _LATENCY_PCT
+    ):
         checks.append(f"2: issue active {issue:.0f}% < {_STARVED_ISSUE_PCT}%: severe starvation")
     if stalls and stalls[0]["share_pct"] > _DOMINANT_STALL_PCT:
         checks.append(
@@ -409,7 +468,7 @@ def _issue_checks(
     theoretical = m.get("theoretical_occupancy_pct")
     if limiter is not None and theoretical is not None and theoretical < _FULL_PCT:
         checks.append(f"3: theoretical occupancy {theoretical:.0f}%, limited by {limiter}")
-    if tensor >= _LATENCY_PCT:
+    if tensor is not None and tensor >= _LATENCY_PCT:
         level = "the binding limit" if tensor >= _NEAR_LIMIT_PCT else "high pressure"
         checks.append(f"4: tensor pipe {tensor:.0f}%: {level}")
     return checks
@@ -526,15 +585,47 @@ def _limiter(v: dict[str, float]) -> str | None:
     if not limits:
         return None
     low = min(limits.values())
-    return f"{'/'.join(k for k, x in limits.items() if x == low)} ({low:.0f} blocks per SM)"
+    resources = "/".join(k for k, x in limits.items() if x == low)
+    return f"{resources} ({low:.0f} {'block' if low == 1 else 'blocks'} per SM)"
 
 
-def _raw_launch(
-    r: dict[str, str], min_bytes: float | None, measured_gbs: float | None
-) -> dict[str, Any]:
-    """One launch's row of the raw page: the Triage inputs, its top stalls and its decision."""
-    v = {name: x for name, cell in r.items() if (x := parsing.num(cell)) is not None}
-    m: dict[str, Any] = {key: v[name] for name, key in _RAW_METRICS.items() if name in v}
+def _memory_counters(m: dict[str, Any], v: dict[str, float], min_bytes: float | None) -> None:
+    """Derive rates only when the export contains both numerator and denominator."""
+    sectors = v.get("l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum")
+    requests = v.get("l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum")
+    if sectors is not None and requests is not None and requests > 0:
+        m["sectors_per_request"] = round(sectors / requests, 2)
+    conflicts = v.get("l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum")
+    wavefronts = v.get("l1tex__data_pipe_lsu_wavefronts_mem_shared.sum")
+    if conflicts is not None and wavefronts is not None and wavefronts > 0:
+        m["bank_conflict_pct"] = round(100 * conflicts / wavefronts, 1)
+    if all(name in v for name in _LOCAL):
+        m["local_sectors"] = sum(v[name] for name in _LOCAL)
+    read = _first(v, "dram__bytes_read.sum", "dram__bytes_op_read.sum")
+    write = _first(v, "dram__bytes_write.sum", "dram__bytes_op_write.sum")
+    if read is not None:
+        m["dram_read_bytes"] = read
+    if write is not None:
+        m["dram_write_bytes"] = write
+    total = v.get("dram__bytes.sum")
+    if total is None and read is not None and write is not None:
+        total = read + write
+    if total is not None:
+        m["dram_bytes"] = total
+        if min_bytes is not None and min_bytes > 0:
+            m["traffic_ratio"] = round(total / min_bytes, 2)
+
+
+def _populate_launch(
+    k: dict[str, Any],
+    counters: dict[str, float] | None,
+    min_bytes: float | None,
+    measured_gbs: float | None,
+) -> None:
+    """Merge named counters and section metrics before inferring a bottleneck."""
+    v = counters or {}
+    m = k["metrics"]
+    m.update({key: v[name] for name, key in _RAW_METRICS.items() if name in v})
     # The tensor pipes ncu collected for this GPU (tensor, its sub-pipes, tc): the busiest one.
     tensor = [
         x
@@ -544,62 +635,52 @@ def _raw_launch(
     ]
     if tensor:
         m["tensor_pipe_pct"] = max(tensor)
-    if (requests := v.get("l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum", 0.0)) > 0:
-        sectors = v.get("l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum", 0.0)
-        m["sectors_per_request"] = round(sectors / requests, 2)
-    if (wavefronts := v.get("l1tex__data_pipe_lsu_wavefronts_mem_shared.sum", 0.0)) > 0:
-        conflicts = v.get("l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum", 0.0)
-        m["bank_conflict_pct"] = round(100 * conflicts / wavefronts, 1)
-    if any(name in v for name in _LOCAL):
-        m["local_sectors"] = sum(v.get(name, 0.0) for name in _LOCAL)
-    read = _first(v, "dram__bytes_read.sum", "dram__bytes_op_read.sum")
-    write = _first(v, "dram__bytes_write.sum", "dram__bytes_op_write.sum")
-    if read is not None and write is not None:
-        m.update(dram_bytes=read + write, dram_read_bytes=read, dram_write_bytes=write)
-        if min_bytes is not None and min_bytes > 0:
-            m["traffic_ratio"] = round((read + write) / min_bytes, 2)
-    top, limiter = _top_stalls(v), _limiter(v)
-    full = r.get("Kernel Name") or ""
-    k: dict[str, Any] = {
-        "id": r.get("ID") or r.get("﻿ID"),
-        "name": full[:160],
-        "short_name": short_kernel_name(full),
-        "block_size": r.get("Block Size"),
-        "grid_size": r.get("Grid Size"),
-        "device": r.get("Device"),
-        "cc": r.get("CC"),
-    }
-    if "gpu__time_duration.sum" in v:  # ns in base units
-        k["duration_us"] = round(v["gpu__time_duration.sum"] / 1e3, 4)
-    if "smsp__cycles_elapsed.avg.per_second" in v:  # Hz: the SM clock this launch ran at
-        k["sm_frequency_mhz"] = round(v["smsp__cycles_elapsed.avg.per_second"] / 1e6)
+    _memory_counters(m, v, min_bytes)
+    if "gpu__time_duration.sum" in v:
+        k["duration_us"] = round(v["gpu__time_duration.sum"], 4)
+    if "smsp__cycles_elapsed.avg.per_second" in v:
+        k["sm_frequency_mhz"] = round(v["smsp__cycles_elapsed.avg.per_second"])
     _share_without_dram(m, k.get("duration_us"), min_bytes, measured_gbs)
-    k.update(metrics=m, top_stalls=top, occupancy_limiter=limiter)
-    if (hint := _bound_hint(m)) is not None:
+    # With a custom metric list, low DRAM traffic alone cannot rule out saturated caches.
+    has_memory = (
+        "memory_throughput_pct" in m or {"l1_throughput_pct", "l2_throughput_pct"} <= m.keys()
+    )
+    if (counters is None or has_memory) and (hint := _bound_hint(m)) is not None:
         k["bound_hint"] = hint
-    k["triage"] = _triage(m, top, limiter)
-    return k
+    if counters is not None:
+        top, limiter = _top_stalls(v), _limiter(v)
+        k.update(top_stalls=top, occupancy_limiter=limiter, triage=_triage(m, top, limiter))
 
 
 def ncu_raw_kernels(
     raw_csv: str, n: int, min_bytes: float | None = None, measured_gbs: float | None = None
 ) -> dict[str, Any]:
-    """Parse ncu's raw page (exact metric names, base units) into Compute Triage results.
+    """Parse ncu's raw page (metric names, units, launches) into Compute Triage results.
 
     min_bytes, when the profiled command was a hotkernel target, gives traffic_ratio =
     dram_bytes / min_bytes per launch and, with measured_gbs, memory_share() for a launch
     without DRAM metrics; both mean most when one call of the target is one kernel.
     """
-    text = Path(raw_csv).read_text()
+    text = Path(raw_csv).read_text(encoding="utf-8-sig")
     rows = _csv_table(text, "ID")
     if rows is None:
         return {
             "error": "could not find the ncu details ('Metric Name') or raw ('ID') CSV header",
             "head": text.splitlines()[:5],
         }
-    launches = [
-        _raw_launch(r, min_bytes, measured_gbs) for r in rows if r.get("ID", "") or r.get("﻿ID", "")
-    ]
+    units = rows[0] if rows and rows[0].get("ID") == "" else {}
+    launches = []
+    for r in rows:
+        if not (r.get("ID") or "").strip().isdigit():
+            continue
+        k = _launch(r)
+        counters = {
+            name: x
+            for name, cell in r.items()
+            if name and "__" in name and (x := _ncu_value(name, cell, units.get(name))) is not None
+        }
+        _populate_launch(k, counters, min_bytes, measured_gbs)
+        launches.append(k)
     return {
         "tool": "ncu",
         "source": raw_csv,
@@ -710,7 +791,9 @@ def top_kernels(summary_csv: str, n: int = 10, tool: str = "nsys") -> dict[str, 
     if tool == "nsys":
         return _top_kernels_nsys(p, n)
     if tool == "ncu":
-        if "Metric Name" in p.read_text():
+        with p.open(encoding="utf-8-sig") as f:
+            header = next((line for line in f if line.startswith(_NCU_HEADER)), "")
+        if "Metric Name" in header:
             return ncu_details_kernels(summary_csv, n)
         return ncu_raw_kernels(summary_csv, n)
     return {"error": f"unknown tool '{tool}', use 'nsys' or 'ncu'"}

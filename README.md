@@ -27,9 +27,10 @@ The last command combines the model with the [CPU search below](#search-cpu-sett
 
 `analyze`, `cpu-profile` and `cpu-verify` can save a chart during measurement with
 `--html PATH`. `cpu-search` writes `report.html` and `search.json` in its output directory.
-`explain` reads one saved result. `report` combines saved results in one file. Both read the
-original JSON from the three commands above or the search directory's `search.json`
-without rerunning the workloads. Use an unused `.html` path. The file embeds measurements,
+`explain` reads one saved result. `report` combines saved results in one file. Both accept
+the original JSON from the three commands above, the search directory's `search.json`
+and [Nsight profiles](#inspect-nsight-profiles-offline) without rerunning the workloads.
+Use an unused `.html` path. The file embeds measurements,
 commands and paths.
 
 For repeated GPU measurements, supply several JSON files to `report`. **Compare** aligns
@@ -56,9 +57,10 @@ codex mcp add --env HOTKERNEL_PYTHON="$HOTKERNEL_PYTHON" hotkernel -- "$PWD/.ven
 ```
 
 Clients supporting MCP prompts can request `bottleneck(kind, target)`. Pair `saved` with
-a JSON path, `cpu` with a trusted command, `search` with a reviewed plan or `model` with a
-PyTorch script. Paths are local to the server. Tools return JSON as both `structuredContent`
-and text. Look for `diagnosis` with the finding, scope, limitations and next measurement.
+a JSON path, `nsight` with a profiler file, `cpu` with a trusted command, `search` with a reviewed
+plan or `model` with a PyTorch script. Paths are local to the server. Read JSON from
+`structuredContent`. The text part of `inspect_nsight` contains a short explanation or a
+terminal chart. Look for `diagnosis` with the finding, scope, limitations and next measurement.
 Subscribe to progress for CPU searches, or call `explain_result` on the saved snapshot.
 For a visual report, call `report_results(results=["model.json", "results/energy/search.json"],
 output="results/review.html")`. Lead with the main finding and link to the local chart
@@ -70,6 +72,69 @@ and `UV_OFFLINE=1` for subprocesses. The Claude Code plugin starts the installed
 with uv. Set `UV_OFFLINE=1` before launching the client as well for an offline plugin start.
 Workload scripts and the MCP client still control their own network access. Use a local
 model for offline chat or the CLI without an agent.
+
+## Inspect Nsight profiles offline
+
+Start with the sample files in this checkout. No GPU or NVIDIA tools are needed to
+read these exports. Choose `--summary` for text, `--visual` for a terminal chart or
+`--json` for a script. Open the generated HTML locally.
+
+```sh
+source .venv/bin/activate
+hotkernel --offline explain tests/fixtures/nsys_cuda_gpu_kern_sum.csv --summary
+hotkernel --offline explain tests/fixtures/ncu_raw.csv --visual
+hotkernel --offline nsight tests/fixtures/ncu_raw.csv --view kernels --kernel transpose --order-by dram
+hotkernel --offline report tests/fixtures/nsys_cuda_gpu_kern_sum.csv tests/fixtures/ncu_raw.csv --output report.html
+```
+
+| Local input | What it contains |
+| --- | --- |
+| JSON saved from MCP `profile` or `top_kernels` | The rows returned by the tool. A Systems result uses the `timed` range when present. Save the original capture for events or rows omitted from the JSON. |
+| Nsight Systems CSV | `cuda_gpu_kern_sum` covers the capture. `nvtx_kern_sum` selects launches inside the `hotkernel:timed` range. |
+| Nsight Systems `.sqlite` | Recorded kernels, copies and memory fills by stream, with a selectable GPU and time window. |
+| Nsight Compute CSV | Per-launch metrics from the details page or the raw page in base units. Missing counters remain unknown. |
+| `.nsys-rep`, `.ncu-rep`, `.ncu-repz` | Hotkernel uses the corresponding local `nsys` or `ncu` executable to make a temporary export. |
+
+For your own files, use `--view summary` first. Request individual rows with `--view kernels`,
+filter by name with `--kernel TEXT` and page with `--offset 0 --limit 5`. Follow
+`next_offset` for the next page (1–100 rows). The diagnosis covers the selected window
+even when only a few rows are shown. Sort by `time`
+or, for Compute captures with the corresponding metrics, by `dram` (memory throughput),
+`traffic` (DRAM bytes) or `sm` (compute throughput).
+
+```sh
+hotkernel --offline nsight run.sqlite --view timeline --device 0 --start-us 100 --end-us 600
+hotkernel --offline nsight after.ncu-rep --baseline-file before.ncu-rep
+```
+
+Times start at the first event on the selected GPU. A window includes its start and
+excludes its end. Busy time counts overlapping streams once. Copy overlap counts the
+time a kernel and a copy ran together. A gap means no recorded kernel, copy or memory
+fill in that interval. Other work may still be running. Summed kernel durations can
+exceed elapsed time. The HTML chart displays up to 2,000 events. Totals cover the entire
+window. Use `inspect_nsight` for more events and narrow the window beyond the first 100,000.
+
+Select a kernel row to highlight its longest visible launch. Arrow keys move between
+events. Use + and − to zoom, then drag the slider to pan. In Compute reports, select
+a column to sort launches. Open **Agent brief** for the text summary and JSON download.
+
+Use `--baseline-file` in the summary view with the same profiler and range. Systems
+compares summed durations by kernel name. Compute compares median replay times for each
+kernel, grid and block combination. Check the GPU, inputs, launch counts and capture
+settings before interpreting the differences. Confirm any speedup with an unprofiled
+whole-model run.
+
+**For agents.** Request the MCP prompt `bottleneck(kind="nsight", target="run.sqlite")`
+or call `inspect_nsight(result_file="run.sqlite", view="timeline", device=0,
+start_us=100, end_us=600)`. The tool also accepts `kernel`, `order_by`, `offset`,
+`limit` and `baseline_file`. Use `report_results` with the original files for a local chart.
+
+**To collect a fresh trace**, run the MCP tool
+`profile(cmd=["python", "examples/profile_swiglu.py"], tool="nsys", capture_range=True)`
+on a GPU host with `nsys` and `HOTKERNEL_PYTHON` set up. The [example](examples/profile_swiglu.py)
+warms up five calls and captures ten. With `capture_range=True`, your script must call
+`cudaProfilerStart()` after warmup and `cudaProfilerStop()` after synchronization.
+Pass the returned `sqlite_file`, when available, to the timeline view.
 
 ## Compare Linux CPU programs
 
@@ -279,8 +344,9 @@ On a shared GPU, point `HOTKERNEL_LOCK` at a common lock file for all participat
 | `verify_cpu` | `cpu-verify` | Compare two commands and check every output. |
 | `search_cpu(plan_file, out_dir)` | `cpu-search` | Explore a trusted plan, confirm one configuration and save JSON and HTML. |
 | `report_cpu(results, output)` | `cpu-report` | Render one or more `search.json` paths as an offline HTML report. |
-| `explain_result(result_file)` | `explain` | Summarize a saved CPU or model result. |
-| `report_results(results, output)` | `report` | Combine CPU and model results in an offline HTML report. |
+| `explain_result(result_file)` | `explain` | Summarize a saved CPU, model or Nsight result. |
+| `report_results(results, output)` | `report` | Combine CPU, model and Nsight results in an offline HTML report. |
+| `inspect_nsight` | `nsight` | Inspect recorded launches, select a time window or compare matching kernel groups. |
 | `analyze_model` | `analyze` | Time a model, rank operations and compare variants. |
 | `profile_tensorrt` | `tensorrt` | Run `trtexec` or read saved timing and layer exports. |
 | `new_target` | `new` | Generate baseline, candidate and contract files. |

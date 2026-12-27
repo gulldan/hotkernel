@@ -1,6 +1,7 @@
 const kinds = __HOTKERNEL_KINDS__;
 const titles = runs.map((r, i) => {
   switch (kinds[i]) {
+    case "nsight": return r.tool === "nsys" ? "Nsight Systems" : "Nsight Compute";
     case "search": return searchTitle(r);
     case "model": return modelName(r);
     case "verify": return "Run comparison";
@@ -19,11 +20,13 @@ function show(index) {
   resizeChart = null;
   [...tabs.querySelectorAll("button")].forEach((btn, i) => btn.setAttribute("aria-pressed", i === index));
   picker.selectedIndex = index;
-  byId("host").textContent = r.device?.name || r.cpu?.model || (r.core != null ? "CPU " + r.core : "");
+  byId("host").textContent = kinds[index] === "nsight" ? nsFile(r.source) :
+    r.device?.name || r.cpu?.model || (r.core != null ? "CPU " + r.core : "");
   byId("active-title").textContent = uniqueTitles[index];
   document.title = uniqueTitles[index] + " | HotKernel";
   const dashboard = byId("dashboard");
   switch (kinds[index]) {
+    case "nsight": showNsight(r); break;
     case "model": showModel(r, index); break;
     case "search": showSearch(r); break;
     case "profile":
@@ -35,6 +38,7 @@ function show(index) {
 }
 if (runs.length > 1) {
   const icons = {
+    nsight: "M2 4h11v4H2zM9 11h13v4H9zM3 18h6v3H3z",
     model: "M2 12h5l3-9 4 18 3-9h5",
     search: "M4 5h16v14H4zM8 2v3m8-3v3M8 19v3m8-3v3M1 9h3m-3 6h3m16-6h3m-3 6h3M9 9h6v6H9z",
     verify: "M3 7h17l-4-4m5 14H4l4 4",
@@ -43,7 +47,7 @@ if (runs.length > 1) {
   picker.hidden = false;
   document.body.classList.add("multi");
   uniqueTitles.forEach((title, index) => {
-    const group = (i) => kinds[i] === "model" ? "GPU" : "CPU";
+    const group = (i) => ["model", "nsight"].includes(kinds[i]) ? "GPU" : "CPU";
     if (index === 0 || group(index) !== group(index-1)) {
       const label = document.createElement("div");
       label.textContent = group(index) + " measurements";

@@ -20,6 +20,7 @@ from hotkernel.explain import explain_result
 from hotkernel.hub.compare import compare_hub
 from hotkernel.models.analyze import analyze_model
 from hotkernel.models.summary import render_summary
+from hotkernel.profiling.insights import inspect_nsight
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.report import check_output, render_report, report_results
 from hotkernel.targets.scaffold import new_target
@@ -149,6 +150,23 @@ def _cpu_commands(
         tool_parser.add_argument("--timeout", type=int, default=60, help="Seconds per process.")
 
 
+def _nsight_command(
+    command: Callable[[str, Callable[..., dict[str, Any]], str], argparse.ArgumentParser],
+) -> None:
+    nsight = command("nsight", inspect_nsight, "Query Nsight profiles without running workloads.")
+    nsight.add_argument("result_file", help="CSV, SQLite, Nsight report or profile JSON.")
+    nsight.add_argument("--view", choices=("summary", "kernels", "timeline"), default="summary")
+    nsight.add_argument("--baseline-file", help="Compare with a profile from the same tool.")
+    nsight.add_argument("--kernel", default="", help="Name substring in kernels view.")
+    nsight.add_argument("--order-by", choices=("time", "dram", "traffic", "sm"), default="time")
+    nsight.add_argument("--offset", type=int, default=0)
+    nsight.add_argument("--limit", type=int, default=5, help="Rows per page (1 to 100).")
+    nsight.add_argument("--device", type=int, default=0)
+    nsight.add_argument("--start-us", type=float, help="From the first recorded device event.")
+    nsight.add_argument("--end-us", type=float, help="Exclusive end of the window.")
+    _output_options(nsight, lambda r: render_terminal(r) if "offset" in r else r["summary"])
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hotkernel", description="With no command, start the MCP server (stdio)."
@@ -171,19 +189,20 @@ def _parser() -> argparse.ArgumentParser:
 
     _cpu_commands(command)
     for report in (
-        command("report", report_results, "Create an offline HTML report from CPU or model JSON."),
+        command("report", report_results, "Create offline HTML from JSON or Nsight profiles."),
         command("cpu-report", report_cpu, "Compare CPU searches in a self-contained HTML file."),
     ):
-        report.add_argument("results", nargs="+", help="One or more saved JSON files.")
+        report.add_argument("results", nargs="+", help="One or more saved measurements.")
         report.add_argument("--output", required=True, help="Unused HTML path.")
         _output_options(report)
     explain = command(
         "explain", explain_result, "Explain saved results without rerunning any workload."
     )
     explain.add_argument(
-        "result_file", help="CPU search.json, cpu-profile, cpu-verify or analyze JSON."
+        "result_file", help="CPU or model JSON, Nsight CSV, SQLite or native report."
     )
     _output_options(explain, lambda result: result["summary"])
+    _nsight_command(command)
     hub = command("hub", compare_hub, "Compare pinned Hub kernels with a HotKernel target.")
     hub.add_argument("baseline")
     hub.add_argument("--operation", help="Defaults to the name of the baseline target.")

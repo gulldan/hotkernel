@@ -27,6 +27,24 @@ Linux CPU 工具无需 GPU。用 `cpu-info` 查看可用的逻辑处理器，用
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg"><img alt="hotkernel 的工作流程：分析模型，隔离一个热点算子，了解这块 GPU，然后观察、修改、验证、保留或回滚，最后把胜出的版本放回模型" src="docs/how-it-works.svg"></picture>
 
+## 离线查看 Nsight 报告
+
+前三条命令直接读取仓库中的样例文件，无需 GPU 或 NVIDIA 工具。最后一条命令中的 `run.sqlite` 请换成自己的 Nsight Systems 导出文件。
+
+```sh
+source .venv/bin/activate
+hotkernel --offline explain tests/fixtures/nsys_cuda_gpu_kern_sum.csv --summary
+hotkernel --offline nsight tests/fixtures/ncu_raw.csv --view kernels --kernel transpose --order-by dram
+hotkernel --offline report tests/fixtures/nsys_cuda_gpu_kern_sum.csv tests/fixtures/ncu_raw.csv --output report.html
+hotkernel --offline nsight run.sqlite --view timeline --device 0 --start-us 100 --end-us 600
+```
+
+支持 MCP 工具 `profile`、`top_kernels` 返回的原始 JSON，Nsight Compute 的 raw（基本单位）和 details CSV，Systems 的 `cuda_gpu_kern_sum` 和 `nvtx_kern_sum`（选取 `hotkernel:timed` 区间）CSV，以及 Systems 的 SQLite。读取 `.nsys-rep` 需要本机的 `nsys`，读取 `.ncu-rep` 和 `.ncu-repz` 需要 `ncu`。
+
+时间轴从所选 GPU 的首个事件开始，以微秒计。重叠时间表示 kernel 和拷贝同时运行的时长。空白区间表示没有记录到 kernel、拷贝或内存填充，GPU 仍可能在做其他工作。`--baseline-file before.sqlite` 可比较两次记录中匹配的 kernel 组。请核对输入和采集条件，再测量完整模型的耗时。
+
+MCP 支持 `bottleneck(kind="nsight", target="run.sqlite")` 和 `inspect_nsight(result_file="run.sqlite", view="timeline")`。在 GPU 主机上调用 `profile(cmd=["python", "examples/profile_swiglu.py"], tool="nsys", capture_range=True)` 可采集新数据。[示例](examples/profile_swiglu.py)在预热后调用 `cudaProfilerStart()`，同步后调用 `cudaProfilerStop()`。
+
 ## 工作流程
 
 1. **分析模型。** `analyze_model` 运行你的脚本，报告 p50/p95 延迟、峰值显存、CPU 和 GPU 热点、最耗时的 kernel 和算子、已剖析算子的计算下限、可以替换某个算子的 Hugging Face kernel，并为每个仅凭形状就能重建的热点算子给出现成的 `hotkernel new` 命令。`--try-compile` 额外对比 `torch.compile`。TensorRT 引擎用 `profile_tensorrt` 做同样的事。
@@ -84,8 +102,9 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 | `verify_cpu` | `hotkernel cpu-verify` | 比较两条命令的耗时并逐次核对完整输出 |
 | `search_cpu(plan_file, out_dir)` | `hotkernel cpu-search` | 自动筛选 CPU 参数，在独立输入上复核一个候选，保存 JSON 和 HTML |
 | `report_cpu(results, output)` | `hotkernel cpu-report` | 将一个或多个 `search.json` 整理为离线 HTML 报告 |
-| `explain_result(result_file)` | `hotkernel explain` | 解读已保存的 CPU 或模型测量结果 |
-| `report_results(results, output)` | `hotkernel report` | 将 CPU 和模型的 JSON 结果整理为离线 HTML 报告 |
+| `explain_result(result_file)` | `hotkernel explain` | 解读已保存的 CPU、模型或 Nsight 测量结果 |
+| `report_results(results, output)` | `hotkernel report` | 将 CPU、模型和 Nsight 结果整理为离线 HTML 报告 |
+| `inspect_nsight` | `hotkernel nsight` | 查找 kernel，查看时间轴或比较两次采集结果 |
 | `analyze_model` | `hotkernel analyze` | 测量完整模型调用，剖析 CPU 和 CUDA 活动，并将有效吞吐量与 GPU 峰值对比。为热点算子给出现成的 `new_target` 参数，对 `prepare_candidate()` 相对原模型给出裁决，可选文本摘要和 `torch.compile` 对比 |
 | `profile_tensorrt` | `hotkernel tensorrt` | 用 `trtexec` 测 TensorRT 引擎并按耗时排列各层，或重读已保存的导出文件 |
 | `compare_hub` | `hotkernel hub` | 针对你的基线，核对并计时固定版本的 Hugging Face `silu_and_mul` 和 `rmsnorm` kernel |

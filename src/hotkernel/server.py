@@ -3,8 +3,9 @@
 Tools (all return JSON-serialisable dicts; errors come back as {"error": ...} so the agent
 can read them instead of crashing):
 
-  explain_result inspect a saved CPU or model result without executing a workload
-  report_results turn saved CPU and model results into a local interactive HTML report
+  explain_result inspect a saved result without executing a workload
+  inspect_nsight query saved counters, timeline windows and matched profile differences
+  report_results turn saved results into a local interactive HTML report
   search_cpu    explore CPU settings, shortlist and recheck a finalist on held-out data
   report_cpu    render portable HTML from one or more CPU searches
   cpu_info      Linux CPU model, allowed logical CPUs, SMT siblings and ISA flags
@@ -57,6 +58,7 @@ from hotkernel.measurement.leaderboard import record
 from hotkernel.measurement.timing import bench, verify
 from hotkernel.models.analyze import analyze_model
 from hotkernel.profiling.disasm import disasm
+from hotkernel.profiling.insights import inspect_nsight
 from hotkernel.profiling.nsight import profile
 from hotkernel.profiling.reports import top_kernels
 from hotkernel.profiling.torch_profiler import torch_trace
@@ -75,7 +77,9 @@ _INSTRUCTIONS = (
     "For a trusted Linux command choose an allowed core with cpu_info, then profile_cpu. "
     "Use verify_cpu on identical nonempty output, first baseline against itself. For a "
     "reviewed parameter plan use search_cpu with a fresh directory. Only confirmed passes "
-    "all gates. For charts use report_results on saved CPU or model JSON, with a fresh "
+    "all gates. For Nsight use inspect_nsight on the saved file first. Request only the "
+    "relevant kernels or timeline window. Missing counters are unknown. "
+    "For charts use report_results on saved JSON or Nsight files, with a fresh "
     "local .html path. Link the report and explain the main finding in plain language. "
     "For PyTorch prepare_profile() use analyze_model. Add prepare_candidate() to check "
     "the effect on the entire model. For TensorRT use profile_tensorrt. "
@@ -87,6 +91,12 @@ _INSTRUCTIONS = (
     "Sample shares are not predicted speedups. Do not claim a gain after a failed check. "
 )
 _WORKFLOWS = {
+    "nsight": (
+        "Call inspect_nsight(result_file=target). Use view='kernels' for counters, "
+        "view='timeline' for recorded gaps or overlap. Follow next_offset only when needed. "
+        "Separate kernel replay metrics from end-to-end times. Do not infer GPU-wide idle "
+        "time from trace gaps. Use report_results for an offline interactive report."
+    ),
     "saved": (
         "Call explain_result(result_file=target). Never run the saved commands. "
         "If asked for charts, use report_results on the same file and link the local HTML."
@@ -110,9 +120,9 @@ _WORKFLOWS = {
 
 
 def bottleneck(kind: str, target: str) -> str:
-    """Investigate a saved JSON (saved), command (cpu), plan (search) or PyTorch script (model)."""
+    """Investigate a saved result, Nsight profile, CPU command, search plan or PyTorch model."""
     if kind not in _WORKFLOWS:
-        msg = "Choose saved, cpu, search or model."
+        msg = "Choose saved, nsight, cpu, search or model."
         raise ValueError(msg)
     return (
         f"{_WORKFLOWS[kind]} Answer in the user's language. Start with the measured result, "
@@ -124,6 +134,7 @@ def bottleneck(kind: str, target: str) -> str:
 
 _TOOLS = (
     explain_result,
+    inspect_nsight,
     report_results,
     cpu_info,
     search_cpu,
@@ -153,6 +164,7 @@ def _mcp_server(*, offline: bool) -> MCPServer:
     from mcp.server.mcpserver import MCPServer  # noqa: PLC0415 -- the CLI skips the MCP runtime
     from mcp.types import ToolAnnotations  # noqa: PLC0415 -- imported with the server
 
+    from hotkernel.mcp_nsight import query_profile  # noqa: PLC0415 -- needs MCP result types
     from hotkernel.mcp_search import run_search  # noqa: PLC0415 -- needs MCP Context
 
     mode = (
@@ -165,6 +177,9 @@ def _mcp_server(*, offline: bool) -> MCPServer:
     read_only = ToolAnnotations(read_only_hint=True, open_world_hint=False, idempotent_hint=True)
     for func in _TOOLS:
         if offline and func is compare_hub:
+            continue
+        if func is inspect_nsight:
+            server.tool(structured_output=True, annotations=read_only)(query_profile)
             continue
         if func is search_cpu:
             server.tool(name="search_cpu", description=search_cpu.__doc__, structured_output=True)(
