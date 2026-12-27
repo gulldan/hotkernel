@@ -24,14 +24,16 @@ function latencyStory(r) {
   }
   const slow = samples.filter((ms) => ms >= limit).length;
   if (mid > 0 && samples.length === n && slow) {
+    const peak = samples.reduce((a, b) => Math.max(a, b));
     return {
-      title: `${slow} of ${count(n)} calls hit 2× the median or more`,
-      text: `Median <b>${latencyMs(mid)}</b> · Peak <b>${latencyMs(samples.reduce((a, b) => Math.max(a,b)))}</b>`,
+      title: `<em class="spike">${slow} of ${count(n)}</em> calls ≥&nbsp;2×&nbsp;median`,
+      text: `Peak <b>${latencyMs(peak)}</b> at <b>call&nbsp;${samples.indexOf(peak) + 1}</b>`,
     };
   }
   return {
     title: `${name} median <em>${latencyMs(mid)}</em>`,
     text: `${count(n)} timed calls · P95 <b>${latencyMs(r.latency.p95_ms)}</b>`,
+    showsStats: true,
   };
 }
 
@@ -110,13 +112,13 @@ function drawRuns(root, peers, active, selected, choose) {
 }
 
 
-function latencyView(r, peers) {
+function latencyView(r, peers, story) {
   const t = r.latency;
   const plot = t.samples_ms?.length;
   return `<section class="timeline">
-    <div class="section-head"><div class="chart-title"><h2>Latency</h2>
+    <div class="section-head"><div class="chart-title"><h2>Latency</h2>${story.showsStats ? "" : `
       <span class="single-stat">Median <b>${latencyMs(t.p50_ms)}</b></span>
-      <span class="single-stat" title="95th percentile">P95 <b>${latencyMs(t.p95_ms)}</b></span></div>
+      <span class="single-stat" title="95th percentile">P95 <b>${latencyMs(t.p95_ms)}</b></span>`}</div>
       ${plot ? `<div class="switch" id="plot-mode">${peers.length > 1 ? "<button>Compare</button>" : ""}<button>Line</button><button>Bars</button></div>` : ""}
     </div>
     ${plot ? `<div id="latency-chart" tabindex="0" role="slider" aria-label="Latency by call"
@@ -315,9 +317,10 @@ function showModel(r, index) {
   const changes = peers.map(latencyStory).filter((s) => s.index != null);
   const compare = peers.length > 1 && changes.length > 0;
   const summary = compare ? `<em class="spike">${changes.length} of ${peers.length}</em> runs slowed at the end` : story.title;
-  const explanation = compare && story.index != null
-    ? `Run&nbsp;${peers.indexOf(r)+1} · Median latency rose <b>${fmt(story.ratio)}×</b> at <b>call&nbsp;${story.index+1}</b>`
-    : story.text;
+  const run = compare ? `Run&nbsp;${peers.indexOf(r)+1} · ` : "";
+  const explanation = run + (compare && story.index != null
+    ? `Median latency rose <b>${fmt(story.ratio)}×</b> at <b>call&nbsp;${story.index+1}</b>`
+    : story.text);
   profile.kernels.forEach((row, i) => {
     row.label = gpuLabels[index][i] || row.short_name || row.name;
   });
@@ -327,7 +330,7 @@ function showModel(r, index) {
     ["Peak memory", Number.isFinite(r.peak_allocated_mib) && fmt(r.peak_allocated_mib) + " MiB"],
   ].filter(([, value]) => value);
 
-  byId("dashboard").innerHTML = lead(summary, explanation) + latencyView(r, peers) +
+  byId("dashboard").innerHTML = lead(summary, explanation) + latencyView(r, peers, story) +
     modelTrial(r.candidate, "Candidate model") + modelTrial(r.compile, "torch.compile") +
     (!profile.kernels.length ? '<p>No CUDA events recorded. Check that the model runs on the GPU and CUPTI is available.</p>' : "") +
     (keys.length ? `<section class="breakdown">

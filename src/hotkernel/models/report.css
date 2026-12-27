@@ -121,7 +121,8 @@ button.gpu-row[aria-expanded=true] svg { transform: rotate(90deg) }
 }
 @container (max-width: 335px) {
   .timeline .section-head { gap: 7px }
-  .timeline .chart-title { width: 100% }
+  .timeline .chart-title { width: 100%; column-gap: 6px }
+  .timeline .chart-title b { margin-left: 0 }
   .timeline .switch { width: 100% }
   .timeline .switch button { flex: 1 }
 }
