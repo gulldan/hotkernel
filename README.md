@@ -59,7 +59,7 @@ codex mcp add --env HOTKERNEL_PYTHON="$HOTKERNEL_PYTHON" hotkernel -- "$PWD/.ven
 
 Clients supporting MCP prompts can request `bottleneck(kind, target)`. Pair `saved` with
 a JSON path, `nsight` with a profiler file, `cpu` with a trusted command, `search` with a reviewed
-plan or `model` with a PyTorch script. Paths are local to the server. Read JSON from
+plan, `model` with a PyTorch script or `optimize` with a precision search adapter. Paths are local to the server. Read JSON from
 `structuredContent`. The text part of `inspect_nsight` contains a short explanation or a
 terminal chart. Look for `diagnosis` with the finding, scope, limitations and next measurement.
 Subscribe to progress for CPU searches, or call `explain_result` on the saved snapshot.
@@ -73,6 +73,23 @@ and `UV_OFFLINE=1` for subprocesses. The Claude Code plugin starts the installed
 with uv. Set `UV_OFFLINE=1` before launching the client as well for an offline plugin start.
 Workload scripts and the MCP client still control their own network access. Use a local
 model for offline chat or the CLI without an agent.
+
+## Compare FP32, FP16, FP8 and INT8
+
+Call `optimize_model` from MCP with a trusted `prepare_optimization()` script. HotKernel
+profiles the original model, times candidates on matched batches and rechecks the fastest
+eligible implementation on a separate set. Use `max_loss=0` to reject any drop in average
+task scores. Add `min_agreement` to protect output stability, such as the order of search hits.
+
+```sh
+hotkernel --offline optimize examples/e5_search.py --min-agreement 0.95 \
+  --summary --save results/search.json --html results/search.html \
+  --args --model /models/multilingual-e5-base --pairs /data/pairs.json
+```
+
+Only `status="confirmed"` identifies a verified speedup. The [workload guide](docs/model-optimization.md)
+covers local E5 files, the API for your own model, how to interpret the score limits and how
+to use `suggest_optimizations` on the finalist's profile.
 
 ## Inspect Nsight profiles offline
 

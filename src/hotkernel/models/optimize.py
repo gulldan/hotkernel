@@ -1,0 +1,148 @@
+"""Select a model precision on development batches and verify it once on unseen inputs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from hotkernel.device import info
+from hotkernel.models.diagnosis import diagnose_model
+from hotkernel.profiling.torch_profiler import shorten_profile_names
+from hotkernel.runtime import interpreter, process
+
+_PRECISIONS = ("fp32", "fp16", "fp8", "int8")
+Result = dict[str, Any]
+
+
+def _trial_text(trial: Result) -> str:
+    label = trial["precision"].upper()
+    if not trial.get("timing"):
+        return f"{label}  {trial['status']}  {trial.get('reason', '')}"
+    timing = trial["timing"]
+    before, after = (timing[side]["mean_ms"] for side in ("baseline", "candidate"))
+    metrics = ", ".join(
+        f"{name} {row['baseline']:.2%} → {row['candidate']:.2%}"
+        for name, row in trial["quality"]["metrics"].items()
+    )
+    for name, score in trial["quality"].get("agreement", {}).items():
+        metrics += f", {name} {score:.2%}"
+    reason = f"  {trial['reason']}" if trial.get("reason") else ""
+    return f"{label}  {trial['status']}  {before:.3f} → {after:.3f} ms  {metrics}{reason}"
+
+
+def _summarize(result: Result) -> None:
+    diagnosis = diagnose_model(result)
+    winner = result["selected"]
+    held = result["holdout"]
+    headline = "Keep the FP32 baseline"
+    scope = "No development candidate passed both checks"
+    if held and held.get("timing"):
+        timing = held["timing"]
+        count = held["quality"]["samples"]
+        scope = f"{timing['pairs']} paired batches · {count:,} held-out samples"
+        if winner:
+            ratio = f"{timing['speedup']:.2f}\N{MULTIPLICATION SIGN}"
+            headline = f"{winner.upper()} sped up held-out inference by {ratio}"
+    elif held:
+        scope = "The held-out run failed"
+    evidence = [diagnosis["headline"], *diagnosis["evidence"]]
+    result["diagnosis"] = {
+        "headline": headline,
+        "scope": scope,
+        "evidence": evidence,
+        "hotspot": diagnosis["hotspot"],
+        "limitations": diagnosis["limitations"],
+        "pipeline": diagnosis.get("pipeline", []),
+    }
+    lines = [headline, scope, evidence[0]]
+    if result.get("workload"):
+        lines.insert(1, result["workload"])
+    if result.get("reason"):
+        lines.append(result["reason"])
+    if held:
+        lines.append("Holdout  " + _trial_text(held))
+        if winner:
+            low, high = held["timing"]["speedup_ci95"]
+            lines.append(f"95% paired interval  {low:.2f} to {high:.2f}\N{MULTIPLICATION SIGN}")
+            lines.append("Backend  " + held["backend"])
+    if held and held.get("profile"):
+        shorten_profile_names(held["profile"])
+        remaining = diagnose_model({"profile": held["profile"], "gpu_state": result["gpu_state"]})
+        result["diagnosis"]["finalist"] = remaining
+        lines.append(f"Finalist profile  {remaining['headline']}")
+    if held and "profile_error" in held:
+        lines.append(f"Finalist profile unavailable  {held['profile_error']}")
+    lines.extend(["Development", *map(_trial_text, result["trials"])])
+    lines.extend(diagnosis["limitations"])
+    result["summary"] = "\n".join(lines)
+
+
+def _check_save(output: Path) -> str | None:
+    try:
+        if output.suffix.lower() != ".json" or output.exists() or output.is_symlink():
+            return "Choose an unused .json output path."
+        output.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return f"Cannot prepare {output}: {exc}"
+    return None
+
+
+def optimize_model(  # noqa: PLR0913 -- public MCP fields
+    script: str,
+    *,
+    precisions: list[str] | None = None,
+    max_loss: float = 0.0,
+    min_agreement: float = 0.0,
+    save: str | None = None,
+    args: list[str] | None = None,
+    cwd: str | None = None,
+    timeout: int = process.DEFAULT_TIMEOUT,
+) -> Result:
+    """Profile, measure and quality-check a trusted local prepare_optimization() workload.
+
+    The workload supplies a fixed FP32 reference, named implementations, disjoint development
+    and held-out batches and per-sample metrics in [0, 1] (higher is better). See
+    examples/e5_search.py. Try fp32, fp16, fp8 and int8 by default. max_loss is the allowed
+    absolute drop per metric (0.001 = 0.1 percentage points). Prefer zero. Only one finalist
+    sees the holdout. min_agreement sets an additional floor for every agreement metric, e.g.
+    0.95 for ranked-list stability. Use save with an unused .json path for report_results.
+    Only status=confirmed supports a speedup claim. This tool never deploys a candidate.
+    """
+    modes = list(_PRECISIONS) if precisions is None else precisions
+    if not modes or any(p not in _PRECISIONS for p in modes) or len(modes) != len(set(modes)):
+        return {"error": "Use distinct precisions from fp32, fp16, fp8 and int8."}
+    if not 0 <= max_loss <= 1 or not 0 <= min_agreement <= 1 or timeout <= 0:
+        return {"error": "Use max_loss and min_agreement in [0, 1] and a positive timeout."}
+    output = Path(save) if save is not None else None
+    if output is not None and (error := _check_save(output)) is not None:
+        return {"error": error}
+    settings = {"precisions": modes, "max_loss": max_loss, "min_agreement": min_agreement}
+    with process.gpu_lock():
+        before = info.gpu_readings()
+        report = interpreter.run_torch_worker(
+            "optimize",
+            script,
+            8,
+            args=[json.dumps(settings), *(args or [])],
+            cwd=cwd,
+            timeout=timeout,
+        )
+        if "error" in report:
+            return report
+        after = info.gpu_readings()
+    uuid = report["device"].get("uuid")
+    state = info.gpu_state(before, after, {"gpu_uuid": uuid}) if uuid else None
+    if state is not None:
+        state["other_process_count"] = len(state.pop("other_processes"))
+    report.update(settings, kind="optimization", gpu_state=state)
+    shorten_profile_names(report["profile"])
+    _summarize(report)
+    if output is not None:
+        try:
+            payload = json.dumps(report, indent=2, allow_nan=False)
+            with output.open("x", encoding="utf-8") as file:
+                file.write(payload + "\n")
+        except (OSError, TypeError, ValueError) as exc:
+            return {**report, "error": f"Cannot save {output}: {exc}"}
+    return report

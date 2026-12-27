@@ -70,7 +70,7 @@ def run_torch_worker(  # noqa: PLR0913 -- forwards the tool's arguments
 ) -> dict[str, Any]:
     """Run torch_runner.py in the user's interpreter and return the report it prints.
 
-    mode is full or warm (torch_trace), analyze (analyze_model) or calibrate (calibrate).
+    mode is full or warm (torch_trace), analyze, optimize or calibrate (calibrate).
     """
     py = python_or_error()
     if isinstance(py, dict):
@@ -89,9 +89,11 @@ def run_torch_worker(  # noqa: PLR0913 -- forwards the tool's arguments
     if "error" in run:
         return run
     if run["returncode"] != 0:
-        label = {"analyze": "model analysis failed", "calibrate": "calibration failed"}.get(
-            mode, "script failed under torch.profiler"
-        )
+        label = {
+            "optimize": "model optimization failed",
+            "analyze": "model analysis failed",
+            "calibrate": "calibration failed",
+        }.get(mode, "script failed under torch.profiler")
         detail = {**run, "stdout": run["stdout"][-2000:], "stderr": run["stderr"][-4000:]}
         return {"error": label, "detail": detail}
     marker = "HOTKERNEL_JSON "

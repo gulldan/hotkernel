@@ -501,6 +501,49 @@ def _compare(  # noqa: PLR0913, PLR0917 -- the two workloads, the check and the 
         return {**trial, "error": f"{type(error).__name__}: {error}"[:1500]}
 
 
+def _device_metadata(device: int) -> dict[str, Any]:
+    properties = torch.cuda.get_device_properties(device)
+    return {
+        "device": {
+            "name": properties.name,
+            "index": device,
+            "memory_mib": properties.total_memory // 2**20,
+            "capability": [properties.major, properties.minor],
+            "sm": f"sm_{properties.major}{properties.minor}",
+            "uuid": f"GPU-{properties.uuid}",
+        },
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+    }
+
+
+def _optimize(script: str, top: int, settings: dict[str, Any]) -> dict[str, Any]:
+    with torch.inference_mode():
+        scope = runpy.run_path(script)
+        prepare = scope.get("prepare_optimization")
+        if not callable(prepare):
+            msg = "Define prepare_optimization() with splits, prepare() and score()"
+            raise TypeError(msg)
+        task = prepare()
+        device = torch.cuda.current_device()
+        search = runpy.run_path(str(Path(__file__).with_name("precision_search.py")))
+
+        def trace(call: Callable[[], object]) -> dict[str, Any]:
+            return _collect_trace(call, top, steps=3, model=True)
+
+        report = search["run_search"](
+            task,
+            **settings,
+            synchronize=torch.cuda.synchronize,
+            profile=trace,
+            trace_finalist=trace,
+        )
+        label = getattr(task, "label", None)
+        if isinstance(label, str) and label.strip():
+            report["workload"] = label.strip()[:80]
+        return {**_device_metadata(device), **report}
+
+
 def _analyze(script: str, top: int, n: int, *, try_compile: bool) -> dict[str, Any]:
     with torch.inference_mode():
         if not torch.cuda.is_available():
@@ -512,7 +555,6 @@ def _analyze(script: str, top: int, n: int, *, try_compile: bool) -> dict[str, A
         torch.cuda.synchronize()
         setup_s = round(time.perf_counter() - start, 4)
         device = torch.cuda.current_device()
-        properties = torch.cuda.get_device_properties(device)
         _warm(call)
         torch.cuda.reset_peak_memory_stats(device)
         timing = [_elapsed_ms(call) for _ in range(n)]
@@ -520,16 +562,7 @@ def _analyze(script: str, top: int, n: int, *, try_compile: bool) -> dict[str, A
         start = time.perf_counter()
         trace = _collect_trace(call, top, steps=3, model=True)
         report = {
-            "device": {
-                "name": properties.name,
-                "index": device,
-                "memory_mib": properties.total_memory // 2**20,
-                "capability": [properties.major, properties.minor],
-                "sm": f"sm_{properties.major}{properties.minor}",
-                "uuid": f"GPU-{properties.uuid}",
-            },
-            "torch": torch.__version__,
-            "cuda": torch.version.cuda,
+            **_device_metadata(device),
             "setup_s": setup_s,
             "samples_ms": timing,
             "peak_allocated_mib": peak,
@@ -761,10 +794,15 @@ def _calibrate(contract: str) -> dict[str, Any]:
 if __name__ == "__main__":
     mode, script, top, samples, compile_flag, *workload_args = sys.argv[1:]
     script = str(Path(script).resolve())
+    settings = {}
+    if mode == "optimize":
+        settings = json.loads(workload_args.pop(0))
     sys.path.insert(0, str(Path(script).parent))
     sys.argv = [script, *workload_args]
     if mode == "analyze":
         result = _analyze(script, int(top), int(samples), try_compile=compile_flag == "1")
+    elif mode == "optimize":
+        result = _optimize(script, int(top), settings)
     elif mode == "calibrate":
         result = _calibrate(script)
     else:

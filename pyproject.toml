@@ -87,8 +87,8 @@ extra-paths = ["examples"]
 all = "error"
 
 [tool.ty.analysis]
-# Not dev dependencies: torch, Triton and kernels live in the user's GPU interpreter.
-allowed-unresolved-imports = ["torch", "torch.**", "triton", "triton.**", "kernels"]
+# Not dev dependencies: torch, Triton, transformers and kernels live in the user's GPU interpreter.
+allowed-unresolved-imports = ["torch", "torch.**", "triton", "triton.**", "kernels", "transformers"]
 
 [tool.ty.terminal]
 error-on-warning = true

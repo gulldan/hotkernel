@@ -19,10 +19,12 @@ from hotkernel.device.calibration import calibrate
 from hotkernel.explain import explain_result
 from hotkernel.hub.compare import compare_hub
 from hotkernel.models.analyze import analyze_model
+from hotkernel.models.optimize import optimize_model
 from hotkernel.models.summary import render_summary
 from hotkernel.profiling.insights import Order, View, inspect_nsight
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.report import check_output, render_report, report_results
+from hotkernel.runtime.process import DEFAULT_TIMEOUT
 from hotkernel.suggestions import Variant, suggest_optimizations
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
@@ -177,6 +179,47 @@ def _window_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--end-us", type=float, help="Exclusive end of the window.")
 
 
+def _model_commands(
+    command: Callable[[str, Callable[..., dict[str, Any]], str], argparse.ArgumentParser],
+) -> None:
+    analyze = command("analyze", analyze_model, "Measure and profile a warmed PyTorch model.")
+    analyze.add_argument("script", help="Python file exporting prepare_profile().")
+    analyze.add_argument("-n", type=int, default=20, help="Number of measured calls.")
+    analyze.add_argument("--top", type=int, default=10, help="Rows per profile table.")
+    analyze.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
+    _output_options(analyze, render_summary)
+    _html_option(analyze)
+    parser = command(
+        "optimize", optimize_model, "Compare precisions and validate on held-out data."
+    )
+    parser.add_argument("script", help="Trusted Python file exporting prepare_optimization().")
+    parser.add_argument(
+        "--precisions", nargs="+", metavar="NAME", help="Formats to test, e.g. fp32 fp16 fp8 int8."
+    )
+    parser.add_argument(
+        "--max-loss",
+        type=float,
+        default=0.0,
+        help="Allowed drop per metric, 0 to 1 (default 0). For one percentage point, pass 0.01.",
+    )
+    parser.add_argument(
+        "--min-agreement",
+        type=float,
+        default=0.0,
+        help="Minimum FP32 agreement on both sets, 0 (off) to 1.",
+    )
+    parser.add_argument("--cwd", help="Working directory for the model script.")
+    parser.add_argument(
+        "--timeout", type=int, default=DEFAULT_TIMEOUT, help="Worker timeout in seconds."
+    )
+    parser.add_argument("--save", metavar="PATH", help="Save the result to a fresh .json file.")
+    _output_options(parser, lambda result: result["summary"])
+    _html_option(parser)
+    parser.add_argument(
+        "--args", nargs=argparse.REMAINDER, help="Pass all remaining arguments to the model script."
+    )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hotkernel", description="With no command, start the MCP server (stdio)."
@@ -234,13 +277,7 @@ def _parser() -> argparse.ArgumentParser:
     hub.add_argument("--operation", help="Defaults to the name of the baseline target.")
     hub.add_argument("-n", type=int, default=5, help="Number of measured pairs per candidate.")
     hub.add_argument("--warmup", type=int, default=1, help="Warmup pairs per candidate.")
-    analyze = command("analyze", analyze_model, "Measure and profile a warmed PyTorch model.")
-    analyze.add_argument("script", help="Python file exporting prepare_profile().")
-    analyze.add_argument("-n", type=int, default=20, help="Number of measured calls.")
-    analyze.add_argument("--top", type=int, default=10, help="Rows per profile table.")
-    analyze.add_argument("--try-compile", action="store_true", help="Benchmark torch.compile.")
-    _output_options(analyze, render_summary)
-    _html_option(analyze)
+    _model_commands(command)
     trt = command("tensorrt", profile_tensorrt, "Profile an engine or read trtexec exports.")
     trt.add_argument("engine", nargs="?", default="")
     trt.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")
@@ -292,6 +329,8 @@ def main() -> None:
     result = _run(tool, options)
     if summary and ("error" not in result or "diagnosis" in result):
         output = summary(result)
+        if (error := result.get("error")) and error not in output:
+            output += f"\n! Error  {error}"
     elif summary:
         output = result["error"]
     elif visual or (visual is None and tty):

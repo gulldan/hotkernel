@@ -13,6 +13,7 @@ from hotkernel.models.diagnosis import diagnose_model
 from hotkernel.profiling import insights
 from hotkernel.profiling.benchmark import summarize_graph
 from hotkernel.profiling.labels import kernel_label
+from hotkernel.report.optimization import validate_optimization
 from hotkernel.results import (
     FULL_WINDOW,
     INPUT_ERRORS,
@@ -46,7 +47,10 @@ def _model(data: Result) -> bool:
     )
 
 
-def _kind(data: Result) -> str:
+def _kind(data: Result) -> str:  # noqa: PLR0911 -- one branch per supported measurement
+    if data.get("kind") == "optimization":
+        validate_optimization(data)
+        return "optimization"
     if data.get("benchmark") == "cuda_graph":
         return "benchmark"
     if data.get("tool") in ("nsys", "ncu"):
@@ -69,7 +73,7 @@ def _kind(data: Result) -> str:
         and ("verdict" in data or "error" in data)
     ):
         return "verify"
-    msg = "Expected a CPU search.json, cpu-profile, cpu-verify or analyze JSON result."
+    msg = "Expected a HotKernel CPU, model, optimization, CUDA Graph or Nsight result."
     raise ValueError(msg)
 
 
@@ -116,6 +120,9 @@ def _model_view(run: Result) -> Result:
 def _page(runs: list[Result], kinds: list[str]) -> str:
     styles = [_ASSETS / "report.css"]
     scripts = [_ASSETS / "format.js"]
+    if "optimization" in kinds:
+        scripts.append(_ASSETS / "optimization.js")
+        styles.append(_ASSETS / "optimization.css")
     if "benchmark" in kinds:
         scripts.append(_ASSETS / "benchmark.js")
         styles.append(_ASSETS / "benchmark.css")
@@ -249,7 +256,7 @@ def report_results(  # noqa: PLR0913 -- keyword arguments are exposed as individ
 ) -> Result:
     """Turn saved results into an offline interactive HTML report without running workloads.
 
-    Supply CPU, model, CUDA Graph comparison or profile JSON, Nsight CSV or SQLite exports,
+    Supply CPU, model, optimize_model, CUDA Graph or profile JSON, Nsight CSV or SQLite exports,
     or native reports via local nsys/ncu, in tab order. Use device and time bounds
     only for Systems SQLite or .nsys-rep files. Times start at the device's first
     event. Set include_source=True to read sampled instructions in native Compute

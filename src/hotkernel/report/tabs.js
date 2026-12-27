@@ -1,6 +1,11 @@
 const kinds = __HOTKERNEL_KINDS__;
 const titles = runs.map((r, i) => {
   switch (kinds[i]) {
+    case "optimization":
+      if (r.precisions?.length === 1 && typeof r.precisions[0] === "string")
+        return r.precisions[0].toUpperCase() + " only";
+      if (r.min_agreement === 1) return "Exact agreement";
+      return typeof r.workload === "string" && r.workload ? r.workload : "Model optimization";
     case "benchmark":
       return "Graph replay";
     case "nsight":
@@ -29,7 +34,7 @@ const uniqueTitles = titles.map((title, index) => {
     }
   }
   const n = titles.slice(0, index + 1).filter((t) => t === title).length;
-  return title + " · Run " + n;
+  return (kinds[index] === "optimization" ? "Optimization" : title) + " · Run " + n;
 });
 const tabs = byId("tabs"),
   picker = byId("picker");
@@ -49,6 +54,9 @@ function show(index) {
   document.title = uniqueTitles[index] + " | HotKernel";
   const dashboard = byId("dashboard");
   switch (kinds[index]) {
+    case "optimization":
+      showOptimization(r);
+      break;
     case "benchmark":
       showBenchmark(r);
       break;
@@ -70,6 +78,7 @@ function show(index) {
 }
 if (runs.length > 1) {
   const icons = {
+    optimization: "M3 6h18M3 12h12M3 18h7M15 17l2 2 5-6",
     benchmark: "M4 5h15v14H4zM8 15v-4m4 4V8m4 7v-2",
     nsight: "M2 4h11v4H2zM9 11h13v4H9zM3 18h6v3H3z",
     model: "M2 12h5l3-9 4 18 3-9h5",
@@ -80,7 +89,8 @@ if (runs.length > 1) {
   picker.hidden = false;
   document.body.classList.add("multi");
   uniqueTitles.forEach((title, index) => {
-    const group = (i) => (["model", "nsight", "benchmark"].includes(kinds[i]) ? "GPU" : "CPU");
+    const group = (i) =>
+      ["model", "optimization", "nsight", "benchmark"].includes(kinds[i]) ? "GPU" : "CPU";
     if (index === 0 || group(index) !== group(index - 1)) {
       const label = document.createElement("div");
       label.textContent = group(index) + " measurements";
@@ -97,7 +107,10 @@ if (runs.length > 1) {
     tabs.append(button);
     picker.add(new Option(button.textContent, index));
   });
-  picker.onchange = () => show(picker.selectedIndex);
+  picker.onchange = () => {
+    show(picker.selectedIndex);
+    window.scrollTo(0, 0);
+  };
 }
 window.addEventListener("resize", () => resizeChart?.());
 window.addEventListener("beforeprint", () => resizeChart?.());

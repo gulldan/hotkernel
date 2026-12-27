@@ -28,6 +28,13 @@ Linux CPU 工具无需 GPU。用 `cpu-info` 查看可用的逻辑处理器，用
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg"><img alt="hotkernel 的工作流程：分析模型，隔离一个热点算子，了解这块 GPU，然后观察、修改、验证、保留或回滚，最后把胜出的版本放回模型" src="docs/how-it-works.svg"></picture>
 
+## 对比 FP32、FP16、FP8 和 INT8
+
+通过 MCP 调用 `optimize_model`，传入提供 `prepare_optimization()` 的可信脚本。工具分析基准模型，
+在相同批次上筛选候选实现，然后用独立的留出数据验证一个候选。`max_loss=0` 要求每项平均分均不下降。
+可另设 `min_agreement` 限制搜索结果顺序的变化。只有 `status="confirmed"` 才表示加速通过验证。
+详见 [E5 示例与自定义模型接口](docs/model-optimization.md)。
+
 ## 离线查看 Nsight 报告
 
 前三条命令直接读取仓库中的样例文件，无需 GPU 或 NVIDIA 工具。最后一条命令中的 `run.sqlite` 请换成自己的 Nsight Systems 导出文件。

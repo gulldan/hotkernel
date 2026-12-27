@@ -537,7 +537,11 @@ def _nsight(data: Result) -> list[str]:
 def render_terminal(result: Result, *, color: bool = False) -> str:
     """Render a compact local report, allowing only our own terminal escapes."""
     lines = []
-    if "actions" in result or result.get("benchmark") == "cuda_graph":
+    if (
+        "actions" in result
+        or result.get("benchmark") == "cuda_graph"
+        or result.get("kind") == "optimization"
+    ):
         lines = [
             part
             for row in result["summary"].splitlines()
