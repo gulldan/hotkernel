@@ -13,6 +13,10 @@ _SM = "sm__throughput.avg.pct_of_peak_sustained_elapsed"
 _TENSOR = "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed"
 _DURATION = "gpu__time_duration.sum"
 _DETAILS = "ID,Process ID,Kernel Name,Metric Name,Metric Unit,Metric Value\n"
+_ADVICE = (
+    _DETAILS.rstrip() + ",Rule Name,Rule Type,Rule Description,Estimated Speedup Type,"
+    "Estimated Speedup\n"
+)
 
 
 def test_custom_metrics_long_csv(tmp_path: Path) -> None:
@@ -192,6 +196,54 @@ def test_auto_details_multiline_rule(tmp_path: Path) -> None:
     (kernel,) = top_kernels(str(path), tool="auto")["kernels"]
     assert kernel["duration_us"] == 9
     assert kernel["hints"][0]["text"] == "line one\nline two"
+
+
+def test_compute_compact_metrics_and_full_advice(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.csv"
+    path.write_text(
+        _ADVICE
+        + "0,8,gemm,Duration,us,191.23,\n"
+        + "0,8,gemm,Compute (SM) Throughput,%,66.35,\n"
+        + "0,8,gemm,Waves Per SM,,2.16,\n"
+        + "0,8,gemm,Dynamic Shared Memory Per Block,byte/block,0,\n"
+        + '0,8,gemm,,,,SOLBottleneck,OPT,"short grid, uneven waves",Local,4.2\n'
+        + "1,8,gemm,Duration,ns,62784,,,,,\n"
+    )
+    first, second = top_kernels(str(path), tool="auto")["kernels"]
+    assert first["duration_us"] == 191.23
+    assert first["metrics"]["sm_throughput_pct"] == 66.35
+    assert first["metrics"]["waves_per_sm"] == 2.16
+    assert first["metrics"]["dynamic_smem_per_block"] == 0
+    (hint,) = first["hints"]
+    assert hint["text"] == "short grid, uneven waves"
+    assert hint["estimated_speedup_pct"] == 4.2
+    assert second["duration_us"] == 62.784
+    assert "hints" not in second
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "0,8,gemm,Duration,us,123.4",
+        "0,8,gemm,Duration,us,,",
+        "0,8,gemm,,us,123.4,",
+        "0,8,gemm,,,,SOLBottleneck",
+        "0,8,gemm,Duration,us,123.4,SOLBottleneck",
+        "0,8,gemm,Duration,us,123.4,,",
+    ],
+)
+def test_compact_compute_rejects_partial_records(tmp_path: Path, row: str) -> None:
+    path = tmp_path / "partial.csv"
+    path.write_text(_ADVICE + "1,8,gemm,Duration,us,42,\n" + row + "\n")
+    result = top_kernels(str(path), n=1, tool="ncu")
+    assert "CSV record 2" in result["error"]
+    assert "kernels" not in result
+
+
+def test_compact_metric_requires_exact_advice_columns(tmp_path: Path) -> None:
+    path = tmp_path / "unrelated.csv"
+    path.write_text(_ADVICE.replace("Estimated Speedup Type", "Other") + "0,8,k,Duration,us,6,\n")
+    assert "CSV record" in top_kernels(str(path), tool="ncu")["error"]
 
 
 @pytest.mark.parametrize(

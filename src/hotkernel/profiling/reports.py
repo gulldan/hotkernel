@@ -50,10 +50,23 @@ def _header(reader: Iterator[list[str]]) -> tuple[str, list[str]]:
     raise ValueError(msg)
 
 
+_ADVICE_COLUMNS = [
+    "Metric Name",
+    "Metric Unit",
+    "Metric Value",
+    "Rule Name",
+    "Rule Type",
+    "Rule Description",
+    "Estimated Speedup Type",
+    "Estimated Speedup",
+]
+
+
 def _records(reader: Iterator[list[str]], fields: list[str], *, compute: bool) -> Iterator[_Row]:
     if len(set(fields)) != len(fields):
         msg = "Duplicate column in Nsight CSV header."
         raise ValueError(msg)
+    has_rules = compute and fields[-len(_ADVICE_COLUMNS) :] == _ADVICE_COLUMNS
     for number, record in enumerate(reader, 1):
         if not record:
             if compute:
@@ -61,6 +74,15 @@ def _records(reader: Iterator[list[str]], fields: list[str], *, compute: bool) -
             break  # nsys stats separates tables with a blank line
         if record[0].startswith("==") or record == fields:
             continue
+        # Nsight Compute 2026.4 ends metric rows at an empty Rule Name.
+        if (
+            has_rules
+            and len(record) == len(fields) - 4
+            and record[-4].strip()
+            and record[-2].strip()
+            and not record[-1]
+        ):
+            record.extend([""] * 4)
         if len(record) != len(fields):
             msg = f"CSV record {number} has {len(record)} fields, expected {len(fields)}."
             raise ValueError(msg)
