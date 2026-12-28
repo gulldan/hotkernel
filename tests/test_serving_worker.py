@@ -1,0 +1,172 @@
+"""Exercise both serving protocols with local, token-only async streams."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from unittest.mock import Mock
+
+import pytest
+
+from hotkernel.workers import serving
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+
+    from hotkernel.workers.serving import Record
+
+_PROMPT = {"id": "p", "prompt": [1, 2, 3], "limit": 6}
+
+
+def test_replay_refills_open_slots_and_reverses_order() -> None:
+    workload = {"warm": [{"id": "w"}], "queries": [{"id": s} for s in "abc"]}
+    plan = {"concurrency": 2, "repeats": 2, "timeout_s": 1}
+    seen: list[str] = []
+    serial: set[str] = set()
+    started = asyncio.Event()
+
+    async def query(item: Record, rid: str) -> Record:
+        serial.add(rid)
+        seen.append(item["id"])
+        if item["id"] == "a":
+            await started.wait()
+        if item["id"] == "c":
+            started.set()
+        return {"id": item["id"]}
+
+    runs = asyncio.run(serving._replay(plan, workload, query))
+    assert "".join(seen) == "wwwabcwwcba"
+    assert len(serial) == len(seen)
+    assert [s["id"] for s in runs[0]["samples"]] == ["b", "c", "a"]
+    assert [s["id"] for s in runs[1]["samples"]] == ["c", "b", "a"]
+    assert all(r["wall"] > 0 for r in runs)
+
+
+def test_timeout_closes_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def stall(_q: Record, _rid: str) -> Record:
+        await asyncio.Event().wait()
+        return {}
+
+    runtime = Mock()
+    mock = Mock(return_value=(runtime, stall))
+    monkeypatch.setattr(serving, "_vllm", mock)
+    monkeypatch.setitem(sys.modules, "torch", Mock())
+    path = tmp_path / "workload.json"
+    plan = {
+        "workload": str(path),
+        "engine": "vllm",
+        "model": "/local",
+        "settings": {},
+        "concurrency": 1,
+        "repeats": 2,
+        "timeout_s": 0.001,
+    }
+    data = {"warm": [_PROMPT | {"id": "w"}], "queries": [_PROMPT], "eos": 7}
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="distinct"):
+        serving._run(plan)
+    mock.assert_not_called()
+    data["warm"] = [{"id": "w", "prompt": [5]}]
+    path.write_text(json.dumps(data))
+    with pytest.raises(TimeoutError):
+        serving._run(plan)
+    runtime.shutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("ids", "reason"),
+    [
+        ([], "stop"),
+        ([7, 1], "length"),
+        ([3, 8, 7], "stop"),
+        ([3], "stop"),
+        ([3], "length"),
+        ([3, 7], "abort"),
+    ],
+)
+def test_incomplete_generation_rejected(ids: list[int], reason: str) -> None:
+    with pytest.raises(ValueError, match=r"tokens|token count"):
+        serving._validate_stop(ids, reason, 2, 7)
+
+
+def test_vllm_uses_stream_timing_and_verifies_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    args, runtime = Mock(), Mock()
+    factory = Mock()
+    factory.from_engine_args.return_value = runtime
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(SamplingParams=dict))
+    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", SimpleNamespace(AsyncEngineArgs=args))
+    monkeypatch.setitem(sys.modules, "vllm.v1.engine.async_llm", SimpleNamespace(AsyncLLM=factory))
+    clock = iter([10.0, 10.5, 11.0] * 2)
+    monkeypatch.setattr(serving, "perf_counter", lambda: next(clock))
+    final = SimpleNamespace(
+        finished=True,
+        prompt_token_ids=[1, 2, 3],
+        request_id="hk1",
+        outputs=[SimpleNamespace(token_ids=(9, 7), finish_reason="stop")],
+    )
+
+    async def generate(prompt: Record, params: Record, rid: str) -> AsyncIterator[SimpleNamespace]:
+        assert rid == final.request_id
+        assert prompt["prompt_token_ids"] == _PROMPT["prompt"]
+        assert params["stop_token_ids"] == [7]
+        assert params["max_tokens"] == _PROMPT["limit"]
+        assert not params["detokenize"]
+        assert not params["ignore_eos"]
+        yield SimpleNamespace(outputs=[])
+        yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=(9,))])
+        yield final
+
+    runtime.generate = generate
+    _, query = serving._vllm("/local", 7, {"max_num_seqs": 16})
+    assert args.call_args.kwargs["max_num_seqs"] == 16
+    assert not args.call_args.kwargs["trust_remote_code"]
+    assert asyncio.run(query(_PROMPT, "hk1")) == {
+        "id": "p",
+        "ids": [9, 7],
+        "elapsed": 1000,
+        "first": 500,
+    }
+    final.prompt_token_ids = [3, 2, 1]
+    with pytest.raises(ValueError, match="mismatched vLLM"):
+        asyncio.run(query(_PROMPT, "hk1"))
+
+
+@pytest.mark.parametrize("last", [[7], [5, 7]])
+def test_sglang_streams_both_protocols(monkeypatch: pytest.MonkeyPatch, last: list[int]) -> None:
+    engine = Mock()
+    monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace(Engine=engine))
+    info = {
+        "id": "hk1",
+        "prompt_tokens": 3,
+        "completion_tokens": 2,
+        "finish_reason": {"type": "stop"},
+    }
+
+    async def chunks() -> AsyncIterator[Record]:
+        yield {"output_ids": [5], "meta_info": {"completion_tokens": 1}}
+        yield {"output_ids": last, "meta_info": info}
+
+    async def generate(**kwargs: object) -> AsyncIterator[Record]:
+        assert kwargs["rid"] == "hk1"
+        assert kwargs["input_ids"] == [1, 2, 3]
+        params = kwargs["sampling_params"]
+        assert isinstance(params, dict)
+        assert params["stop_token_ids"] == [7]
+        assert params["no_stop_trim"]
+        assert params["max_new_tokens"] == _PROMPT["limit"]
+        return chunks()
+
+    engine.return_value.async_generate = generate
+    _, query = serving._sglang("/local", 7, {"max_running_requests": 24})
+    assert engine.call_args.kwargs["max_running_requests"] == 24
+    assert not engine.call_args.kwargs["trust_remote_code"]
+    output = asyncio.run(query(_PROMPT, "hk1"))
+    assert output["id"] == "p"
+    assert output["ids"] == [5, 7]
+    info["id"] = "another request"
+    with pytest.raises(ValueError, match="mismatched SGLang"):
+        asyncio.run(query(_PROMPT, "hk1"))

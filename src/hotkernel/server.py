@@ -19,6 +19,7 @@ can read them instead of crashing):
   torch_trace   run a script under torch.profiler, return the top CUDA kernels by GPU time
   analyze_model measure a prepared model, profile hotspots, offer targets for hot ops, and
                 compare prepare_candidate() or torch.compile with the model as it is
+  optimize_serving tune local vLLM and SGLang with matched concurrent requests
   optimize_model compare model variants and validate a finalist on held-out data
   profile_tensorrt measure an engine with trtexec or read its timing and layer exports
   profile       run a command under Nsight Systems or Nsight Compute, return a parsed report
@@ -69,6 +70,7 @@ from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.report import report_results
 from hotkernel.roofline.tool import roofline
 from hotkernel.runtime.offline import is_offline
+from hotkernel.serving import optimize_serving
 from hotkernel.suggestions import suggest_optimizations
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
@@ -91,6 +93,7 @@ _INSTRUCTIONS = (
     "optimize_model to compare model variants. Default to zero quality loss. "
     "Omit precisions for adapter defaults or native GPU formats. Check the trial results. "
     "For unchanged outputs use min_agreement=1 with an adapter comparing outputs to the reference. "
+    "For local vLLM and SGLang use optimize_serving. Keep the baseline on any failed gate. "
     "Report a winner only for status='confirmed'. For TensorRT use profile_tensorrt. "
     "For an isolated GPU target use gpu_info, bench, torch_trace, roofline and disasm, "
     "then verify and record. Use profile for nsys/ncu if installed. PyTorch scripts run "
@@ -104,6 +107,12 @@ _INSTRUCTIONS = (
     "Sample shares are not predicted speedups. Do not claim a gain after a failed check. "
 )
 _WORKFLOWS = {
+    "serving": (
+        "Use optimize_serving(model=<trusted local checkpoint>, workload=target) with the "
+        "reference engine first. Compare request and token rates, P95, output limits and exact "
+        "agreement at fixed concurrency. Only recommend a confirmed selection. Render saved "
+        "results with report_results. Never deploy automatically."
+    ),
     "nsight": (
         "Call inspect_nsight(result_file=target). Use view='kernels' for counters, "
         "view='gaps' for correlated CPU activity, view='patterns' for launch sequences, "
@@ -159,7 +168,7 @@ _WORKFLOWS = {
 
 
 def bottleneck(kind: str, target: str) -> str:
-    """Investigate a saved result, Nsight profile, CPU command, search plan or PyTorch model."""
+    """Investigate saved results, profiles, CPU plans, PyTorch models or LLM serving."""
     if kind not in _WORKFLOWS:
         msg = f"Choose one of {', '.join(_WORKFLOWS)}."
         raise ValueError(msg)
@@ -195,6 +204,7 @@ _TOOLS = (
     compare_hub,
     analyze_model,
     optimize_model,
+    optimize_serving,
     record,
     new_target,
 )
@@ -206,7 +216,7 @@ def _mcp_server(*, offline: bool) -> MCPServer:
     from mcp.types import ToolAnnotations  # noqa: PLC0415 -- imported with the server
 
     from hotkernel.mcp_results import text_response  # noqa: PLC0415 -- needs MCP result types
-    from hotkernel.mcp_search import run_search  # noqa: PLC0415 -- needs MCP Context
+    from hotkernel.mcp_search import run_search, run_serving  # noqa: PLC0415 -- needs MCP Context
 
     mode = (
         "Offline mode. Use local inputs and tools only. No downloads or remote services."
@@ -224,9 +234,9 @@ def _mcp_server(*, offline: bool) -> MCPServer:
             annotations = read_only if func in profile_queries else None
             server.tool(structured_output=True, annotations=annotations)(text_response(func))
             continue
-        if func is search_cpu:
-            server.tool(name="search_cpu", description=search_cpu.__doc__, structured_output=True)(
-                run_search
+        if func in (search_cpu, optimize_serving):
+            server.tool(name=func.__name__, description=func.__doc__, structured_output=True)(
+                run_search if func is search_cpu else run_serving
             )
             continue
         annotations = read_only if func is explain_result else None

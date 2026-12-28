@@ -88,7 +88,7 @@ all = "error"
 
 [tool.ty.analysis]
 # Not dev dependencies: torch, Triton, transformers and kernels live in the user's GPU interpreter.
-allowed-unresolved-imports = ["torch", "torch.**", "triton", "triton.**", "kernels", "transformers", "onnx", "onnxruntime", "tensorrt", "numpy"]
+allowed-unresolved-imports = ["torch", "torch.**", "triton", "triton.**", "kernels", "transformers", "onnx", "onnxruntime", "tensorrt", "numpy", "vllm", "vllm.**", "sglang"]
 
 [tool.ty.terminal]
 error-on-warning = true

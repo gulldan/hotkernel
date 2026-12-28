@@ -59,7 +59,8 @@ codex mcp add --env HOTKERNEL_PYTHON="$HOTKERNEL_PYTHON" hotkernel -- "$PWD/.ven
 
 Clients supporting MCP prompts can request `bottleneck(kind, target)`. Pair `saved` with
 a JSON path, `nsight` with a profiler file, `cpu` with a trusted command, `search` with a reviewed
-plan, `model` with a PyTorch script or `optimize` with a precision search adapter. Paths are local to the server. Read JSON from
+plan, `model` with a PyTorch script, `optimize` with a precision search adapter or `serving`
+with a tokenized workload. Paths are local to the server. Read JSON from
 `structuredContent`. The text part of `inspect_nsight` contains a short explanation or a
 terminal chart. Look for `diagnosis` with the finding, scope, limitations and next measurement.
 Subscribe to progress for CPU searches, or call `explain_result` on the saved snapshot.
@@ -86,6 +87,10 @@ task scores. Add `min_agreement` to protect output stability, such as the order 
 For [LFM2.5 generation](docs/model-optimization.md#check-lfm2-generation-offline), the adapter compares
 cached Transformers BF16 with CUDA Graph replay and fused decode kernels. Measure the first
 token separately from full requests. A single changed token rejects a variant.
+
+For concurrent requests, [tune vLLM and SGLang](docs/serving.md) with `optimize_serving`.
+It checks throughput, tail latency and exact token agreement against the first engine
+on the same mix of prompts and output limits.
 
 E5 also tests compensated FP16 (`fp16x3`) on GPUs with FP16 Tensor Cores. This example
 requires identical ordered top-five IDs and limits the score difference at every rank.
@@ -494,7 +499,8 @@ On a shared GPU, point `HOTKERNEL_LOCK` at a common lock file for all participat
 | `report_cpu(results, output)` | `cpu-report` | Render one or more `search.json` paths as an offline HTML report. |
 | `explain_result(result_file)` | `explain` | Summarize a saved CPU, model or Nsight result. |
 | `suggest_optimizations` | `suggest` | Rank experiments from a saved model or Nsight profile. |
-| `report_results(results, output)` | `report` | Combine CPU, model and Nsight results in an offline HTML report. |
+| `optimize_serving(model, workload)` | `optimize-serving` | Tune vLLM and SGLang under concurrent load and verify every response. |
+| `report_results(results, output)` | `report` | Combine CPU, model, serving and Nsight results in an offline HTML report. |
 | `inspect_nsight` | `nsight` | Inspect recorded launches, select a time window or compare matching kernel groups. |
 | `analyze_model` | `analyze` | Time a model, rank operations and compare variants. |
 | `profile_tensorrt` | `tensorrt` | Run `trtexec` or read saved timing and layer exports. |

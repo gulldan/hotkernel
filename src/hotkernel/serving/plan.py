@@ -1,0 +1,226 @@
+"""A bounded local BF16 serving search. Only known engine arguments reach a worker."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+ENGINES = ("vllm", "sglang")
+_MAX_CONCURRENCY = 64
+_MIN_REPEATS = 2
+_MAX_REPEATS = 10
+_SHORT_CHUNK = 512
+_MIN_CONTEXT = 32
+_TOKEN_MAX = 2**31 - 1
+_MAX_SIZES = 16
+
+
+@dataclass(frozen=True)
+class Workload:
+    """Validated input snapshot shared by every candidate."""
+
+    raw: bytes
+    eos: int
+    limits: dict[str, int]
+    longest: int
+
+    @property
+    def digest(self) -> str:
+        """Identify the exact prompt order and decoding contract."""
+        return hashlib.sha256(self.raw).hexdigest()
+
+
+def _token(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _TOKEN_MAX
+
+
+def _rows(rows: object, context: int, seen: dict[str, int], prompts: set[tuple[int, ...]]) -> int:
+    if not isinstance(rows, list) or not rows:
+        msg = "Expected nonempty warm and queries arrays."
+        raise ValueError(msg)
+    longest = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            msg = "Expected an object for each request."
+            raise TypeError(msg)
+        rid, ids, limit = row.get("id"), row.get("prompt"), row.get("limit")
+        if not isinstance(rid, str) or not rid.strip() or rid in seen:
+            msg = "Use distinct nonempty string request IDs."
+            raise ValueError(msg)
+        if (
+            not isinstance(ids, list)
+            or not ids
+            or not all(map(_token, ids))
+            or tuple(ids) in prompts
+        ):
+            msg = "Expected distinct nonempty lists of nonnegative token IDs."
+            raise ValueError(msg)
+        if not _token(limit) or not limit or len(ids) + limit > context:
+            msg = "Use positive token limits and keep prompt + limit within max_model_len."
+            raise ValueError(msg)
+        longest = max(longest, len(ids))
+        seen[rid] = limit
+        prompts.add(tuple(ids))
+    return longest
+
+
+def read_workload(
+    file: str, context: int, concurrency: int, *, vocab_size: int | None = None
+) -> Workload:
+    """Reject duplicate prompts between warmup and timing as well as within a pass."""
+    raw = Path(file).expanduser().read_bytes()
+    data = json.loads(raw)
+    if not isinstance(data, dict) or not _token(data.get("eos")):
+        msg = "The workload needs one nonnegative integer eos token ID."
+        raise ValueError(msg)
+    seen: dict[str, int] = {}
+    prompts: set[tuple[int, ...]] = set()
+    _rows(data.get("warm"), context, seen, prompts)
+    warm = tuple(seen)
+    longest = _rows(data.get("queries"), context, seen, prompts)
+    if vocab_size is not None and (
+        type(vocab_size) is not int
+        or data["eos"] >= vocab_size
+        or any(max(prompt) >= vocab_size for prompt in prompts)
+    ):
+        msg = "Prompt and EOS token IDs must fit the checkpoint vocabulary."
+        raise ValueError(msg)
+    for rid in warm:
+        del seen[rid]
+    if len(seen) < concurrency:
+        msg = "Provide at least as many queries as concurrent requests."
+        raise ValueError(msg)
+    return Workload(raw, data["eos"], seen, longest)
+
+
+@dataclass(frozen=True)
+class Trial:
+    """One isolated engine configuration, independent of worker timing results."""
+
+    engine: str
+    name: str
+    settings: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Search:
+    """Policies shared across engine trials."""
+
+    engines: tuple[str, ...]
+    concurrency: int
+    repeats: int
+    context: int
+    fraction: float
+    min_speedup: float
+    timeout: int
+    kv_cache_mib: int | None = 1024
+
+    def __post_init__(self) -> None:
+        """Validate the common limits before starting any process."""
+        if (
+            not self.engines
+            or not set(self.engines) <= set(ENGINES)
+            or len(set(self.engines)) != len(self.engines)
+        ):
+            msg = "Choose vllm and/or sglang once each, baseline engine first."
+            raise ValueError(msg)
+        if any(
+            type(x) is not int for x in (self.concurrency, self.repeats, self.timeout, self.context)
+        ) or not (
+            1 <= self.concurrency <= _MAX_CONCURRENCY
+            and _MIN_REPEATS <= self.repeats <= _MAX_REPEATS
+            and self.timeout > 0
+            and self.context >= _MIN_CONTEXT
+        ):
+            msg = "Use concurrency 1-64, repeats 2-10, max_model_len >=32 and timeout >0."
+            raise ValueError(msg)
+        if self.kv_cache_mib is not None and (
+            type(self.kv_cache_mib) is not int or self.kv_cache_mib <= 0
+        ):
+            msg = "Use a positive kv_cache_mib or null for automatic sizing."
+            raise ValueError(msg)
+        if (
+            not 0 < self.fraction < 1
+            or not math.isfinite(self.min_speedup)
+            or self.min_speedup <= 1
+        ):
+            msg = "Use memory_fraction in (0, 1) and a finite min_speedup >1."
+            raise ValueError(msg)
+
+    @property
+    def sizes(self) -> list[int]:
+        """Include the exact concurrency even at a non-power-of-two cap."""
+        return sorted({self.concurrency, *(1 << k for k in range(self.concurrency.bit_length()))})
+
+    def trials(self, workload: Workload) -> list[Trial]:
+        """Test a tuned control followed by alternatives for the observed prompt lengths."""
+        dense = sorted(set(self.sizes) | set(range(1, min(_MAX_SIZES, self.concurrency) + 1)))
+        chunk = _SHORT_CHUNK if workload.longest <= _SHORT_CHUNK else 1024
+        plans = {"vllm": self._vllm, "sglang": self._sglang}
+        return [trial for name in self.engines for trial in plans[name](dense, chunk)]
+
+    def _vllm(self, dense: list[int], chunk: int) -> list[Trial]:
+        control: dict[str, Any] = {
+            "max_model_len": self.context,
+            "max_num_seqs": self.concurrency,
+            "max_num_batched_tokens": 4096,
+            "enable_prefix_caching": False,
+            "tensor_parallel_size": 1,
+            "gpu_memory_utilization": self.fraction,
+            "compilation_config": {
+                "decode_cudagraph_capture_request_sizes": self.sizes,
+                "prefill_cudagraph_capture_token_sizes": [1 << k for k in range(12)],
+            },
+        }
+        if self.kv_cache_mib is not None:
+            control["kv_cache_memory_bytes"] = self.kv_cache_mib * 1024**2
+        shapes = [
+            size
+            for size in (1, 2, 4, 8, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024)
+            if size <= chunk
+        ]
+        graphs = {
+            "decode_cudagraph_capture_request_sizes": dense,
+            "prefill_cudagraph_capture_token_sizes": shapes,
+        }
+        tuned = control | {
+            "max_num_batched_tokens": chunk,
+            "enable_chunked_prefill": True,
+            "compilation_config": graphs,
+        }
+        fusion = {
+            "compile_sizes": [self.concurrency],
+            "pass_config": {"enable_qk_norm_rope_fusion": True},
+        }
+        return [
+            Trial("vllm", "vLLM tuned", control),
+            Trial("vllm", f"vLLM chunk {chunk}", tuned),
+            Trial("vllm", f"vLLM fused {chunk}", tuned | {"compilation_config": graphs | fusion}),
+            Trial(
+                "vllm",
+                "vLLM fused 4096",
+                control | {"compilation_config": control["compilation_config"] | fusion},
+            ),
+        ]
+
+    def _sglang(self, dense: list[int], chunk: int) -> list[Trial]:
+        control: dict[str, Any] = {
+            "disable_radix_cache": True,
+            "context_length": self.context,
+            "max_running_requests": self.concurrency + max(8, self.concurrency // 2),
+            "max_total_tokens": max(self.context, 40960),
+            "mem_fraction_static": self.fraction,
+            "disable_overlap_schedule": False,
+            "attention_backend": "flashinfer",
+            "cuda_graph_bs_decode": self.sizes,
+        }
+        tuned = control | {"chunked_prefill_size": chunk, "cuda_graph_bs_decode": dense}
+        return [
+            Trial("sglang", "SGLang tuned", control),
+            Trial("sglang", f"SGLang chunk {chunk}", tuned),
+            Trial("sglang", "SGLang serial schedule", tuned | {"disable_overlap_schedule": True}),
+        ]

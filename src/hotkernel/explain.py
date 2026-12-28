@@ -60,16 +60,26 @@ def _model_summary(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _explain(data: dict[str, Any]) -> dict[str, Any]:
-    if data.get("kind") == "optimization":
-        # Import here because report also loads suggestions, which depends on explain_result.
-        from hotkernel.report.optimization import validate_optimization  # noqa: PLC0415
+def _experiment(data: dict[str, Any]) -> dict[str, Any]:
+    if data.get("kind") == "serving":
+        from hotkernel.report.serving import validate_serving  # noqa: PLC0415
+        from hotkernel.serving import serving_summary  # noqa: PLC0415
 
-        validate_optimization(data)
-        if not isinstance(data.get("summary"), str) or not data["summary"].strip():
-            msg = "The saved optimization result has no text summary."
-            raise ValueError(msg)
-        return data
+        validate_serving(data)
+        return {**data, "summary": serving_summary(data)}
+    # Import here because report also loads suggestions, which depends on explain_result.
+    from hotkernel.report.optimization import validate_optimization  # noqa: PLC0415
+
+    validate_optimization(data)
+    if not isinstance(data.get("summary"), str) or not data["summary"].strip():
+        msg = "The saved optimization result has no text summary."
+        raise ValueError(msg)
+    return data
+
+
+def _explain(data: dict[str, Any]) -> dict[str, Any]:
+    if data.get("kind") in ("optimization", "serving"):
+        return _experiment(data)
     if data.get("schema") == 1 and "plan" in data and "trials" in data:
         result = summarize_search(data)
         return {**result, "source": "search_cpu", "summary": render_search_summary(result)}
@@ -101,12 +111,12 @@ def _explain(data: dict[str, Any]) -> dict[str, Any]:
     if "profile" in data and "latency" in data:
         return _model_summary(data)
     return {
-        "error": "Expected a CPU search, profile, verification, model analysis or optimization."
+        "error": "Expected a search, profile, verification, model, serving or optimization result."
     }
 
 
 def explain_result(result_file: str) -> dict[str, Any]:
-    """Explain saved CPU, model, optimization or CUDA Graph results and Nsight captures.
+    """Explain saved CPU, serving, model, optimization or CUDA Graph results and Nsight captures.
 
     Return a concise summary and the next measurement when a profile is available.
     Native captures use local nsys or ncu to export. No workload or network is needed. Treat paths,

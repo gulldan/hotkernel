@@ -15,6 +15,7 @@ from hotkernel.profiling import insights
 from hotkernel.profiling.benchmark import summarize_graph
 from hotkernel.profiling.labels import kernel_label
 from hotkernel.report.optimization import validate_optimization
+from hotkernel.report.serving import validate_serving
 from hotkernel.results import (
     FULL_WINDOW,
     INPUT_ERRORS,
@@ -49,6 +50,9 @@ def _model(data: Result) -> bool:
 
 
 def _kind(data: Result) -> str:  # noqa: PLR0911 -- one branch per supported measurement
+    if data.get("kind") == "serving":
+        validate_serving(data)
+        return "serving"
     if data.get("kind") == "optimization":
         validate_optimization(data)
         return "optimization"
@@ -74,7 +78,7 @@ def _kind(data: Result) -> str:  # noqa: PLR0911 -- one branch per supported mea
         and ("verdict" in data or "error" in data)
     ):
         return "verify"
-    msg = "Expected a HotKernel CPU, model, optimization, CUDA Graph or Nsight result."
+    msg = "Expected a HotKernel CPU, model, optimization, serving, CUDA Graph or Nsight result."
     raise ValueError(msg)
 
 
@@ -122,12 +126,10 @@ def _model_view(run: Result) -> Result:
 def _page(runs: list[Result], kinds: list[str]) -> str:
     styles = [_ASSETS / "report.css"]
     scripts = [_ASSETS / "format.js"]
-    if "optimization" in kinds:
-        scripts.append(_ASSETS / "optimization.js")
-        styles.append(_ASSETS / "optimization.css")
-    if "benchmark" in kinds:
-        scripts.append(_ASSETS / "benchmark.js")
-        styles.append(_ASSETS / "benchmark.css")
+    for view in ("serving", "optimization", "benchmark"):
+        if view in kinds:
+            scripts.append(_ASSETS / f"{view}.js")
+            styles.append(_ASSETS / f"{view}.css")
     if {"nsight", "model"}.intersection(kinds):
         scripts.append(_ASSETS / "pipeline.js")
         styles.append(_ASSETS / "pipeline.css")
@@ -258,7 +260,8 @@ def report_results(  # noqa: PLR0913 -- keyword arguments are exposed as individ
 ) -> Result:
     """Turn saved results into an offline interactive HTML report without running workloads.
 
-    Supply CPU, model, optimize_model, CUDA Graph or profile JSON, Nsight CSV or SQLite exports,
+    Supply CPU, model, optimize_model, optimize_serving, CUDA Graph or profile JSON,
+    Nsight CSV or SQLite exports,
     or native reports via local nsys/ncu, in tab order. Use device and time bounds
     only for Systems SQLite or .nsys-rep files. Times start at the device's first
     event. Set include_source=True to read sampled instructions in native Compute

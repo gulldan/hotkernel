@@ -64,7 +64,8 @@ codex mcp add --env HOTKERNEL_PYTHON="$HOTKERNEL_PYTHON" hotkernel -- "$PWD/.ven
 
 В клиенте с поддержкой шаблонов MCP выберите `bottleneck` и передайте `kind` и `target`.
 Для `saved` нужен путь к JSON, для `cpu` — команда, для `search` — проверенный план,
-для `model` — скрипт PyTorch, для `nsight` — файл профилировщика. Пути разрешаются на машине с сервером. Например,
+для `model` — скрипт PyTorch, для `nsight` — файл профилировщика, для `serving` — файл
+с запросами в виде токенов. Пути разрешаются на машине с сервером. Например,
 «Прочитай results/energy/search.json через explain_result, назови главный расход времени
 и предложи следующий замер». Клиент получает JSON в `structuredContent`.
 В текстовой части ответа `inspect_nsight` есть краткий вывод или график для терминала.
@@ -95,6 +96,10 @@ Ada проверяется. Задать список вручную можно 
 сравнивает Transformers BF16 с кэшем, CUDA Graph и вариантом с объединёнными ядрами.
 Отдельно измеряются время до первого токена и скорость генерации всего продолжения.
 Если изменился хотя бы один токен, вариант отклоняется.
+
+Для одновременных запросов `optimize_serving` [подбирает настройки vLLM и SGLang](docs/serving.md).
+Он сравнивает число запросов в секунду и время, за которое завершаются 95% запросов.
+Каждый ответ должен совпасть с ответом первого движка до последнего токена.
 
 На GPU с тензорными ядрами FP16 пример E5 проверяет и FP16 с компенсацией округления
 (`fp16x3`). Команда ниже требует совпадения всех пяти результатов в том же порядке и
@@ -452,7 +457,8 @@ claude plugin install hotkernel --marketplace gulldan/hotkernel --config hotkern
 | `report_cpu(results, output)` | `cpu-report` | Объединение одного или нескольких файлов `search.json` в автономный HTML. |
 | `explain_result(result_file)` | `explain` | Разбор сохранённого результата CPU, модели или Nsight. |
 | `suggest_optimizations` | `suggest` | Выбор экспериментов по сохранённому профилю модели или Nsight. |
-| `report_results(results, output)` | `report` | Объединение замеров CPU, модели и Nsight в автономный HTML. |
+| `optimize_serving(model, workload)` | `optimize-serving` | Подбор настроек vLLM и SGLang под нагрузкой с проверкой каждого ответа. |
+| `report_results(results, output)` | `report` | Объединение замеров CPU, модели, движков генерации и Nsight в автономный HTML. |
 | `inspect_nsight` | `nsight` | Поиск ядер, просмотр временной шкалы и сравнение профилей. |
 | `analyze_model` | `analyze` | Замер времени модели, поиск дорогих операций и сравнение вариантов. |
 | `profile_tensorrt` | `tensorrt` | Запуск `trtexec` или чтение сохранённых замеров и данных по слоям. |

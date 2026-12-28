@@ -26,6 +26,7 @@ from hotkernel.profiling.insights import Order, View, inspect_nsight
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.report import check_output, render_report, report_results
 from hotkernel.runtime.process import DEFAULT_TIMEOUT
+from hotkernel.serving import optimize_serving
 from hotkernel.suggestions import Variant, suggest_optimizations
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
@@ -224,6 +225,56 @@ def _model_commands(
     )
 
 
+def _serving_command(
+    command: Callable[[str, Callable[..., dict[str, Any]], str], argparse.ArgumentParser],
+) -> None:
+    parser = command(
+        "optimize-serving", optimize_serving, "Tune local vLLM or SGLang on matched requests."
+    )
+    parser.add_argument("model", help="Local model directory.")
+    parser.add_argument("workload", help="JSON file with tokenized warmup and measured requests.")
+    parser.add_argument(
+        "--engines",
+        nargs="+",
+        choices=("vllm", "sglang"),
+        help="Engines to test, baseline first (default: vllm sglang).",
+    )
+    parser.add_argument(
+        "--concurrency", type=int, default=16, help="Maximum active requests (default 16)."
+    )
+    parser.add_argument("--repeats", type=int, default=2, help="Measured passes per trial.")
+    parser.add_argument("--max-model-len", type=int, default=4096, help="Context limit in tokens.")
+    parser.add_argument(
+        "--memory-fraction",
+        type=float,
+        default=0.23,
+        help="SGLang and automatic vLLM memory fraction.",
+    )
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument("--kv-cache-mib", type=int, default=1024, help="Fixed vLLM KV cache in MiB.")
+    cache.add_argument(
+        "--auto-kv-cache",
+        action="store_const",
+        dest="kv_cache_mib",
+        const=None,
+        help="Let vLLM size its KV cache from the memory fraction.",
+    )
+    parser.add_argument(
+        "--min-speedup", type=float, default=1.03, help="Required requests/s ratio in every pass."
+    )
+    parser.add_argument(
+        "--timeout", type=int, default=DEFAULT_TIMEOUT, help="Seconds per worker trial."
+    )
+    parser.add_argument("--save", metavar="PATH", help="Save the result to a fresh .json file.")
+    parser.add_argument(
+        "--evidence-dir",
+        metavar="PATH",
+        help="Keep raw output tokens in a fresh private directory.",
+    )
+    _output_options(parser, lambda result: result["summary"])
+    _html_option(parser)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hotkernel", description="With no command, start the MCP server (stdio)."
@@ -282,6 +333,7 @@ def _parser() -> argparse.ArgumentParser:
     hub.add_argument("-n", type=int, default=5, help="Number of measured pairs per candidate.")
     hub.add_argument("--warmup", type=int, default=1, help="Warmup pairs per candidate.")
     _model_commands(command)
+    _serving_command(command)
     trt = command("tensorrt", profile_tensorrt, "Profile an engine or read trtexec exports.")
     trt.add_argument("engine", nargs="?", default="")
     trt.add_argument("--shapes", default="", help="trtexec input shapes, e.g. input:1x3x224x224")

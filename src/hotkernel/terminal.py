@@ -543,7 +543,7 @@ def render_terminal(result: Result, *, color: bool = False) -> str:
     if (
         "actions" in result
         or result.get("benchmark") == "cuda_graph"
-        or result.get("kind") == "optimization"
+        or result.get("kind") in ("optimization", "serving")
     ):
         lines = [
             part
