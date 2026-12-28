@@ -499,6 +499,7 @@ tbody tr:hover {
   .multi header {
     margin-top: -54px;
     padding-left: 158px;
+    flex-wrap: nowrap;
   }
   .multi #active-title,
   .multi #host {
@@ -509,7 +510,8 @@ tbody tr:hover {
   }
   #picker:not([hidden]) {
     display: block;
-    max-width: 52%;
+    min-width: 0;
+    text-overflow: ellipsis;
     padding: 8px;
     min-height: 44px;
     border: 1px solid var(--rule);
@@ -562,7 +564,6 @@ tbody tr:hover {
   .multi header {
     padding-left: 132px;
     gap: 8px;
-    flex-wrap: nowrap;
   }
   .multi #print {
     width: 34px;
@@ -590,9 +591,6 @@ tbody tr:hover {
   }
   #picker:not([hidden]) {
     flex: 1;
-    min-width: 0;
-    max-width: 100%;
-    width: 100%;
     padding: 5px;
     font-size: 0.8rem;
     min-height: 36px;

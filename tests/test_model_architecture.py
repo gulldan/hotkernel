@@ -58,10 +58,7 @@ def test_compensation_is_an_opt_in_algorithm_not_a_native_dtype() -> None:
     assert plan["suggested"] == [*_ALL, "fp16x3"]
 
 
-@pytest.mark.parametrize("override", [None, ["int8", "fp8"], ["fp16x3"]])
-def test_search_reads_active_gpu_after_preparation_and_honors_user_selection(
-    monkeypatch: pytest.MonkeyPatch, override: list[str] | None
-) -> None:
+def _load_worker(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, dict[str, Any]]:
     torch = MagicMock()
     torch.__version__ = "test"
     monkeypatch.setitem(sys.modules, "torch", torch)
@@ -70,7 +67,14 @@ def test_search_reads_active_gpu_after_preparation_and_honors_user_selection(
     torch.cuda.get_device_properties.return_value = SimpleNamespace(
         major=8, minor=6, name="RTX 3090", total_memory=2**34, uuid="test"
     )
-    worker = runpy.run_path(str(_WORKER))
+    return torch, runpy.run_path(str(_WORKER))
+
+
+@pytest.mark.parametrize("override", [None, ["int8", "fp8"], ["fp16x3"]])
+def test_search_reads_active_gpu_after_preparation_and_honors_user_selection(
+    monkeypatch: pytest.MonkeyPatch, override: list[str] | None
+) -> None:
+    torch, worker = _load_worker(monkeypatch)
     search = Mock(return_value={})
     run = runpy.run_path
 
@@ -90,6 +94,62 @@ def test_search_reads_active_gpu_after_preparation_and_honors_user_selection(
     torch.cuda.get_device_properties.assert_called_once_with(1)
     assert report["device"]["sm"] == "sm_86"
     assert search.call_args.kwargs["precisions"] == (override or [*_NO_FP8, "fp16x3"])
+
+
+@pytest.mark.parametrize("override", [None, ["cuda-graph-fused"]])
+def test_generation_defaults_and_exact_agreement_survive_overrides(
+    monkeypatch: pytest.MonkeyPatch, override: list[str] | None
+) -> None:
+    _, worker = _load_worker(monkeypatch)
+    task = SimpleNamespace(
+        development=[("one",)],
+        heldout=[("two",)],
+        default_variants=("cuda-graph", "cuda-graph-fused"),
+        reference_label="Transformers BF16",
+        generated_tokens_per_sample=32,
+        require_exact_agreement=True,
+    )
+    metadata = worker["_workload_metadata"](task)
+    settings = {"precisions": override, "min_agreement": 0.2}
+    effective = worker["_search_settings"](task, settings, metadata)
+    assert effective["precisions"] == (override or list(task.default_variants))
+    assert effective["min_agreement"] == metadata["min_agreement"] == 1.0
+    assert settings["min_agreement"] == 0.2
+    assert metadata["generated_tokens_per_sample"] == 32
+    assert metadata["reference_label"] == "Transformers BF16"
+    assert metadata.get("precision_source") == ("adapter" if override is None else None)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("reference_label", "  ", "reference_label"),
+        ("generated_tokens_per_sample", True, "positive integer"),
+        ("generated_tokens_per_sample", 0, "positive integer"),
+        ("generated_tokens_per_sample", 1.5, "positive integer"),
+        ("heldout", [("a", "b")], "one prompt"),
+        ("development", [()], "one prompt"),
+        ("default_variants", "cuda-graph", "default_variants"),
+        ("default_variants", ("cuda-graph", "cuda-graph"), "default_variants"),
+        ("default_variants", ["unknown"], "default_variants"),
+        ("require_exact_agreement", 1, "boolean"),
+    ],
+)
+def test_malformed_workload_metadata_fails_before_search(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: object, match: str
+) -> None:
+    _, worker = _load_worker(monkeypatch)
+    task = SimpleNamespace(
+        development=[("one",)], heldout=[("two",)], generated_tokens_per_sample=1
+    )
+    setattr(task, field, value)
+
+    def configure() -> None:
+        metadata = worker["_workload_metadata"](task)
+        worker["_search_settings"](task, {"precisions": None}, metadata)
+
+    with pytest.raises((TypeError, ValueError), match=match):
+        configure()
 
 
 def _model(device: dict[str, Any], event: str = "ampere_sgemm") -> dict[str, Any]:
@@ -154,3 +214,34 @@ def test_measured_pipeline_work_has_priority() -> None:
     text = render_terminal(report)
     assert text.index("preprocessing") < text.index("FP8 conversion")
     assert text.count("Ada (sm_89)") == 1
+
+
+@pytest.mark.parametrize(("tokens", "steps"), [(1, 3), (32, 1)])
+def test_multi_token_replay_bounds_profile_volume(
+    monkeypatch: pytest.MonkeyPatch, tokens: int, steps: int
+) -> None:
+    _, worker = _load_worker(monkeypatch)
+    task = SimpleNamespace(
+        generated_tokens_per_sample=tokens, development=[("a",)], heldout=[("b",)]
+    )
+    collect = Mock(return_value={"movement": {}})
+    run = runpy.run_path
+
+    def search(_task: object, **hooks: object) -> dict[str, Any]:
+        for name in ("profile", "trace_finalist"):
+            trace = hooks[name]
+            assert callable(trace)
+            trace(lambda: None)
+        return {}
+
+    def load(path: str) -> dict[str, Any]:
+        if path == "workload.py":
+            return {"prepare_optimization": lambda: task}
+        if Path(path).name == "precision_search.py":
+            return {"run_search": search}
+        return run(path)
+
+    monkeypatch.setattr(runpy, "run_path", load)
+    monkeypatch.setitem(worker["_optimize"].__globals__, "_collect_trace", collect)
+    worker["_optimize"]("workload.py", 8, {"precisions": ["cuda-graph"]})
+    assert [call.kwargs["steps"] for call in collect.call_args_list] == [steps, steps]

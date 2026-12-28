@@ -165,6 +165,84 @@ def test_agreement_can_fail_with_no_accuracy_loss(result: dict[str, Any], tmp_pa
     assert "opt-match" in html
 
 
+@pytest.fixture
+def generation(result: dict[str, Any]) -> dict[str, Any]:
+    result.update(
+        reference_label="Transformers BF16",
+        selected="cuda-graph",
+        generated_tokens_per_sample=32,
+        min_agreement=1.0,
+    )
+    for row in (result["trials"][0], result["holdout"]):
+        row.update(precision="cuda-graph", backend="Static cache")
+        row["quality"].update(
+            samples=16,
+            agreement={"exact_sequence": 1.0},
+            metrics={"next_token_accuracy": {"baseline": 0.5, "candidate": 0.5, "loss": 0.0}},
+        )
+        for side in ("baseline", "candidate"):
+            stats = row["timing"][side]
+            stats["p50_ms"] = stats["mean_ms"]
+            if row is result["holdout"]:
+                stats["tokens_per_second"] = 32_000 / stats["mean_ms"]
+    return result
+
+
+def test_report_generation_and_first_token(generation: dict[str, Any], tmp_path: Path) -> None:
+    first = deepcopy(generation)
+    first["generated_tokens_per_sample"] = 1
+    for side in ("baseline", "candidate"):
+        first["holdout"]["timing"][side]["tokens_per_second"] /= 32
+    output = tmp_path / "report.html"
+    assert render_report([generation, first], str(output))["workloads"] == 2
+    html = output.read_text(encoding="utf-8")
+    assert "Time to first token" in html
+    assert "Tokens/s" in html
+    assert "Fused CUDA Graph" in html
+
+
+def _assert_invalid(data: dict[str, Any], tmp_path: Path, path: str, value: object) -> None:
+    record = data
+    *parents, field = path.split(".")
+    for name in parents:
+        record = record[name]
+    record[field] = value
+    output = tmp_path / "invalid.html"
+    assert "error" in render_report([data], str(output))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("generated_tokens_per_sample", True),
+        ("generated_tokens_per_sample", 0),
+        ("generated_tokens_per_sample", 1.5),
+        ("generated_tokens_per_sample", 8),
+        ("reference_label", "  "),
+        ("reference_label", []),
+        ("holdout.quality.samples", 48),
+        ("holdout.timing.baseline.tokens_per_second", 500),
+        ("holdout.timing.candidate.tokens_per_second", -0.01),
+    ],
+)
+def test_reject_invalid_generation(
+    generation: dict[str, Any], tmp_path: Path, key: str, value: object
+) -> None:
+    _assert_invalid(generation, tmp_path, key, value)
+
+
+@pytest.mark.parametrize("median", [None, 0, True, 6.0])
+def test_first_token_requires_valid_median(
+    generation: dict[str, Any], tmp_path: Path, median: object
+) -> None:
+    generation.update(
+        generated_tokens_per_sample=1, status="keep_baseline", selected=None, holdout=None
+    )
+    generation["trials"][0]["timing"]["candidate"]["p50_ms"] = median
+    assert "error" in render_report([generation], str(tmp_path / "invalid.html"))
+
+
 @pytest.mark.parametrize(
     ("path", "invalid"),
     [
@@ -198,14 +276,7 @@ def test_agreement_can_fail_with_no_accuracy_loss(result: dict[str, Any], tmp_pa
 def test_reject_invalid_confirmations(
     result: dict[str, Any], tmp_path: Path, path: str, invalid: object
 ) -> None:
-    record = result
-    *parents, field = path.split(".")
-    for key in parents:
-        record = record[key]
-    record[field] = invalid
-    output = tmp_path / "report.html"
-    assert "error" in render_report([result], str(output))
-    assert not output.exists()
+    _assert_invalid(result, tmp_path, path, invalid)
 
 
 @pytest.mark.parametrize("failure", ["quality", "precision", "timing", "status"])

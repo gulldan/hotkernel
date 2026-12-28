@@ -60,7 +60,8 @@ def _precision_advice(data: Row, variant: Variant, limit: int) -> Row:
     selected = data.get("selected") if data.get("status") == "confirmed" else None
     if variant == "auto":
         variant = "candidate" if selected else "baseline"
-    label = precision_label(selected) if variant == "candidate" and selected else "FP32 baseline"
+    baseline = f"{data.get('reference_label', 'FP32')} baseline"
+    label = precision_label(selected) if variant == "candidate" and selected else baseline
     if variant == "baseline":
         diagnosis = diagnose_model(data)
     elif variant == "candidate" and selected:
@@ -72,7 +73,7 @@ def _precision_advice(data: Row, variant: Variant, limit: int) -> Row:
                 "limitations": data["diagnosis"]["limitations"],
             }
     else:
-        return {"error": "No confirmed profile for this variant. Inspect the FP32 baseline."}
+        return {"error": f"No confirmed profile for this variant. Inspect the {baseline}."}
     diagnosis = {**diagnosis, "scope": f"{label} · warmed development inputs"}
     diagnosis["architecture"] = model_architecture(
         data, {} if selected and variant == "baseline" else diagnosis

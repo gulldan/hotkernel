@@ -75,6 +75,24 @@ def _quality(data: Record, *, max_loss: float, min_agreement: float) -> bool:
     )
 
 
+def _generation(row: Record, tokens: int) -> bool:
+    timing = row["timing"]
+    quality = row.get("quality")
+    if quality is None or quality["samples"] != timing["pairs"]:
+        return False
+    for side in ("baseline", "candidate"):
+        stats = timing[side]
+        if tokens == 1 and not (_positive(stats["p50_ms"]) and stats["p50_ms"] <= stats["p95_ms"]):
+            return False
+        if "tokens_per_second" in stats:
+            rate = stats["tokens_per_second"]
+            if not _positive(rate) or not math.isclose(
+                rate, 1000 * tokens / stats["mean_ms"], rel_tol=1e-6
+            ):
+                return False
+    return True
+
+
 def _trial(row: Record, data: Record) -> bool:
     optional = row["status"] in {"error", "unsupported", "rejected"}
     timing, quality = row.get("timing"), row.get("quality")
@@ -84,6 +102,11 @@ def _trial(row: Record, data: Record) -> bool:
         and isinstance(row["backend"], str)
         and row["status"] in _STATUSES
         and (optional if timing is None else _timing(timing))
+        and (
+            timing is None
+            or "generated_tokens_per_sample" not in data
+            or _generation(row, data["generated_tokens_per_sample"])
+        )
         and (
             optional
             if quality is None
@@ -105,8 +128,14 @@ def _faster(row: Record) -> bool:
 
 def _valid(data: Record) -> bool:
     diagnosis = data["diagnosis"]
+    reference = data.get("reference_label", "FP32")
+    tokens = data.get("generated_tokens_per_sample", 1)
     if not (
         isinstance(data["device"]["name"], str)
+        and isinstance(reference, str)
+        and reference.strip()
+        and isinstance(tokens, int)
+        and _positive(tokens)
         and _fraction(data["max_loss"])
         and _fraction(data.get("min_agreement", 0))
         and all(isinstance(diagnosis[key], str) for key in ("headline", "scope"))

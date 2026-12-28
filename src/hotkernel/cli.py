@@ -191,14 +191,14 @@ def _model_commands(
     _output_options(analyze, render_summary)
     _html_option(analyze)
     parser = command(
-        "optimize", optimize_model, "Compare precisions and validate on held-out data."
+        "optimize", optimize_model, "Compare model variants and validate on held-out data."
     )
     parser.add_argument("script", help="Trusted Python file exporting prepare_optimization().")
     parser.add_argument(
         "--precisions",
         nargs="+",
         metavar="NAME",
-        help=f"Override GPU defaults with a list from {', '.join(MODEL_PRECISIONS)}.",
+        help=f"Override adapter or GPU defaults with a list from {', '.join(MODEL_PRECISIONS)}.",
     )
     parser.add_argument(
         "--max-loss",
@@ -210,7 +210,7 @@ def _model_commands(
         "--min-agreement",
         type=float,
         default=0.0,
-        help="Minimum FP32 agreement on both sets, 0 (off) to 1.",
+        help="Minimum agreement with the reference on both sets, 0 to 1.",
     )
     parser.add_argument("--cwd", help="Working directory for the model script.")
     parser.add_argument(

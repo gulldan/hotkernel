@@ -94,6 +94,74 @@ def test_opt_in_runtime_and_queue_throughput(worker: Mock, engine: str, label: s
     assert "Queue wait is excluded" in data["summary"]
 
 
+@pytest.mark.parametrize("tokens", [1, 32])
+def test_mcp_generation_distinguishes_first_token_and_whole_request(
+    tmp_path: Path, worker: Mock, tokens: int
+) -> None:
+    report = worker.return_value
+    report.update(
+        reference_label="Transformers BF16",
+        generated_tokens_per_sample=tokens,
+        min_agreement=1.0,
+        precision_source="adapter",
+        selected="cuda-graph-fused",
+    )
+    report["device"].update(sm="sm_89")
+    for row in (report["trials"][0], report["holdout"]):
+        row["precision"] = report["selected"]
+        row["quality"].update(samples=6, agreement={"exact_sequence": 1.0})
+        for side in ("baseline", "candidate"):
+            stats = row["timing"][side]
+            stats["p50_ms"] = stats["mean_ms"]
+    saved = tmp_path / "generation.json"
+    service = server._mcp_server(offline=True)
+    options = {"script": "task.py", "save": str(saved)}
+    response = anyio.run(service.call_tool, "optimize_model", options)
+    assert isinstance(response, types.CallToolResult)
+    assert not response.is_error
+    result = response.structured_content
+    assert result is not None
+    assert result["min_agreement"] == 1
+    assert result["architecture"]["mode"] == "adapter"
+    assert result["architecture"]["suggested"] == ["cuda-graph-fused"]
+    assert "advice" not in result["architecture"]
+    assert result["holdout"]["timing"]["baseline"]["tokens_per_second"] == tokens * 500
+    assert result["holdout"]["timing"]["candidate"]["tokens_per_second"] == tokens * 1000
+    summary = result["summary"]
+    assert "FP32" not in summary
+    assert "Fused CUDA Graph" in summary
+    assert "Transformers BF16" in summary
+    if tokens == 1:
+        assert "Time to first token  p50 2.000 → 1.000 ms · p95 2.200 → 1.100 ms" in summary
+        assert "tokens/s" not in summary
+    else:
+        assert "16,000.0 → 32,000.0 tokens/s including prefill" in summary
+        assert "Time to first token" not in summary
+    advice = suggest_optimizations(str(saved), variant="baseline")
+    assert "Transformers BF16 baseline" in advice["scope"]
+
+
+def test_generation_without_finalist_still_shows_development_timing(worker: Mock) -> None:
+    report = worker.return_value
+    report.update(
+        status="keep_baseline",
+        selected=None,
+        holdout=None,
+        reference_label="Transformers BF16",
+        generated_tokens_per_sample=1,
+    )
+    trial = report["trials"][0]
+    trial.update(precision="cuda-graph", status="inconclusive")
+    trial["quality"]["samples"] = 6
+    trial["timing"]["baseline"]["p50_ms"] = 2
+    trial["timing"]["candidate"]["p50_ms"] = 1
+    summary = _cli("optimize", "work.py", "--precisions", "cuda-graph", "--summary")
+    assert "Keep the Transformers BF16 baseline" in summary
+    assert "CUDA Graph  inconclusive" in summary
+    assert "Holdout" not in summary
+    assert "Time to first token" in summary.split("Development")[1]
+
+
 def test_one_run_writes_json_and_html_then_replays_without_execution(
     tmp_path: Path, worker: Mock
 ) -> None:
@@ -410,3 +478,26 @@ def test_mcp_replay_separates_device_traffic_from_views(tmp_path: Path, worker: 
     baseline = suggest_optimizations(str(saved), variant="baseline")
     assert "GPU→CPU 2" in baseline["summary"]
     worker.assert_called_once()
+
+
+def test_generation_advice_uses_the_remaining_kernel(tmp_path: Path, worker: Mock) -> None:
+    report = worker.return_value
+    report.update(
+        reference_label="Transformers BF16",
+        generated_tokens_per_sample=32,
+        selected="cuda-graph",
+        min_agreement=1.0,
+    )
+    for trial in (report["trials"][0], report["holdout"]):
+        trial["precision"] = "cuda-graph"
+        trial["quality"].update(samples=6, agreement={"exact_sequence": 1.0})
+    report["holdout"]["profile"] = {
+        "profiled_calls": 1,
+        "kernels": [{"name": "gemvx::kernel", "device_time_us": 4.5, "calls": 32}],
+    }
+    saved = tmp_path / "lfm.json"
+    _cli("optimize", "work.py", "--precisions", "cuda-graph", "--save", str(saved))
+    advice = suggest_optimizations(str(saved))
+    assert advice["actions"][0]["kind"] == "generation"
+    assert "every output token" in advice["summary"]
+    assert "advice" not in suggest_optimizations(str(saved), variant="baseline")["architecture"]

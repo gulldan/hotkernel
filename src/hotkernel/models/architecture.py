@@ -10,10 +10,13 @@ from hotkernel.profiling.patterns import kernel_category
 Row = dict[str, Any]
 _VERIFY = "Time full calls with conversions. Recheck scores and agreement on unseen inputs."
 _AGREEMENT_LABELS = {"ranked_top5": "Ordered Top-5", "same_top1": "Top-1"}
+_GRAPH_LABELS = {"cuda-graph": "CUDA Graph", "cuda-graph-fused": "Fused CUDA Graph"}
 
 
 def precision_label(name: str) -> str:
     """Spell out the execution engine in human-readable optimization results."""
+    if name in _GRAPH_LABELS:
+        return _GRAPH_LABELS[name]
     engine, _, dtype = name.partition("-")
     if engine in {"onnx", "trt"} and dtype:
         runtime = "TensorRT" if engine == "trt" else "ONNX"
@@ -118,7 +121,7 @@ def _follow_up(report: Row, plan: Row) -> tuple[str, str]:
     title = (
         f"Keep the {precision_label(selected)} implementation"
         if selected
-        else "Keep the FP32 reference"
+        else f"Keep the {report.get('reference_label', 'FP32')} reference"
     )
     rejected = [t for t in report["trials"] if t["status"] == "rejected"]
     if (held := report.get("holdout")) and held["status"] == "rejected":
@@ -156,6 +159,31 @@ def _follow_up(report: Row, plan: Row) -> tuple[str, str]:
     )
 
 
+def _adapter_plan(report: Row, diagnosis: Row, plan: Row) -> Row:
+    plan.update(suggested=report.get("precisions", []), skipped=[])
+    hot = diagnosis.get("hotspot") or {}
+    name = str(hot.get("short_name") or hot.get("name") or "")
+    if (
+        report.get("generated_tokens_per_sample", 1) > 1
+        and diagnosis.get("kind") == "cuda_kernel"
+        and "gemv" in name.lower()
+    ):
+        plan["advice"] = {
+            "kind": "generation",
+            "title": "Check whether batching changes the answers",
+            "evidence": "A matrix-vector kernel leads the trace for one prompt at a time.",
+            "change": (
+                "If requests are already queued, try two or four together so they share weight "
+                "reads. Compare every output token with an individual run."
+            ),
+            "verify": (
+                "Reject batches that break the agreement limit. Measure queue delay, time to "
+                "first token and total tokens per second separately."
+            ),
+        }
+    return plan
+
+
 def model_architecture(report: Row, diagnosis: Row) -> Row:
     """Separate hardware support, possible experiments and measured outcomes."""
     plan = arch.precision_plan(
@@ -167,6 +195,8 @@ def model_architecture(report: Row, diagnosis: Row) -> Row:
         plan["mode"] = report.get("precision_source", "unspecified")
         if plan["mode"] != "automatic":
             plan["skipped"] = []
+        if plan["mode"] == "adapter" or report.get("generated_tokens_per_sample"):
+            return _adapter_plan(report, diagnosis, plan)
     if not plan["family"] or not _matrix(diagnosis):
         return plan
     formats = ", ".join(p.upper() for p in plan["native"])

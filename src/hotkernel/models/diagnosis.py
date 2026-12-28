@@ -60,7 +60,7 @@ def movement_line(trace: dict[str, Any]) -> str:
     if other := transfers.get("other"):
         copies.append(f"other copies {other['calls_per_call']:.4g}")
     if activity := movement.get("device"):
-        copies.insert(0, f"kernels {activity.get('kernels', {}).get('calls_per_call', 0):.4g}")
+        copies.insert(0, f"kernels {activity.get('kernels', {}).get('calls_per_call', 0):g}")
         if fills := activity.get("memsets"):
             copies.append(f"memory fills {fills['calls_per_call']:.4g}")
     for key, label in (

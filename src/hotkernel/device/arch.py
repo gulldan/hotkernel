@@ -85,7 +85,16 @@ TENSOR_TYPES: dict[str, dict[str, tuple[str, ...]]] = {
 
 
 _FORMATS = ("fp32", "fp16", "fp8", "int8")
-MODEL_PRECISIONS = (*_FORMATS, "fp16x3", "onnx-fp32", "onnx-fp16", "trt-fp32", "trt-fp16")
+MODEL_PRECISIONS = (
+    *_FORMATS,
+    "fp16x3",
+    "onnx-fp32",
+    "onnx-fp16",
+    "trt-fp32",
+    "trt-fp16",
+    "cuda-graph",
+    "cuda-graph-fused",
+)
 _FAMILIES = {
     "sm_75": "Turing",
     "sm_80": "Ampere",
@@ -98,6 +107,16 @@ _FAMILIES = {
     "sm_120": "Blackwell",
     "sm_121": "Blackwell",
 }
+
+
+def valid_model_variants(choices: object) -> bool:
+    """Apply the same allowlist to requested variants and workload defaults."""
+    return (
+        isinstance(choices, list | tuple)
+        and bool(choices)
+        and all(isinstance(name, str) and name in MODEL_PRECISIONS for name in choices)
+        and len(set(choices)) == len(choices)
+    )
 
 
 def tensor_types(sm: str | None) -> dict[str, tuple[str, ...]] | None:

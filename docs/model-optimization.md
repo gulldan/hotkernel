@@ -1,12 +1,12 @@
-# Choosing a model precision with HotKernel
+# Choosing a model implementation with HotKernel
 
-Use `optimize_model` for a trusted inference workload with a measurable task score. One call profiles the FP32 baseline, tries the requested implementations, checks their scores and times, then verifies one finalist on held-out batches. Only `status="confirmed"` supports a speedup claim. Otherwise keep the reference.
+Use `optimize_model` for a trusted inference workload with a measurable task score. One call profiles a fixed reference, tries the requested implementations, checks their scores and times, then verifies one finalist on held-out batches. Only `status="confirmed"` supports a speedup claim. Otherwise keep the reference.
 
 The tool runs code supplied by the workload. It does not edit serving code, replace model weights on disk or deploy an implementation.
 
 ## How HotKernel chooses formats
 
-Omit `precisions` to use the GPU selected by the workload after `prepare_optimization()`. The FP32 reference stays fixed. The FP32 candidate can use a different implementation at the same precision. HotKernel adds FP16, FP8 and INT8 candidates when its Tensor Core table lists a native path.
+Omit `precisions` to use the adapter’s `default_variants` if provided. Otherwise HotKernel chooses formats for the GPU selected after `prepare_optimization()`. The default reference for this search is FP32. The FP32 candidate can use a different implementation at the same precision. HotKernel adds FP16, FP8 and INT8 candidates when its Tensor Core table lists a native path.
 
 | Recorded GPU | Automatic candidates |
 | --- | --- |
@@ -21,6 +21,44 @@ An adapter with `compensated_fp16 = True` also gets a `fp16x3` trial when the GP
 Inspect `precision_plan` on each GPU returned by `gpu_info`. Set `precisions=["fp16", "fp8"]` or `--precisions fp16 fp8` to test specific implementations, including custom fallback kernels. The list keeps its order. An implementation can still report `unsupported` or fail during measurement.
 
 Inspect `architecture.skipped` for automatic exclusions and `trials` for actual results. When a matrix kernel dominates, `architecture.advice` in the search and `diagnosis.architecture` in the model profile explain an experiment for that GPU. A confirmed run uses the finalist's profile. On a saved file, `suggest_optimizations` uses the recorded device. A kernel named `ampere_sgemm` can run on Ada. For Nsight Compute each launch has its own compute capability and counters. An unknown target never justifies a precision recommendation.
+
+## Check LFM2 generation offline
+
+Use [LiquidAI/LFM2.5-350M](https://huggingface.co/LiquidAI/LFM2.5-350M) from a local directory. The workload interpreter needs native CUDA BF16 support, Transformers with the LFM2 hybrid cache API and PyTorch. The fused variant also uses Triton. Tested on an RTX 4090 with PyTorch 2.11.0+cu128, Transformers 5.22.2 and Triton 3.6.0. No network access or external model code is needed once the checkpoint and dependencies are available.
+
+Provide a UTF-8 JSON array of strings. With the defaults, each string must have at least 25 tokens including any leading special token. The first 24 form a prompt, the 25th gives its next-token label. Use unique tokenized prefixes. The first 48 strings form the development set. Both splits require an even number of prompts and at least six each. Keep a fresh set for confirmation after tuning.
+
+```sh
+export HOTKERNEL_PYTHON=/path/to/gpu-venv/bin/python
+export MODEL=/models/LFM2.5-350M
+export TEXTS=/data/texts.json
+
+"$HOTKERNEL_PYTHON" scripts/check_lfm.py --model "$MODEL" --texts "$TEXTS"
+for n in 1 32; do
+  uv run hotkernel --offline optimize examples/lfm_generate.py \
+    --max-loss 0 --min-agreement 1 --summary \
+    --save "results/lfm-$n.json" --html "results/lfm-$n.html" \
+    --args --model "$MODEL" --name LFM2.5-350M --texts "$TEXTS" --tokens "$n"
+done
+```
+
+For MCP, call `optimize_model` twice with `script="examples/lfm_generate.py"` and the workload arguments above in `args`. Use a fresh `save` path per run. Pass both saved paths to `report_results` to switch between them offline.
+
+| Run | What the measurement includes |
+| --- | --- |
+| `--tokens 1` | Prompt processing and first greedy token selection. Check median and P95 time to first token. |
+| `--tokens 32` | Prompt processing, first token and 31 cached decode steps. Tokens/s counts all 32 output tokens and includes prompt processing. |
+
+One prompt starts on the GPU. The timed call ends after the generated IDs are ready on that device. Setup, graph capture, tokenization, network latency, queueing, host transfers and quality checks are outside the measurement. The fixed-length graph completes the entire request before returning. The one-token run measures a separate workload. It does not measure streaming latency of the longer graph. The example accepts 1 to 64 output tokens to bound graph size. It continues past EOS to make the amount of work identical. Do not count this as a serving benchmark with variable answer lengths.
+
+- The BF16 Transformers reference uses the KV and convolution caches and computes vocabulary logits only for the last position.
+- `cuda-graph` replays that complete greedy request with a fresh cache each time. It reuses the captured shape. The graph belongs to one caller at a time.
+- `cuda-graph-fused` adds packed feed-forward projections, precomputed rotary embeddings, a three-tap convolution with an in-place state update and a fused RMSNorm scaling step during decode. It preserves the reference reduction order and keeps attention in Transformers. This variant needs at least two output tokens.
+- `next_token_accuracy` measures the first generated token against the source text. `exact_sequence` compares **every generated ID** with the reference, including any EOS. One mismatch rejects the candidate even if next-token accuracy is unchanged. These checks say nothing about sampling, untested inputs or the factual correctness of an answer.
+
+If the finalist profile reports missing copy events, run `analyze_model` on the same script in a fresh worker. Append `["--profile-variant", selected]` to the original `args`, where `selected` is the confirmed variant. This profiles only the first development prompt. Retain the original paired timings and quality decision.
+
+Use `profile` with Nsight Systems and `nsys_cuda_graph_trace="node"` to count the kernels inside replay. One graph launch can execute thousands of kernels. Check host copies and device copies separately. If matrix-vector products dominate, test multiple **ready** requests separately for throughput. A different batch shape can change BF16 rounding and the entire continuation. Check each sequence against its individual reference before recommending batching.
 
 ## Try multilingual E5 offline
 
@@ -165,10 +203,13 @@ Supply a Python script defining `prepare_optimization()`. It runs once under `to
 | Member | Contract |
 | --- | --- |
 | `development`, `heldout` | Lists containing an even number of batches, at least six per split. Each batch is a nonempty list or tuple of globally unique string sample IDs. Keep text and label leakage out of both sets. |
-| `prepare(precision)` | Return a callable accepting a tuple of IDs. Support `"baseline"` for the fixed FP32 reference and the precision names you offer. The candidate callable must expose a nonempty `backend` string. Raise `NotImplementedError` for unsupported paths. |
+| `prepare(precision)` | Return a callable accepting a tuple of IDs. Support `"baseline"` for the fixed reference and the variant names you offer. The candidate callable must expose a nonempty `backend` string. Raise `NotImplementedError` for unsupported paths. |
 | `score(batch, output)` | Return a dictionary mapping each metric to a list of finite numbers in [0, 1], one per ID. Higher is better. |
 | `agreement(reference, candidate)` | Optional. Same dictionary shape for per-sample agreement. Required when the minimum is positive. |
-| `label` | Optional short workload name for the report. |
+| `label`, `reference_label` | Optional short workload name and reference description. The default reference label is FP32. |
+| `default_variants` | Optional list or tuple of distinct supported variant names. Explicit `precisions` override these defaults. |
+| `require_exact_agreement` | Set to `True` to enforce `min_agreement=1` on every agreement metric. The adapter defines what counts as a match. |
+| `generated_tokens_per_sample` | Optional positive integer for fixed-length generation only. Use a single pretokenized GPU prompt per batch. Include prefill and return GPU results. |
 
 Keep the reference immutable and give each call fresh inputs. Share the same preprocessing contract and weights across variants. Exclude any service, queueing or calibration costs from claims unless those operations are part of the callable. Do not cache answers between calls.
 Return outputs that support Python deep copying. The first response in each pair is copied outside

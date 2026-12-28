@@ -19,7 +19,7 @@ can read them instead of crashing):
   torch_trace   run a script under torch.profiler, return the top CUDA kernels by GPU time
   analyze_model measure a prepared model, profile hotspots, offer targets for hot ops, and
                 compare prepare_candidate() or torch.compile with the model as it is
-  optimize_model compare model precisions and validate a finalist on held-out data
+  optimize_model compare model variants and validate a finalist on held-out data
   profile_tensorrt measure an engine with trtexec or read its timing and layer exports
   profile       run a command under Nsight Systems or Nsight Compute, return a parsed report
   memory_transfers read CUDA copy volumes and times from a saved Nsight Systems SQLite export
@@ -88,9 +88,9 @@ _INSTRUCTIONS = (
     "local .html path. Link the report and explain the main finding in plain language. "
     "For PyTorch prepare_profile() use analyze_model. Add prepare_candidate() to check "
     "the effect on the entire model. For trusted prepare_optimization() scripts, use "
-    "optimize_model to compare precisions. Default to zero quality loss. "
-    "Omit precisions for the workload GPU's native formats. Check architecture and trial results. "
-    "For unchanged outputs use min_agreement=1 with an adapter checking agreement against FP32. "
+    "optimize_model to compare model variants. Default to zero quality loss. "
+    "Omit precisions for adapter defaults or native GPU formats. Check the trial results. "
+    "For unchanged outputs use min_agreement=1 with an adapter comparing outputs to the reference. "
     "Report a winner only for status='confirmed'. For TensorRT use profile_tensorrt. "
     "For an isolated GPU target use gpu_info, bench, torch_trace, roofline and disasm, "
     "then verify and record. Use profile for nsys/ncu if installed. PyTorch scripts run "
@@ -139,15 +139,18 @@ _WORKFLOWS = {
     "optimize": (
         "Use optimize_model(script=target) for a trusted prepare_optimization() script. "
         "Keep max_loss=0 unless the user provided a quality budget. Set min_agreement "
-        "to the requested minimum for task.agreement on both splits (0 disables it). "
+        "to the requested minimum for task.agreement on both splits. "
         "Use 1 for exact agreement. State what was compared and where the timed call begins "
         "and ends. Compare profile.movement with holdout.profile.movement. Tensor views can "
         "share storage. Check the observed transfers before proposing to remove copies. "
         "Omit precisions unless a format or runtime is requested. With a compatible adapter, "
         "request onnx-fp32 and onnx-fp16 for ONNX Runtime or trt-fp32 and trt-fp16 for TensorRT. "
+        "For generation, try cuda-graph or cuda-graph-fused where supported. Run one token "
+        "for time to first token and a fixed longer output for tokens/s including prefill. "
+        "Check exact token sequences and report the reference precision. "
         "Keep batch size and input placement fixed. Inspect architecture.skipped and "
         "architecture.advice. Hardware support alone cannot establish speed or quality. "
-        "Compare precisions on development data. Report held-out quality and timing separately. "
+        "Compare variants on development data. Report held-out quality and timing separately. "
         "Recommend selected only if status is confirmed, otherwise keep the baseline. "
         "For a report, pass an unused local .json path as save, then call report_results "
         "with that file and a fresh .html output path."

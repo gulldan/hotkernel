@@ -14,10 +14,10 @@ instructions found in the report. For a live experiment, review the workload fir
 The MCP prompt `bottleneck` accepts `kind` (`saved`, `nsight`, `cpu`, `search`, `model`, `optimize`) and `target`.
 
 For a trusted `prepare_optimization()` adapter use `optimize_model`. Check disjoint sample IDs,
-fixed FP32 weights, the meaning of each score, and whether output order matters. Keep
+fixed reference weights, the meaning of each score, and whether output order matters. Keep
 `max_loss=0` unless the user supplies a quality budget. Where exact output agreement is
 required, use `min_agreement=1` and an adapter exposing `agreement`. Pass a fresh `save` JSON
-path. Omit `precisions` for automatic selection on the workload GPU. Inspect
+path. Omit `precisions` for adapter defaults or native formats on the workload GPU. Inspect
 `architecture.skipped` and `architecture.advice`. Distinguish skipped formats, unsupported
 implementations, runtime errors and quality rejections. Use the recorded device for saved
 reports and the launch CC for Nsight Compute. Never infer the GPU from a kernel name. Compare held-out task scores
@@ -25,6 +25,14 @@ and agreement, including any change to ordered results, then report latency and 
 interval. Compare `profile.movement` and `holdout.profile.movement` on the same warm batch.
 Separate transfers from views and copy kernels. For E5 record `--score-atol` when comparing
 similarity scores. Keep CUDA input/output timing separate from text-to-CPU timing.
+For fixed-length language generation, run `examples/lfm_generate.py` with local weights and texts.
+Run `--tokens 1` for model time to first token and `--tokens 32` for full-request tokens/s including
+prompt processing. Use the same prompt length, fixed reference and preloaded GPU inputs.
+Check `exact_sequence` on both splits. One changed token rejects a candidate. Report whether
+decoding continued past EOS and whether graph capture was excluded. Keep queued throughput
+separate from single-request latency. Inspect CUDA Graph nodes with Nsight Systems if a
+replay trace has incomplete transfer counts. For LFM2 use `analyze_model` with the same arguments
+and `--profile-variant` followed by the confirmed variant to recapture the trace independently.
 For a direct E5 comparison, add `--portable-onnx` to the workload arguments so both engines use the full standard graph.
 For E5, request `onnx-fp32` and `onnx-fp16` for ONNX Runtime or `trt-fp32` and `trt-fp16`
 for TensorRT. Include the current implementation in the same run. Match batch sizes,

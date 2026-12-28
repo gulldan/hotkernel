@@ -19,6 +19,8 @@ from torch.profiler import ProfilerActivity, profile
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    from hotkernel.workers.precision_search import _Task
+
     # The GEMM call, its arguments and the fp32 reference its output is checked against.
     Gemm = tuple[Callable[..., torch.Tensor], tuple[torch.Tensor, ...], torch.Tensor | None]
 
@@ -636,6 +638,61 @@ def _device_metadata(device: int) -> dict[str, Any]:
     }
 
 
+def _workload_metadata(task: _Task) -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
+    label = getattr(task, "label", None)
+    if isinstance(label, str) and label.strip():
+        metadata["workload"] = label.strip()[:80]
+    if getattr(task, "serial_baseline", False) is True:
+        metadata["serial_baseline"] = True
+    reference = getattr(task, "reference_label", None)
+    if reference is not None:
+        if not isinstance(reference, str) or not reference.strip():
+            msg = "reference_label must be a nonempty string"
+            raise ValueError(msg)
+        metadata["reference_label"] = reference.strip()[:80]
+    tokens = getattr(task, "generated_tokens_per_sample", None)
+    if tokens is not None:
+        if type(tokens) is not int or tokens < 1:
+            msg = "generated_tokens_per_sample must be a positive integer"
+            raise ValueError(msg)
+        if any(len(batch) != 1 for split in (task.development, task.heldout) for batch in split):
+            msg = "Generation timing requires one prompt per batch"
+            raise ValueError(msg)
+        metadata["generated_tokens_per_sample"] = tokens
+    return metadata
+
+
+def _search_settings(
+    task: _Task, settings: dict[str, Any], metadata: dict[str, Any]
+) -> dict[str, Any]:
+    settings = settings.copy()
+    exact = getattr(task, "require_exact_agreement", False)
+    if not isinstance(exact, bool):
+        msg = "require_exact_agreement must be a boolean"
+        raise TypeError(msg)
+    if exact:
+        metadata["min_agreement"] = settings["min_agreement"] = 1.0
+    if settings["precisions"] is not None:
+        return settings
+    # The user's interpreter need not have HotKernel installed.
+    arch = runpy.run_path(str(Path(__file__).resolve().parents[1] / "device" / "arch.py"))
+    variants = getattr(task, "default_variants", None)
+    if variants is not None:
+        if not arch["valid_model_variants"](variants):
+            msg = f"Choose distinct default_variants from {', '.join(arch['MODEL_PRECISIONS'])}"
+            raise ValueError(msg)
+        metadata["precision_source"] = "adapter"
+        settings["precisions"] = list(variants)
+    else:
+        plan = arch["precision_plan"](
+            metadata["device"]["sm"],
+            compensated=getattr(task, "compensated_fp16", False) is True,
+        )
+        settings["precisions"] = plan["suggested"]
+    return settings
+
+
 def _optimize(script: str, top: int, settings: dict[str, Any]) -> dict[str, Any]:
     with torch.inference_mode():
         scope = runpy.run_path(script)
@@ -645,21 +702,18 @@ def _optimize(script: str, top: int, settings: dict[str, Any]) -> dict[str, Any]
             raise TypeError(msg)
         task = prepare()
         device = torch.cuda.current_device()
-        metadata = _device_metadata(device)
-        if settings["precisions"] is None:
-            # The user's interpreter need not have HotKernel installed.
-            arch = runpy.run_path(str(Path(__file__).resolve().parents[1] / "device" / "arch.py"))
-            plan = arch["precision_plan"](
-                metadata["device"]["sm"],
-                compensated=getattr(task, "compensated_fp16", False) is True,
-            )
-            settings = {**settings, "precisions": plan["suggested"]}
+        metadata = {**_device_metadata(device), **_workload_metadata(task)}
+        settings = _search_settings(task, settings, metadata)
         search = runpy.run_path(str(Path(__file__).with_name("precision_search.py")))
 
+        # A single multi-token replay already contains thousands of events. Stacking
+        # several of them can overflow the trace buffers and hide device copies.
+        steps = 1 if metadata.get("generated_tokens_per_sample", 1) > 1 else 3
+
         def trace(call: Callable[[], object]) -> dict[str, Any]:
-            sample = _collect_trace(call, top, steps=3, model=True)
+            sample = _collect_trace(call, top, steps=steps, model=True)
             if warning := sample["movement"].get("warning"):
-                sample = _collect_trace(call, top, steps=3, model=True)
+                sample = _collect_trace(call, top, steps=steps, model=True)
                 sample["movement"]["previous_warning"] = warning
             return sample
 
@@ -670,11 +724,6 @@ def _optimize(script: str, top: int, settings: dict[str, Any]) -> dict[str, Any]
             profile=trace,
             trace_finalist=trace,
         )
-        label = getattr(task, "label", None)
-        if isinstance(label, str) and label.strip():
-            report["workload"] = label.strip()[:80]
-        if getattr(task, "serial_baseline", False) is True:
-            report["serial_baseline"] = True
         return {**metadata, **report}
 
 

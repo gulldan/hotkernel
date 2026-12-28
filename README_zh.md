@@ -35,6 +35,10 @@ Linux CPU 工具无需 GPU。用 `cpu-info` 查看可用的逻辑处理器，用
 默认测试 FP32，以及运行模型的 GPU 的 Tensor Core 原生支持的 FP16、FP8 和 INT8 路径。例如，Ampere 跳过 FP8，而 Ada 会测试 FP8。可用 `precisions` 指定测试列表。
 `max_loss=0` 要求每项平均分均不下降。
 可另设 `min_agreement` 限制搜索结果顺序的变化。只有 `status="confirmed"` 才表示加速通过验证。
+[LFM2.5 生成示例](docs/model-optimization.md#check-lfm2-generation-offline) 使用带缓存的 Transformers BF16
+作为基准，对比 CUDA Graph 回放和融合解码内核。首个词元的延迟与完整请求的吞吐量分开测量。
+只要有一个输出词元不同，就会拒绝该候选方案。
+
 详见 [E5 示例与自定义模型接口](docs/model-optimization.md)。
 
 ## 离线查看 Nsight 报告

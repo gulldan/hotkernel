@@ -344,7 +344,8 @@
     text-align: left;
   }
   .opt-name {
-    grid-column: 1 / 2;
+    grid-area: 1 / 1 / 2 / -1;
+    padding-right: 8rem;
   }
   .opt-status {
     grid-area: 1 / 2 / 2 / -1;

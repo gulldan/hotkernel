@@ -1,11 +1,14 @@
 const optimizationNotes = (entries) => entries.map((line) => `<p>${esc(line)}</p>`).join("");
 
-const precisionLabel = (name) =>
-  name
+function precisionLabel(name) {
+  if (name === "cuda-graph") return "CUDA Graph";
+  if (name === "cuda-graph-fused") return "Fused CUDA Graph";
+  return name
     .toUpperCase()
     .replace("FP16X3", "FP16×3")
     .replace(/^ONNX-/, "ONNX\u00a0")
     .replace(/^TRT-/, "TensorRT\u00a0");
+}
 
 function optimizationAdvice(architecture) {
   if (!architecture) return "";
@@ -134,16 +137,21 @@ function showMovement(run) {
     }
     const headers = run.serial_baseline
       ? ["Per group", "Serial", "Batched"]
-      : ["Per model call", "Baseline", "Finalist"];
+      : [run.generated_tokens_per_sample ? "Per prompt" : "Per model call", "Baseline", "Finalist"];
     byId("opt-flow-overview").innerHTML = overview.length
       ? table(headers, overview)
       : "<p>No matching events recorded.</p>";
     section.querySelector("details").hidden = !operations.length;
     byId("opt-flow-ops").innerHTML = table(headers, operations);
     section.querySelector(".note").textContent =
-      "Warmed development batch. Bars scale by row. " +
+      (run.generated_tokens_per_sample
+        ? "One development prompt after warmup. "
+        : "Warmed development batch. ") +
+      "Bars scale by row. " +
       [
-        "Kernel counts include copy kernels. Views share storage.",
+        run.generated_tokens_per_sample
+          ? "Kernel counts include copy kernels. Graph replay can hide views and casts."
+          : "Kernel counts include copy kernels. Views share storage.",
         "Times can overlap. A dash means no GPU time was recorded.",
         "Sync times cover explicit calls only. Graph replay can hide CPU work. A dash means no time was recorded.",
       ][index];
@@ -154,19 +162,26 @@ function showOptimization(run) {
   const { diagnosis, holdout, trials } = run;
   const confirmed = run.status === "confirmed";
   const queued = run.serial_baseline === true;
-  const before = queued ? "Serial FP32" : "Baseline";
+  const reference = run.reference_label ?? "FP32";
+  const tokens = run.generated_tokens_per_sample;
+  const first = tokens === 1;
+  const before = queued ? (run.reference_label ? "Serial" : "Serial FP32") : "Baseline";
   const after = queued ? "Batched" : "Candidate";
   const stages = holdout ? [holdout, ...trials] : trials;
   const minAgreement = run.min_agreement ?? 0;
   const hasAgreement = minAgreement > 0 || stages.some((t) => t.quality?.agreement);
-  const ranked = stages.some((t) => t.quality?.agreement?.ranked_top5 != null);
-  const matchLabel = ranked ? "Top 5 order" : "Min match";
+  const matchKey = ["ranked_top5", "exact_sequence"].find((key) =>
+    stages.some((t) => t.quality?.agreement?.[key] != null),
+  );
+  const matchLabel =
+    { ranked_top5: "Top 5 order", exact_sequence: "Exact match" }[matchKey] ?? "Min match";
   const points = (v) => (v > 0 && v < 0.0001 ? "&lt;0.01" : fmt(v * 100, 2));
   const fraction = (v) => {
     if (v === 1 || v === 0) return count(v * 100) + "%";
     return v >= 0.99995 ? "&gt;99.99%" : points(v) + "%";
   };
-  const precision = (trial) => esc(precisionLabel(trial.precision));
+  const precision = (trial) =>
+    esc(precisionLabel(trial.precision)).replace("CUDA Graph", "CUDA&nbsp;Graph");
   const limits = run.max_loss
     ? `Loss limit <b>${points(run.max_loss)}</b> percentage points per metric`
     : "No metric loss allowed";
@@ -182,6 +197,7 @@ function showOptimization(run) {
   function checkName(name) {
     if (name === "same_top1") return "Top&#8209;1";
     if (name === "ranked_top5") return "Ordered Top&#8209;5";
+    if (name === "exact_sequence") return first ? "First token" : "Full sequences";
     return esc(name.replaceAll("_", " "));
   }
 
@@ -205,6 +221,7 @@ function showOptimization(run) {
             .replaceAll("_", " ")
             .replace(/^top(\d+)$/i, "Top $1")
             .replace(/^hit(\d+)$/i, "Hit@$1")
+            .replace(/^next token accuracy$/, "Next-token accuracy")
             .replace(/^mrr(\d+)$/i, "MRR@$1"),
         ),
         fraction(scores.baseline),
@@ -216,7 +233,7 @@ function showOptimization(run) {
       ? "Quality check passed"
       : '<span class="caution">Quality check failed</span>';
     return `<div><h3>${result}</h3>${table(["Metric", before, after, "Change"], rows)}
-      <p class="small">${count(quality.samples)} samples · Changes in percentage points (pp)</p>
+      <p class="small">${count(quality.samples)} ${tokens ? "prompts" : "samples"} · Changes in percentage points (pp)</p>
       ${agreement(quality)}</div>`;
   }
 
@@ -227,16 +244,13 @@ function showOptimization(run) {
       timing.speedup_ab && timing.speedup_ba
         ? `<p class="small">Baseline first <b>${scale(timing.speedup_ab)}</b> · Candidate first <b>${scale(timing.speedup_ba)}</b></p>`
         : "";
-    const rows = [
-      ["Mean", time(baseline.mean_ms), time(candidate.mean_ms), scale(timing.speedup)],
-      [
-        "P95",
-        time(baseline.p95_ms),
-        time(candidate.p95_ms),
-        scale(baseline.p95_ms / candidate.p95_ms),
-      ],
-    ];
-    return `<div><h3>${count(timing.pairs)} paired batches</h3>
+    const rows = statistics.map(([name, metric]) => [
+      name,
+      time(baseline[metric]),
+      time(candidate[metric]),
+      scale(baseline[metric] / candidate[metric]),
+    ]);
+    return `<div><h3>${count(timing.pairs)} paired ${tokens ? "prompts" : "batches"}</h3>
       ${table(["Time", before, after, "Ratio"], rows)}
       <p class="small">95% interval for mean speedup <b>${scale(ci[0])} to ${scale(ci[1])}</b></p>
       ${order}</div>`;
@@ -259,8 +273,8 @@ function showOptimization(run) {
     const loss = quality
       ? Object.values(quality.metrics).reduce((worst, m) => Math.max(worst, m.loss), 0)
       : null;
-    const match = ranked
-      ? (quality?.agreement?.ranked_top5 ?? Infinity)
+    const match = matchKey
+      ? quality?.agreement?.[matchKey]
       : Object.values(quality?.agreement ?? {}).reduce(
           (minimum, v) => Math.min(minimum, v),
           Infinity,
@@ -295,21 +309,34 @@ function showOptimization(run) {
       ${measurements.map((trial) => row(trial, final)).join("")}</div>`;
   }
 
-  function bar(label, ms, max) {
-    if (!ms) return `<span>${label}</span>—`;
-    const width = (ms / max) * 100;
-    return `<span>${label}</span><i aria-hidden="true" style="--size:${width}%"></i>${time(ms)}`;
+  function bar(label, value, max, format) {
+    if (!value) return `<span>${label}</span>—`;
+    const width = (value / max) * 100;
+    return `<span>${label}</span><i aria-hidden="true" style="--size:${width}%"></i>${format(value)}`;
   }
 
   const root = byId("dashboard");
+  const statistics = [
+    ["Mean", "mean_ms"],
+    ["P95", "p95_ms"],
+  ];
+  if (first) statistics.splice(1, 0, ["P50", "p50_ms"]);
+  const heading = first
+    ? "Time to first token"
+    : tokens
+      ? "Generation time"
+      : queued
+        ? "Time per group"
+        : "Latency per batch";
   const explanation = diagnosis.evidence.length
-    ? detail("FP32 baseline profile", optimizationNotes(diagnosis.evidence))
+    ? detail(`${reference} baseline profile`, optimizationNotes(diagnosis.evidence))
     : "";
   const comparison = stages.length
     ? `<section>
-       <div class="section-head"><h2>${queued ? "Time per group" : "Latency per batch"}</h2>
-         <div class="switch" id="opt-stat" role="group" aria-label="Latency statistic">
-           <button>Mean</button><button>P95</button>
+       <div class="section-head"><h2 id="opt-heading">${heading}</h2>
+         <div class="switch" id="opt-stat" role="group" aria-label="Comparison metric">
+           ${statistics.map(([name]) => `<button>${name}</button>`).join("")}
+           ${tokens > 1 ? "<button>Tokens/s</button>" : ""}
          </div>
        </div>
        ${holdout ? group("Held-out check", [holdout], true) : ""}
@@ -320,31 +347,47 @@ function showOptimization(run) {
   const gain = queued ? "higher throughput with" : "faster with";
   const title = confirmed
     ? `<em>${fmt(holdout.timing.speedup, 2)}×</em> ${gain} ${precision(holdout)}`
-    : "Keep the FP32 baseline";
-  const throughput =
-    holdout?.timing && holdout?.quality
-      ? (key) =>
-          count(
-            (1000 * holdout.quality.samples) / (holdout.timing.pairs * holdout.timing[key].mean_ms),
-          )
-      : null;
-  const rates = throughput
-    ? `<span><b>${throughput("baseline")} → ${throughput("candidate")}</b> samples/s</span>`
-    : "";
-  const queueNote = queued
-    ? "<span>Serial FP32 vs one ready batch. Queue wait is excluded.</span>"
-    : "";
+    : `Keep the ${esc(reference)} baseline`;
+  const tokenRate = (side) => side.tokens_per_second ?? (1000 * tokens) / side.mean_ms;
+  function rates() {
+    if (!holdout?.timing || !holdout.quality) return "";
+    const { baseline, candidate, pairs } = holdout.timing;
+    const pair = (format) => `<b>${format(baseline)} → ${format(candidate)}</b>`;
+    if (first) {
+      return ["p50", "p95"]
+        .map(
+          (stat) =>
+            `<span>${stat.toUpperCase()} ${pair((side) => time(side[`${stat}_ms`]))}</span>`,
+        )
+        .join("");
+    }
+    if (tokens) return `<span>${pair((side) => fmt(tokenRate(side)))}&nbsp;tokens/s</span>`;
+    return `<span>${pair((side) => count((1000 * holdout.quality.samples) / (pairs * side.mean_ms)))}&nbsp;samples/s</span>`;
+  }
+  const exact = holdout?.quality?.agreement?.exact_sequence;
+  const showExact = tokens && exact != null && Object.keys(holdout.quality.agreement).length === 1;
+  const matches = showExact
+    ? `<p class="opt-agreement"><span><b class="${exact < minAgreement ? "caution" : ""}">${fraction(exact)}</b> of ${first ? "first tokens" : "sequences"} matched ${esc(reference)}.</span></p>`
+    : agreement(holdout?.quality);
+  const baselineNote = queued
+    ? `<span>Serial ${esc(reference)} vs one ready batch. Queue wait is excluded.</span>`
+    : confirmed && run.reference_label && !showExact
+      ? `<span>Baseline · ${esc(reference)}</span>`
+      : "";
   const requirement = minAgreement
     ? `<span>Required agreement <b>${fraction(minAgreement)}</b> per check</span>`
     : hasAgreement
       ? "<span>No minimum agreement required</span>"
       : "";
+  const thresholds = `<span>${limits}</span>${requirement}`;
+  const summary = `${rates()}<span>${esc(diagnosis.scope)}</span>${baselineNote}`;
   root.innerHTML = `<div class="optimization${hasAgreement ? " opt-matches" : ""}">
-    ${lead(title, `${queueNote}${rates}<span>${esc(diagnosis.scope)}</span><span>${limits}</span>${requirement}`)}
-    ${agreement(holdout?.quality)}
+    ${lead(title, tokens ? summary : summary + thresholds)}
+    ${matches}
     ${comparison}
     <section id="opt-flow" hidden></section>
     ${optimizationAdvice(run.architecture)}
+    ${tokens ? detail("Quality requirements", `<p class="opt-agreement">${thresholds}</p>`) : ""}
     ${explanation}
     ${diagnosis.finalist ? detail("Finalist profile", optimizationNotes([diagnosis.finalist.headline, ...diagnosis.finalist.evidence])) : ""}
     <div class="opt-limits">${optimizationNotes(diagnosis.limitations)}</div>
@@ -353,25 +396,34 @@ function showOptimization(run) {
   if (!stages.length) return;
   const rows = root.querySelectorAll(".opt-trial");
   bindRows(byId("opt-stat"), (index) => {
-    const metric = index === 0 ? "mean_ms" : "p95_ms";
+    const metric = statistics[index]?.[1];
+    const measure = (side) => side && (metric ? side[metric] : tokenRate(side));
     const max = stages.reduce(
-      (n, { timing }) => Math.max(n, timing?.baseline[metric] || 0, timing?.candidate[metric] || 0),
+      (n, { timing }) =>
+        Math.max(n, measure(timing?.baseline) || 0, measure(timing?.candidate) || 0),
       0,
     );
     rows.forEach((element, i) => {
       const timing = stages[i].timing;
-      const baseline = timing?.baseline[metric];
-      const candidate = timing?.candidate[metric];
+      const baseline = measure(timing?.baseline);
+      const candidate = measure(timing?.candidate);
       const [left, right] = element.querySelectorAll(".opt-time");
-      left.innerHTML = bar(before, baseline, max);
-      right.innerHTML = bar(after, candidate, max);
-      const ratio = index === 0 ? timing?.speedup : baseline / candidate;
+      left.innerHTML = bar(before, baseline, max, metric ? time : fmt);
+      right.innerHTML = bar(after, candidate, max, metric ? time : fmt);
+      const ratio = metric ? baseline / candidate : candidate / baseline;
       element.querySelector(".opt-ratio").textContent =
         ratio >= 10 ? fmt(ratio, 2) + "×" : scale(ratio);
     });
-    byId("opt-caption").textContent =
-      index === 0
-        ? "Each row compares the same batches in alternating order. Open a row to inspect scores and timing."
-        : "95% of batches finished within the P95 time. Decisions use mean latency.";
+    const caption = byId("opt-caption");
+    if (tokens) {
+      const length = first ? "the first token" : `${count(tokens)}\u00a0output\u00a0tokens`;
+      caption.textContent = `Inputs start on the GPU. Each call processes one prompt and generates ${length}.`;
+      byId("opt-heading").textContent = metric ? heading : "Output tokens/s";
+    } else {
+      caption.textContent =
+        index === 0
+          ? "Each row compares the same batches in alternating order. Open a row to inspect scores and timing."
+          : "95% of batches finished within the P95 time. Decisions use mean latency.";
+    }
   });
 }
