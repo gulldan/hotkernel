@@ -4,6 +4,12 @@ Profile Linux CPU programs and NVIDIA GPU workloads. Compare implementations on 
 
 [Русский](README.ru.md) · [中文](README_zh.md) · [Tool reference](docs/reference.md#tool-reference-and-optional-dependencies) · [Apache 2.0](LICENSE)
 
+## Which speedup would you keep?
+
+In this E5 retrieval run, INT8 was fast but often changed the order of the first five results. FP16 kept the first result on all 1,768 held-out queries and the top five in order on 97.4%. Mean time per batch of 16 fell from **13.37 ms to 3.15 ms** across 112 paired batches. The RTX 4090 was shared, so timings can vary.
+
+![HotKernel's offline report confirms FP16 at 4.24× on held-out data. The development checks reject FP8 and INT8 on ranking quality.](docs/preview/e5.png)
+
 ## Run locally
 
 Use Python 3.11+ and [uv](https://docs.astral.sh/uv/). From the repository root, inspect the bundled Nsight exports without a GPU.
