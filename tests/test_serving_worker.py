@@ -44,6 +44,7 @@ def test_replay_refills_open_slots_and_reverses_order() -> None:
     assert [s["id"] for s in runs[0]["samples"]] == ["b", "c", "a"]
     assert [s["id"] for s in runs[1]["samples"]] == ["c", "b", "a"]
     assert all(r["wall"] > 0 for r in runs)
+    assert [r["peak"] for r in runs] == [2, 1]
 
 
 def test_timeout_closes_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

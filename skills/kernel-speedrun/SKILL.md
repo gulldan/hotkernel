@@ -35,6 +35,9 @@ For concurrent vLLM or SGLang traffic, call `optimize_serving` with a local mode
 tokenized workload. Put the reference engine first. Check `experiment="control"` and
 try `replay="invariant"` if outputs vary. Use `experiment="prefix"` to measure cache hits
 from a cold start per pass or `experiment="tune"` to test scheduling and fusion.
+For BF16 LFM2.5-350M on Ada, use `experiment="lfm_cuda"` with vLLM 0.36.0 first,
+`replay="invariant"` and up to 16 clients. Compare the kernel alone, scheduling
+alone and both together. Keep each checkpoint and engine in its own process.
 Compare requests/s at fixed concurrency, P95 reply time and full token agreement across
 repeats. If the reference changes its own
 answers, report the instability and keep the current settings. Recommend `selected` only

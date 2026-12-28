@@ -77,6 +77,13 @@ def command(worker: Path, request: Path, output: Path) -> list[str]:
     batch_mode = "--env=VLLM_BATCH_INVARIANT"
     if "replay" in plan:
         batch_mode += "=1" if plan["replay"] == "invariant" else "=0"
+    plugin: list[str] = []
+    if plan.get("settings", {}).get("worker_cls") == "hotkernel_lfm.LfmWorker":
+        module = Path(__file__).resolve().parents[1] / "src/hotkernel/workers/hotkernel_lfm.py"
+        plugin = [
+            *_mount(module.resolve(strict=True), "/opt/hotkernel/hotkernel_lfm.py"),
+            "--env=PYTHONPATH=/opt/hotkernel",
+        ]
     args = [
         "run",
         "--rm",
@@ -98,6 +105,7 @@ def command(worker: Path, request: Path, output: Path) -> list[str]:
         "--env=GLOO_SOCKET_IFNAME=lo",
         "--env=NCCL_SOCKET_IFNAME=lo",
         batch_mode,
+        *plugin,
         *(f"--env={key}" for key in _ENV if key in os.environ),
         *_mount(worker.resolve(strict=True), "/worker.py"),
         *_mount(request.absolute(), "/request.json"),

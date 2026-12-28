@@ -241,12 +241,40 @@ of measurements. The image and PyPI package can ship different CUDA, PyTorch
 or Transformers builds even at the same engine version. Recheck token equality
 and throughput separately after upgrades.
 
+## Test LFM2.5-350M on Ada
+
+Use the pinned Docker launcher above. For MCP set `experiment="lfm_cuda"`,
+`replay="invariant"` and `engines=["vllm"]`. Append `"sglang"` to measure a
+separate SGLang control with 4,096-token chunks.
+
+```sh
+HOTKERNEL_VLLM_PYTHON="$PWD/scripts/vllm_docker.py" \
+  .venv/bin/hotkernel --offline optimize-serving /models/LFM2.5-350M /data/requests.json \
+  --engines vllm --experiment lfm_cuda --replay invariant --concurrency 16 \
+  --repeats 4 --summary --save results/lfm.json --html results/lfm.html
+```
+
+The four vLLM trials isolate two changes against the same 4,096-token control.
+
+* **CUDA projections** use smaller Triton tiles for batches of up to 16 decoding
+  requests. All 64 dense projections and the vocabulary head keep BF16 weights,
+  FP32 accumulation and a fixed reduction step of 64. The worker checks the
+  projection layout, GPU capability (8.9) and vLLM version (0.36.0).
+* **Scheduling** limits each step to 2,048 tokens and captures more intermediate
+  CUDA graph sizes to reduce padding. The context window stays unchanged.
+
+Use a second workload for validation. Check the first pass separately for
+compilation delays. Token equality includes the stop token or the full output at
+the length limit. Review limit hits before interpreting that as answer quality.
+The candidate lives only in its worker process.
+
 ## Choose an experiment and a replay policy
 
 | `experiment` | What changes |
 | --- | --- |
 | `control` | Only the tuned reference of each requested engine runs. Start here to check repeatability. |
 | `prefix` | Compare each reference with prefix caching enabled. Skip the cache variant if no prompts share a start. |
+| `lfm_cuda` | Test the LFM projections, scheduler and both together. Requires vLLM first, invariant replay and up to 16 clients. |
 | `tune` (default) | Test queue scheduling, CUDA graphs, prefill chunk sizes and layer fusion. Prefix reuse is off. |
 
 For an isolated cache comparison, run one engine at a time. The first trial is
@@ -260,7 +288,9 @@ every pass. A high hit rate alone cannot qualify a candidate.
 | `fixed` | Wait for a whole group to finish before starting the next. This fixes group membership, not internal scheduling. |
 | `invariant` | Refill continuously with the engine's batch-independent inference option requested. |
 
-Always compare like policies. The first pass uses file order, the second reverses
+Compare like policies. Workers record peak in-flight requests for each pass.
+HotKernel rejects captures that report a peak different from the expected client
+count. The first pass uses file order, the second reverses
 it, then the order alternates. The seed defaults to 42. Greedy sampling, fixed
 groups and a seed alone cannot guarantee identical results. The invariant mode
 requests [vLLM batch invariance](https://docs.vllm.ai/en/stable/features/batch_invariance/)

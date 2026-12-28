@@ -25,6 +25,8 @@ Result = dict[str, Any]
 _WORKER = Path(__file__).resolve().parents[1] / "workers" / "serving.py"
 
 _FAILURES = {
+    "lfm cuda trials require": "Use vLLM 0.36.0 in invariant mode on an Ada GPU",
+    "expected the dense bf16 lfm": "Incompatible LFM projection layout",
     "illegal memory access": "CUDA reported an illegal memory access",
     "leave no gpu memory for the kv cache": "SGLang has no memory left for its KV cache",
     "out of memory": "Insufficient memory",

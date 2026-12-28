@@ -220,9 +220,20 @@ async def _replay(
 async def _timed_pass(
     plan: Record, requests: list[Record], one: Callable[[Record], Coroutine[Any, Any, Record]]
 ) -> Record:
+    active = peak = 0
+
+    async def timed(q: Record) -> Record:
+        nonlocal active, peak
+        active += 1
+        peak = max(active, peak)
+        try:
+            return await one(q)
+        finally:
+            active -= 1
+
     async def worker(pending: Iterator[Record], samples: list[Record]) -> None:
         for q in pending:
-            response = await one(q)
+            response = await timed(q)
             samples.append(response)
 
     concurrency = plan["concurrency"]
@@ -233,13 +244,13 @@ async def _timed_pass(
     if plan.get("replay") == "fixed":
         while wave := list(itertools.islice(pending, concurrency)):
             async with asyncio.TaskGroup() as group:
-                tasks = [group.create_task(one(q)) for q in wave]
+                tasks = [group.create_task(timed(q)) for q in wave]
             samples.extend(task.result() for task in tasks)
     else:
         async with asyncio.TaskGroup() as group:
             for _ in range(concurrency):
                 group.create_task(worker(pending, samples))
-    return {"wall": perf_counter() - start, "samples": samples}
+    return {"wall": perf_counter() - start, "samples": samples, "peak": peak}
 
 
 def _order(queries: list[Record], plan: Record) -> Iterator[tuple[int | None, list[Record]]]:

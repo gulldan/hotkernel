@@ -377,7 +377,7 @@ def _set_valid(data: Record, *, observed: bool) -> bool:
         and all(
             isinstance(data[k], str) and data[k].strip() for k in ("precision", "replay", "order")
         )
-        and (observed or data["experiment"] in {"control", "tune", "prefix"})
+        and (observed or data["experiment"] in {"control", "tune", "prefix", "lfm_cuda"})
     ):
         return False
     return bool(

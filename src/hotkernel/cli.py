@@ -252,9 +252,9 @@ def _serving_command(
     _engine_options(parser, "JSON file with tokenized warmup and measured requests.")
     parser.add_argument(
         "--experiment",
-        choices=("tune", "control", "prefix"),
+        choices=("tune", "control", "prefix", "lfm_cuda"),
         default="tune",
-        help="Tune, check repeatability or compare cold-start prefix caching.",
+        help="Choose scheduling, controls, prefix reuse or the LFM CUDA trial on Ada.",
     )
     parser.add_argument("--seed", type=int, default=42, help="Engine and Python hash seed.")
     parser.add_argument(

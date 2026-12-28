@@ -63,6 +63,11 @@ def _check_run(run: Result, workload: Workload, concurrency: int) -> Tokens:
     if not _positive(wall) or not isinstance(samples, list) or len(samples) != len(workload.limits):
         msg = "Expected positive wall time and one answer for every query."
         raise ValueError(msg)
+    if "peak" in run and (
+        type(run["peak"]) is not int or run["peak"] != min(concurrency, len(samples))
+    ):
+        msg = "Measured client concurrency did not reach the requested load."
+        raise ValueError(msg)
     answers: Tokens = {}
     for row in samples:
         rid = row["id"]

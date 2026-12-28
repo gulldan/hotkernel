@@ -17,6 +17,7 @@ _MAX_CONCURRENCY = 64
 _MIN_REPEATS = 2
 _MAX_REPEATS = 10
 _SHORT_CHUNK = 512
+_LFM_CONCURRENCY = 16
 _MIN_CONTEXT = 32
 _TOKEN_MAX = 2**31 - 1
 _MAX_SIZES = 16
@@ -235,11 +236,18 @@ class Search:
         ):
             msg = "Use auto or a supported SGLang attention backend."
             raise ValueError(msg)
-        if self.experiment not in ("tune", "control", "prefix"):
-            msg = "Choose tune, control or prefix for experiment."
+        if self.experiment not in ("tune", "control", "prefix", "lfm_cuda"):
+            msg = "Choose tune, control, prefix or lfm_cuda for experiment."
             raise ValueError(msg)
         if self.replay not in ("continuous", "fixed", "invariant") or not _token(self.seed):
             msg = "Choose continuous, fixed or invariant replay and a nonnegative 31-bit seed."
+            raise ValueError(msg)
+        if self.experiment == "lfm_cuda" and (
+            self.engines[0] != "vllm"
+            or self.replay != "invariant"
+            or self.concurrency > _LFM_CONCURRENCY
+        ):
+            msg = "lfm_cuda requires vLLM first, invariant replay and at most 16 active requests."
             raise ValueError(msg)
         if self.kv_cache_mib is not None and (
             type(self.kv_cache_mib) is not int or self.kv_cache_mib <= 0
@@ -267,6 +275,12 @@ class Search:
         trials = []
         for name in self.engines:
             control, *tuning = plans[name](dense, chunk)
+            if self.experiment == "lfm_cuda":
+                if name == "vllm":
+                    trials.extend(_lfm_trials(control))
+                else:
+                    trials.append(tuning[0].align_prefill(4096))
+                continue
             trials.append(control)
             if self.experiment == "tune":
                 trials.extend(tuning)
@@ -344,3 +358,21 @@ class Search:
             Trial("sglang", f"SGLang chunk {chunk}", tuned),
             Trial("sglang", "SGLang serial schedule", tuned | {"disable_overlap_schedule": True}),
         ]
+
+
+def _lfm_trials(control: Trial) -> list[Trial]:
+    """Isolate projection and scheduling effects against the same uncached control."""
+    kernel = {"worker_cls": "hotkernel_lfm.LfmWorker"}
+    prefill = [1, 2, 4, 8, 16, 32, 64, *range(128, 1025, 128), *range(1280, 2049, 256)]
+    scheduled = control.settings | {
+        "enable_chunked_prefill": True,
+        "max_num_batched_tokens": prefill[-1],
+        "compilation_config": control.settings["compilation_config"]
+        | {"prefill_cudagraph_capture_token_sizes": prefill},
+    }
+    return [
+        control,
+        Trial("vllm", "vLLM LFM CUDA", control.settings | kernel),
+        Trial("vllm", "vLLM chunk 2048", scheduled),
+        Trial("vllm", "vLLM LFM CUDA 2048", scheduled | kernel),
+    ]

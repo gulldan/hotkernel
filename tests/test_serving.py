@@ -558,3 +558,85 @@ def test_missing_task_does_not_start_engine(options: Record, worker: Mock) -> No
     result = optimize_serving(**options, by_category=True)
     assert "category" in result["error"]
     worker.assert_not_called()
+
+
+def test_lfm_mcp_isolates_kernel_and_scheduler(
+    options: Record, worker: Mock, tmp_path: Path
+) -> None:
+    config = {
+        "architectures": ["Lfm2ForCausalLM"],
+        "model_type": "lfm2",
+        "hidden_size": 1024,
+        "num_hidden_layers": 16,
+        "vocab_size": 65536,
+    }
+    (Path(options["model"]) / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    saved = tmp_path / "lfm.json"
+    options.update(experiment="lfm_cuda", replay="invariant", save=str(saved))
+    service = server._mcp_server(offline=True)
+    response = anyio.run(service.call_tool, "optimize_serving", options)
+    assert isinstance(response, types.CallToolResult)
+    data = response.structured_content
+    assert data
+    assert not response.is_error
+    base, kernel, scheduled, both, sglang = data["trials"]
+    patch = {"worker_cls": "hotkernel_lfm.LfmWorker"}
+    assert kernel["settings"] == base["settings"] | patch
+    assert both["settings"] == scheduled["settings"] | patch
+    assert base["settings"]["max_num_batched_tokens"] == 4096
+    assert scheduled["settings"]["max_num_batched_tokens"] == 2048
+    graphs = scheduled["settings"]["compilation_config"]["prefill_cudagraph_capture_token_sizes"]
+    assert graphs == sorted(set(graphs))
+    assert graphs[-1] == 2048
+    assert "worker_cls" not in sglang["settings"]
+    assert sglang["settings"]["chunked_prefill_size"] == 4096
+    assert sglang["settings"]["enable_deterministic_inference"]
+    assert scheduled["status"] == "rejected"
+    assert "responses differed" in scheduled["reason"]
+    assert worker.call_count == 6
+    assert explain_result(str(saved)) == data
+    result = anyio.run(
+        service.call_tool,
+        "report_results",
+        {"results": [str(saved)], "output": str(tmp_path / "report.html")},
+    )
+    assert isinstance(result, types.CallToolResult)
+    assert not result.is_error
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"replay": "continuous"},
+        {"engines": ["sglang"]},
+        {"engines": ["sglang", "vllm"]},
+        {"concurrency": 17},
+        {},
+    ],
+)
+def test_lfm_rejects_incompatible_models_and_modes_before_launch(
+    options: Record, worker: Mock, settings: Record
+) -> None:
+    options.update(experiment="lfm_cuda", replay="invariant")
+    result = optimize_serving(**(options | settings))
+    assert "lfm_cuda" in result["error"]
+    worker.assert_not_called()
+
+
+@pytest.mark.parametrize("peak", [True, 0, 1, 3])
+def test_underfilled_and_invalid_captures_cannot_win(
+    options: Record, worker: Mock, peak: int
+) -> None:
+    def underload(cmd: list[str], *, timeout: int, env: Record) -> Record:
+        result = _worker(cmd, timeout=timeout, env=env)
+        output = Path(cmd[-1])
+        raw = json.loads(output.read_bytes())
+        if raw["name"] != "vLLM tuned":
+            raw["runs"][0]["peak"] = peak
+        output.write_text(json.dumps(raw), encoding="utf-8")
+        return result
+
+    worker.side_effect = underload
+    data = optimize_serving(**options, engines=["vllm"])
+    assert data["status"] == "keep_baseline"
+    assert all("concurrency" in r["reason"] for r in data["trials"][1:])
