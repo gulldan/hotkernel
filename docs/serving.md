@@ -1,5 +1,8 @@
 # Can a different serving configuration handle more requests?
 
+For short answers copied from a document collection, [tune context and passage count](retrieval.md) against labeled questions.
+
+
 1. Run `analyze_serving` on the exact input tokens. This costs no GPU time.
 2. Check whether the reference repeats its own answers. If it varies, try batch
    invariance on the same model and compare both engines under that policy.
@@ -193,7 +196,8 @@ By default, vLLM reserves 1,024 MiB for its key/value cache. Change this with
 `kv_cache_mib` or pass `null` (CLI `--auto-kv-cache`) to let vLLM size the cache.
 `memory_fraction` defaults to 0.23 for SGLang and vLLM automatic sizing. A fixed
 cache takes precedence in vLLM. Neither setting caps total process memory.
-SGLang uses at least 40,960 token slots. Check free GPU memory before running.
+Set `sglang_memory_fraction` (CLI `--sglang-memory-fraction`) to override the SGLang
+static pool fraction independently. SGLang uses at least 40,960 token slots. Check free GPU memory before running.
 
 ### Use the official vLLM image
 

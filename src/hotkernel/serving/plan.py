@@ -199,6 +199,7 @@ class Search:
     replay: str = "continuous"
     seed: int = 42
     sglang_backend: str = "auto"
+    sglang_memory_fraction: float | None = None
 
     def __post_init__(self) -> None:
         """Validate the common limits before starting any process."""
@@ -218,6 +219,9 @@ class Search:
             and self.context >= _MIN_CONTEXT
         ):
             msg = "Use concurrency 1-64, repeats 2-10, max_model_len >=32 and timeout >0."
+            raise ValueError(msg)
+        if self.sglang_memory_fraction is not None and not 0 < self.sglang_memory_fraction < 1:
+            msg = "Use sglang_memory_fraction in (0, 1) or omit it to share memory_fraction."
             raise ValueError(msg)
         if self.sglang_backend not in (
             "auto",
@@ -326,7 +330,7 @@ class Search:
             "context_length": self.context,
             "max_running_requests": self.concurrency + max(8, self.concurrency // 2),
             "max_total_tokens": max(self.context, 40960),
-            "mem_fraction_static": self.fraction,
+            "mem_fraction_static": self.sglang_memory_fraction or self.fraction,
             "disable_overlap_schedule": False,
             "cuda_graph_bs_decode": self.sizes,
         }

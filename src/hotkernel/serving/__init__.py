@@ -84,6 +84,7 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     max_model_len: int = 4096,
     by_category: bool = False,
     memory_fraction: float = 0.23,
+    sglang_memory_fraction: float | None = None,
     kv_cache_mib: int | None = 1024,
     min_speedup: float = 1.03,
     timeout: int = 600,
@@ -97,7 +98,8 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     list and positive limit. Set HOTKERNEL_VLLM_PYTHON and HOTKERNEL_SGLANG_PYTHON
     for isolated engine environments. The first engine is the baseline (default vllm).
     vLLM uses a fixed KV cache in MiB. Use kv_cache_mib=null for automatic sizing
-    with memory_fraction. The fraction is not a hard cap on process memory.
+    with memory_fraction. Override SGLang separately with sglang_memory_fraction.
+    These fractions do not cap total process memory.
     Try scheduling, chunking, fusion and CUDA Graph settings at fixed concurrency.
     Use experiment=control to check repeatability, prefix for off vs reset-per-pass
     cache, or tune for scheduling trials. Replay continuous refills slots, fixed waits
@@ -126,6 +128,7 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
             replay,
             seed,
             sglang_backend,
+            sglang_memory_fraction,
         )
         path = Path(model).expanduser().resolve(strict=True)
         if not path.is_dir() or not (path / "config.json").is_file():

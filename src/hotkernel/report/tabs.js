@@ -1,6 +1,9 @@
 const kinds = __HOTKERNEL_KINDS__;
 const titles = runs.map((r, i) => {
   switch (kinds[i]) {
+    case "retrieval":
+      if (r.reader_margin != null) return "Early exit · " + r.concurrency + " active";
+      return r.concurrency === 1 ? "QA · Single request" : "QA · " + r.concurrency + " active";
     case "serving":
       if (r.experiment === "analysis") {
         if (!r.trials.length) return "Prefix estimate";
@@ -63,13 +66,16 @@ function show(index) {
       ? nsFile(r.source)
       : kinds[index] === "benchmark"
         ? r.device
-        : kinds[index] === "serving"
+        : ["serving", "retrieval"].includes(kinds[index])
           ? r.gpu || "Offline analysis"
           : r.device?.name || r.cpu?.model || (r.core != null ? "CPU " + r.core : "");
   byId("active-title").textContent = uniqueTitles[index];
   document.title = uniqueTitles[index] + " | HotKernel";
   const dashboard = byId("dashboard");
   switch (kinds[index]) {
+    case "retrieval":
+      showRetrieval(r);
+      break;
     case "serving":
       showServing(r);
       break;
@@ -97,6 +103,7 @@ function show(index) {
 }
 if (runs.length > 1) {
   const icons = {
+    retrieval: "M16 16l5 5M10 17a7 7 0 1 1 0-14 7 7 0 0 1 0 14Z",
     serving: "M3 4h18v6H3zM3 14h18v6H3zM6 7h2M6 17h2",
     optimization: "M3 6h18M3 12h12M3 18h7M15 17l2 2 5-6",
     benchmark: "M4 5h15v14H4zM8 15v-4m4 4V8m4 7v-2",
@@ -110,7 +117,7 @@ if (runs.length > 1) {
   document.body.classList.add("multi");
   uniqueTitles.forEach((title, index) => {
     const group = (i) =>
-      kinds[i] === "serving"
+      ["serving", "retrieval"].includes(kinds[i])
         ? "LLM"
         : ["model", "optimization", "nsight", "benchmark"].includes(kinds[i])
           ? "GPU"

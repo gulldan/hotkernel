@@ -17,7 +17,7 @@ mkdir -p build/quality
 uv run --locked --extra dev python - <<'PY' > build/quality/report.js
 from hotkernel.report import _page
 
-kinds = ["benchmark", "nsight", "search", "model", "optimization", "serving", "profile", "verify"]
+kinds = ["benchmark", "nsight", "search", "model", "optimization", "serving", "retrieval", "profile", "verify"]
 runs = [{"profile": {"kernels": []}} for _ in kinds]
 html = _page(runs, kinds)
 print(html.rsplit("<script>", 1)[1].split("</script>", 1)[0])

@@ -15,6 +15,7 @@ from hotkernel.profiling import insights
 from hotkernel.profiling.benchmark import summarize_graph
 from hotkernel.profiling.labels import kernel_label
 from hotkernel.report.optimization import validate_optimization
+from hotkernel.report.retrieval import validate_retrieval
 from hotkernel.report.serving import validate_serving
 from hotkernel.results import (
     FULL_WINDOW,
@@ -50,6 +51,9 @@ def _model(data: Result) -> bool:
 
 
 def _kind(data: Result) -> str:  # noqa: PLR0911 -- one branch per supported measurement
+    if data.get("kind") == "retrieval":
+        validate_retrieval(data)
+        return "retrieval"
     if data.get("kind") == "serving":
         validate_serving(data)
         return "serving"
@@ -126,7 +130,7 @@ def _model_view(run: Result) -> Result:
 def _page(runs: list[Result], kinds: list[str]) -> str:
     styles = [_ASSETS / "report.css"]
     scripts = [_ASSETS / "format.js"]
-    for view in ("serving", "optimization", "benchmark"):
+    for view in ("retrieval", "serving", "optimization", "benchmark"):
         if view in kinds:
             scripts.append(_ASSETS / f"{view}.js")
             styles.append(_ASSETS / f"{view}.css")
@@ -260,7 +264,7 @@ def report_results(  # noqa: PLR0913 -- keyword arguments are exposed as individ
 ) -> Result:
     """Turn saved results into an offline interactive HTML report without running workloads.
 
-    Use CPU, model, optimize_model, analyze_serving, optimize_serving, CUDA Graph or profile JSON,
+    Use CPU, model, optimize_model, serving, optimize_retrieval, CUDA Graph or profile JSON,
     Nsight CSV or SQLite exports,
     or native reports via local nsys/ncu, in tab order. Use device and time bounds
     only for Systems SQLite or .nsys-rep files. Times start at the device's first

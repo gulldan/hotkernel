@@ -61,6 +61,12 @@ def _model_summary(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _experiment(data: dict[str, Any]) -> dict[str, Any]:
+    if data.get("kind") == "retrieval":
+        from hotkernel.report.retrieval import validate_retrieval  # noqa: PLC0415
+        from hotkernel.retrieval import summary  # noqa: PLC0415
+
+        validate_retrieval(data)
+        return {**data, "summary": summary(data)}
     if data.get("kind") == "serving":
         from hotkernel.report.serving import validate_serving  # noqa: PLC0415
         from hotkernel.serving.summary import diagnosis, serving_summary  # noqa: PLC0415
@@ -80,7 +86,7 @@ def _experiment(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _explain(data: dict[str, Any]) -> dict[str, Any]:
-    if data.get("kind") in ("optimization", "serving"):
+    if data.get("kind") in ("optimization", "serving", "retrieval"):
         return _experiment(data)
     if data.get("schema") == 1 and "plan" in data and "trials" in data:
         result = summarize_search(data)

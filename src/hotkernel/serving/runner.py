@@ -26,6 +26,7 @@ _WORKER = Path(__file__).resolve().parents[1] / "workers" / "serving.py"
 
 _FAILURES = {
     "illegal memory access": "CUDA reported an illegal memory access",
+    "leave no gpu memory for the kv cache": "SGLang has no memory left for its KV cache",
     "out of memory": "Insufficient memory",
     "less than desired gpu memory utilization": "Insufficient free GPU memory at startup",
     "modulenotfounderror": "An engine dependency is missing",
@@ -71,7 +72,10 @@ class Runner:
     reference: list[Tokens] | None = None
     versions: dict[str, tuple[str, str]] = field(default_factory=dict)
 
-    def _worker(self, trial: Trial, index: int) -> Result:
+    def capture(
+        self, trial: Trial, index: int, *, batches: list[list[str]] | None = None
+    ) -> Result:
+        """Capture one engine launch, optionally timing separate sets of request IDs."""
         key = f"HOTKERNEL_{trial.engine.upper()}_PYTHON"
         python = os.environ.get(key) or os.environ.get("HOTKERNEL_PYTHON")
         if python is None or not python.strip():
@@ -90,6 +94,8 @@ class Runner:
             "repeats": self.search.repeats,
             "timeout_s": self.search.timeout,
         }
+        if batches is not None:
+            plan["batches"] = batches
         prefix = f"{index:02d}-{trial.engine}"
         request = self.directory / f"{prefix}.plan.json"
         output = self.directory / f"{prefix}.json"
@@ -147,7 +153,7 @@ class Runner:
         """Retain failures and keep them out of the ranking."""
         row = asdict(trial)
         try:
-            raw = self._worker(trial, index)
+            raw = self.capture(trial, index)
             stats, responses = measure(
                 raw,
                 self.workload,
@@ -178,7 +184,7 @@ class Runner:
     def _recheck(self, config: Trial, trials: list[Result]) -> None:
         baseline = trials[0]
         try:
-            raw = self._worker(config, len(trials))
+            raw = self.capture(config, len(trials))
             stats, _ = measure(
                 raw,
                 self.workload,

@@ -25,6 +25,7 @@ from hotkernel.models.summary import render_summary
 from hotkernel.profiling.insights import Order, View, inspect_nsight
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.report import check_output, render_report, report_results
+from hotkernel.retrieval import optimize_retrieval
 from hotkernel.runtime.process import DEFAULT_TIMEOUT
 from hotkernel.serving import analyze_serving, optimize_serving
 from hotkernel.suggestions import Variant, suggest_optimizations
@@ -248,30 +249,48 @@ def _serving_command(
             action="store_true",
             help="Report public task labels, timings and agreement.",
         )
-    parser.add_argument("model", help="Local model directory.")
-    parser.add_argument("workload", help="JSON file with tokenized warmup and measured requests.")
-    parser.add_argument(
-        "--engines",
-        nargs="+",
-        choices=("vllm", "sglang"),
-        help="Engines to test, baseline first (default: vllm sglang).",
-    )
-    parser.add_argument(
-        "--concurrency", type=int, default=16, help="Maximum active requests (default 16)."
-    )
+    _engine_options(parser, "JSON file with tokenized warmup and measured requests.")
     parser.add_argument(
         "--experiment",
         choices=("tune", "control", "prefix"),
         default="tune",
         help="Tune, check repeatability or compare cold-start prefix caching.",
     )
+    parser.add_argument("--seed", type=int, default=42, help="Engine and Python hash seed.")
+    parser.add_argument(
+        "--min-speedup", type=float, default=1.03, help="Required requests/s ratio in every pass."
+    )
+
+    retrieval = command(
+        "optimize-retrieval",
+        optimize_retrieval,
+        "Tune context and passage counts for extractive QA.",
+    )
+    _engine_options(retrieval, "JSON file with labeled tune and check questions.")
+    retrieval.set_defaults(concurrency=1, repeats=3, timeout=1200, replay="invariant")
+    retrieval.add_argument("--context-sizes", nargs="+", type=int, help="Token limits to test.")
+    retrieval.add_argument("--fragment-counts", nargs="+", type=int, help="Passage counts to test.")
+    retrieval.add_argument("--output-tokens", type=int, default=64, help="Reserved answer length.")
+    retrieval.add_argument("--reader", help="Optional local extractive QA model.")
+    retrieval.add_argument("--reader-margin", type=float, help="Stop after a strong first passage.")
+
+
+def _engine_options(parser: argparse.ArgumentParser, workload: str) -> None:
+    parser.add_argument("model", help="Local model directory.")
+    parser.add_argument("workload", help=workload)
     parser.add_argument(
         "--replay",
         choices=("continuous", "fixed", "invariant"),
         default="continuous",
         help="Refill slots, wait for fixed waves or request batch-invariant kernels.",
     )
-    parser.add_argument("--seed", type=int, default=42, help="Engine and Python hash seed.")
+    parser.add_argument(
+        "--engines",
+        nargs="+",
+        choices=("vllm", "sglang"),
+        help="Engines to test, baseline first (default: vllm sglang).",
+    )
+    parser.add_argument("--concurrency", type=int, default=16, help="Maximum active requests.")
     parser.add_argument(
         "--sglang-backend", default="auto", help="SGLang attention backend (auto by default)."
     )
@@ -283,6 +302,11 @@ def _serving_command(
         default=0.23,
         help="SGLang and automatic vLLM memory fraction.",
     )
+    parser.add_argument(
+        "--sglang-memory-fraction",
+        type=float,
+        help="Override only the SGLang static memory fraction.",
+    )
     cache = parser.add_mutually_exclusive_group()
     cache.add_argument("--kv-cache-mib", type=int, default=1024, help="Fixed vLLM KV cache in MiB.")
     cache.add_argument(
@@ -291,9 +315,6 @@ def _serving_command(
         dest="kv_cache_mib",
         const=None,
         help="Let vLLM size its KV cache from the memory fraction.",
-    )
-    parser.add_argument(
-        "--min-speedup", type=float, default=1.03, help="Required requests/s ratio in every pass."
     )
     parser.add_argument(
         "--timeout", type=int, default=DEFAULT_TIMEOUT, help="Seconds per worker trial."

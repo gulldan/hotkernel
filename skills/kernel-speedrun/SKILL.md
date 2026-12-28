@@ -25,6 +25,12 @@ within each scope. Skip a cache test if no complete blocks repeat at the target 
 Optional compatible captures are offline observations only. Keep `replay`, device, seed,
 precision, workload and load identical. Never turn an estimate into a measured gain.
 
+For English extractive QA, use `optimize_retrieval` on a local JSON workload with
+separate `tune` and `check` arrays. Each case has `question`, `documents` and `answers`.
+Compare matched loads and report exact answers, gains and losses, median, P95 and
+throughput including preparation. A reader-only result uses a separate model.
+Use `check[selected].policy` only for a confirmed result. Keep reports local.
+
 For concurrent vLLM or SGLang traffic, call `optimize_serving` with a local model and a
 tokenized workload. Put the reference engine first. Check `experiment="control"` and
 try `replay="invariant"` if outputs vary. Use `experiment="prefix"` to measure cache hits

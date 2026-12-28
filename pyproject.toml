@@ -41,6 +41,8 @@ packages = ["src/hotkernel"]
 [tool.hatch.build.targets.sdist]
 only-include = [
   "src/hotkernel", "skills", "examples", "tests", "scripts",
+  "docs/reference.md", "docs/serving.md", "docs/retrieval.md", "docs/model-optimization.md",
+  "docs/how-it-works.svg", "docs/how-it-works-dark.svg",
   "README.md", "README.ru.md", "README_zh.md", "LICENSE",
   "pyproject.toml", "uv.lock", "package.json", "bun.lock", "biome.json",
 ]

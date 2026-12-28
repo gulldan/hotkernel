@@ -20,11 +20,11 @@ hotkernel 是一个 MCP server 加一个 skill（`kernel-speedrun`），给 Clau
 
 MCP 客户端可调用 `report_results(results=["model.json", "results/energy/search.json"], output="results/review.html")`。向用户说明结果时，先给出主要结论和 `report` 指向的本地图表链接，再用通俗的语言说明测量的局限和下一步要测什么。请选择尚不存在的 `.html` 文件。报告内含原始测量数据、命令和路径。
 
-Linux CPU 工具无需 GPU。用 `cpu-info` 查看可用的逻辑处理器，用 `cpu-profile` 通过 perf 查找热点，再用 `cpu-verify` 交替运行两条命令并核对每次的完整标准输出。参见[测量方法](README.md#compare-linux-cpu-programs)和[音频示例](examples/cpu/README.md)。
+Linux CPU 工具无需 GPU。用 `cpu-info` 查看可用的逻辑处理器，用 `cpu-profile` 通过 perf 查找热点，再用 `cpu-verify` 交替运行两条命令并核对每次的完整标准输出。参见[测量方法](docs/reference.md#compare-linux-cpu-programs)和[音频示例](examples/cpu/README.md)。
 
 编译音频示例后，在仓库根目录运行 `uv run hotkernel cpu-search examples/cpu/energy.json --out-dir results/energy`。只运行可信的[计划](examples/cpu/energy.json)，每组参数的第一项构成基线。先在 `screen` 上筛选，再对一个候选在 `holdout` 上验证三次。三次加速比的 95% 置信区间下限都必须超过 1.01。如果启用 `audit`，完整输出必须一致，两对计时的中位加速比也必须大于 1.01。示例只改变同一段音频的重复次数，实际任务请使用独立的验证数据。
 
-运行 `uv run hotkernel cpu-report results/*/search.json --output results/cpu.html` 合并结果，离线打开 HTML 即可切换任务。若计划设置 `"stages": true`，程序应在 `HK_STAGES=1` 时将各阶段耗时（如 `{"read_ms":1,"model_ms":32}`）作为单行 JSON 写入标准错误。可用计划中的 `stage_labels` 和 `tips` 字典为每个 `*_ms` 字段指定名称和优化建议。点击阶段查看建议，滑块仅预测可能节省的时间。[详细说明](README.md#search-cpu-settings-and-read-the-report)
+运行 `uv run hotkernel cpu-report results/*/search.json --output results/cpu.html` 合并结果，离线打开 HTML 即可切换任务。若计划设置 `"stages": true`，程序应在 `HK_STAGES=1` 时将各阶段耗时（如 `{"read_ms":1,"model_ms":32}`）作为单行 JSON 写入标准错误。可用计划中的 `stage_labels` 和 `tips` 字典为每个 `*_ms` 字段指定名称和优化建议。点击阶段查看建议，滑块仅预测可能节省的时间。[详细说明](docs/reference.md#search-cpu-settings-and-read-the-report)
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg"><img alt="hotkernel 的工作流程：分析模型，隔离一个热点算子，了解这块 GPU，然后观察、修改、验证、保留或回滚，最后把胜出的版本放回模型" src="docs/how-it-works.svg"></picture>
 

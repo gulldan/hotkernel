@@ -203,33 +203,56 @@ async def _replay(
         async with asyncio.timeout(plan["timeout_s"]):
             return await query(q, f"hk{next(serial)}")
 
+    for q in warm:
+        await one(q)
+    runs: list[Record] = []
+    for index, requests in _order(queries, plan):
+        await asyncio.gather(*(one(warm[i % len(warm)]) for i in range(concurrency)))
+        if _prefix(plan):
+            await _clear(runtime, plan["engine"], plan["timeout_s"])
+        run = await _timed_pass(plan, requests, one)
+        if index is not None:
+            run["batch"] = index
+        runs.append(run)
+    return runs
+
+
+async def _timed_pass(
+    plan: Record, requests: list[Record], one: Callable[[Record], Coroutine[Any, Any, Record]]
+) -> Record:
     async def worker(pending: Iterator[Record], samples: list[Record]) -> None:
         for q in pending:
             response = await one(q)
             samples.append(response)
 
-    for q in warm:
-        await one(q)
-    runs: list[Record] = []
-    for repeat in range(plan["repeats"]):
-        await asyncio.gather(*(one(warm[i % len(warm)]) for i in range(concurrency)))
-        if _prefix(plan):
-            await _clear(runtime, plan["engine"], plan["timeout_s"])
-        pending = iter(queries if repeat % 2 == 0 else queries[::-1])
-        samples: list[Record] = []
+    concurrency = plan["concurrency"]
+    pending = iter(requests)
+    samples: list[Record] = []
 
-        start = perf_counter()
-        if plan.get("replay") == "fixed":
-            while wave := list(itertools.islice(pending, concurrency)):
-                async with asyncio.TaskGroup() as group:
-                    tasks = [group.create_task(one(q)) for q in wave]
-                samples.extend(task.result() for task in tasks)
-        else:
+    start = perf_counter()
+    if plan.get("replay") == "fixed":
+        while wave := list(itertools.islice(pending, concurrency)):
             async with asyncio.TaskGroup() as group:
-                for _ in range(concurrency):
-                    group.create_task(worker(pending, samples))
-        runs.append({"wall": perf_counter() - start, "samples": samples})
-    return runs
+                tasks = [group.create_task(one(q)) for q in wave]
+            samples.extend(task.result() for task in tasks)
+    else:
+        async with asyncio.TaskGroup() as group:
+            for _ in range(concurrency):
+                group.create_task(worker(pending, samples))
+    return {"wall": perf_counter() - start, "samples": samples}
+
+
+def _order(queries: list[Record], plan: Record) -> Iterator[tuple[int | None, list[Record]]]:
+    batches = plan.get("batches")
+    groups = [queries]
+    if batches:
+        by_id = {row["id"]: row for row in queries}
+        groups = [[by_id[k] for k in ids] for ids in batches]
+    for repeat in range(plan["repeats"]):
+        order = range(len(groups))
+        for index in order if repeat % 2 == 0 else reversed(order):
+            group = groups[index]
+            yield index if batches else None, group if repeat % 2 == 0 else group[::-1]
 
 
 def _runtime(plan: Record, runtime: Any) -> Record:  # noqa: ANN401 -- engine-specific API

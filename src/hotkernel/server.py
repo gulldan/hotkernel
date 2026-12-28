@@ -20,6 +20,7 @@ can read them instead of crashing):
   analyze_model measure a prepared model, profile hotspots, offer targets for hot ops, and
                 compare prepare_candidate() or torch.compile with the model as it is
   analyze_serving estimate shared prompts or inspect compatible traces without a GPU
+  optimize_retrieval tune context and passage count on labeled questions
   optimize_serving tune local vLLM and SGLang with matched concurrent requests
   optimize_model compare model variants and validate a finalist on held-out data
   profile_tensorrt measure an engine with trtexec or read its timing and layer exports
@@ -69,6 +70,7 @@ from hotkernel.profiling.reports import top_kernels
 from hotkernel.profiling.torch_profiler import torch_trace
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.report import report_results
+from hotkernel.retrieval import optimize_retrieval
 from hotkernel.roofline.tool import roofline
 from hotkernel.runtime.offline import is_offline
 from hotkernel.serving import analyze_serving, optimize_serving
@@ -94,6 +96,7 @@ _INSTRUCTIONS = (
     "optimize_model to compare model variants. Default to zero quality loss. "
     "Omit precisions for adapter defaults or native GPU formats. Check the trial results. "
     "For unchanged outputs use min_agreement=1 with an adapter comparing outputs to the reference. "
+    "For extractive QA tune the context and passage count with optimize_retrieval. "
     "For local vLLM and SGLang use optimize_serving. Keep the baseline on any failed gate. "
     "Report a winner only for status='confirmed'. For TensorRT use profile_tensorrt. "
     "For an isolated GPU target use gpu_info, bench, torch_trace, roofline and disasm, "
@@ -108,6 +111,13 @@ _INSTRUCTIONS = (
     "Sample shares are not predicted speedups. Do not claim a gain after a failed check. "
 )
 _WORKFLOWS = {
+    "retrieval": (
+        "Use optimize_retrieval with a trusted local model and the labeled workload at target. "
+        "Keep tuning and checking questions separate. Compare both engines at the same load. "
+        "Report exact answers, token F1, median, P95, rate and the number gained and lost. "
+        "Label reader-only extraction separately. Generation includes estimated preparation. "
+        "Use only selected when confirmed. Save the result and call report_results."
+    ),
     "serving": (
         "First call analyze_serving(workload=target) without a GPU. Check context.input_p95, "
         "input_max and max_requested against the documented model window. Include real tasks "
@@ -214,6 +224,7 @@ _TOOLS = (
     analyze_model,
     optimize_model,
     analyze_serving,
+    optimize_retrieval,
     optimize_serving,
     record,
     new_target,
@@ -226,7 +237,11 @@ def _mcp_server(*, offline: bool) -> MCPServer:
     from mcp.types import ToolAnnotations  # noqa: PLC0415 -- imported with the server
 
     from hotkernel.mcp_results import text_response  # noqa: PLC0415 -- needs MCP result types
-    from hotkernel.mcp_search import run_search, run_serving  # noqa: PLC0415 -- needs MCP Context
+    from hotkernel.mcp_search import (  # noqa: PLC0415 -- needs MCP Context
+        run_retrieval,
+        run_search,
+        run_serving,
+    )
 
     mode = (
         "Offline mode. Use local inputs and tools only. No downloads or remote services."
@@ -237,16 +252,26 @@ def _mcp_server(*, offline: bool) -> MCPServer:
     server.prompt()(bottleneck)
     read_only = ToolAnnotations(read_only_hint=True, open_world_hint=False, idempotent_hint=True)
     profile_queries = (inspect_nsight, suggest_optimizations)
+    searches = {
+        search_cpu.__name__: run_search,
+        optimize_serving.__name__: run_serving,
+        optimize_retrieval.__name__: run_retrieval,
+    }
     for func in _TOOLS:
         if offline and func is compare_hub:
             continue
-        if func in (*profile_queries, analyze_model, optimize_model, analyze_serving):
+        if func in (
+            *profile_queries,
+            analyze_model,
+            optimize_model,
+            analyze_serving,
+        ):
             annotations = read_only if func in profile_queries else None
             server.tool(structured_output=True, annotations=annotations)(text_response(func))
             continue
-        if func in (search_cpu, optimize_serving):
+        if func.__name__ in searches:
             server.tool(name=func.__name__, description=func.__doc__, structured_output=True)(
-                run_search if func is search_cpu else run_serving
+                searches[func.__name__]
             )
             continue
         annotations = read_only if func is explain_result else None
