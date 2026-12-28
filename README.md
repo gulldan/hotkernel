@@ -10,6 +10,8 @@ In this E5 retrieval run, INT8 was fast but often changed the order of the first
 
 ![HotKernel's offline report confirms FP16 at 4.24× on held-out data. The development checks reject FP8 and INT8 on ranking quality.](docs/preview/e5.png)
 
+Building on [Xinhua Gu’s HotKernel](https://github.com/gulldan/hotkernel/tree/5df1f7c6c9dbf6d79e7487b27edb487fbeeb66f2), I added [TensorRT profiling](https://github.com/gulldan/hotkernel/commit/7f7d48dab93943a001414369ca88363cc3343574), [Nsight metric selection for the RTX 4090 and GB10](https://github.com/gulldan/hotkernel/pull/11) and [whole-model comparisons that check the outputs](https://github.com/gulldan/hotkernel/pull/12).
+
 ## Run locally
 
 Use Python 3.11+ and [uv](https://docs.astral.sh/uv/). From the repository root, inspect the bundled Nsight exports without a GPU.
