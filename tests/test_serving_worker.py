@@ -250,3 +250,22 @@ def test_workload_change_rejected_before_loading_model(tmp_path: Path) -> None:
     path.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="changed"):
         serving._run({"workload": str(path), "workload_sha256": "0" * 64})
+
+
+@pytest.mark.parametrize("launched", [0, 3])
+def test_kernel_worker_reports_observed_shapes(
+    launched: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = {"engine": "vllm", "settings": {"worker_cls": "hotkernel_dense.DenseWorker"}}
+    stats = {"eligible_layers": 10, "launched_shapes": launched}
+    runtime = Mock()
+    runtime.collective_rpc = AsyncMock(return_value=[stats])
+    monkeypatch.setattr(serving, "_replay", AsyncMock(return_value=[]))
+    replay = serving._measure(plan, {}, AsyncMock(), runtime)
+    if launched:
+        _, metadata = asyncio.run(replay)
+        assert metadata["projections"] == stats
+    else:
+        with pytest.raises(RuntimeError, match="No active projections"):
+            asyncio.run(replay)
+    runtime.collective_rpc.assert_awaited_once_with("projection_stats")

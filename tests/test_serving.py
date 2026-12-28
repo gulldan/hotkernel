@@ -18,6 +18,7 @@ from hotkernel import cli, server
 from hotkernel.explain import explain_result
 from hotkernel.runtime import process
 from hotkernel.serving import optimize_serving
+from hotkernel.serving.plan import Search, read_workload
 
 Record = dict[str, Any]
 
@@ -46,6 +47,7 @@ def options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Record:
 def _round(wall: float) -> Record:
     return {
         "wall": wall,
+        "peak": 2,
         "samples": [
             {"id": "private-A", "ids": [8, 7], "first": 10, "elapsed": 160},
             {"id": "private-B", "ids": [9, 10], "first": 20, "elapsed": 200},
@@ -62,7 +64,7 @@ def _worker(cmd: list[str], *, timeout: int, env: Record) -> Record:
     assert env["HF_HUB_OFFLINE"] == env["TRANSFORMERS_OFFLINE"] == "1"
     assert timeout > 0
     assert Path(plan["workload"]).is_file()
-    wall = [1.0, 0.5, 0.3, 0.7, 0.65, 0.4, 0.8, 1.0][index]
+    wall = [1.0, 0.5, 0.3, 0.7, 0.65, 0.4, 0.8, 1.0, 0.9, 0.8, 1.0][index]
     runs = [_round(wall) for _ in range(plan["repeats"])]
     if index:
         runs[0]["samples"].reverse()
@@ -81,6 +83,8 @@ def _worker(cmd: list[str], *, timeout: int, env: Record) -> Record:
         "gpu": "RTX",
         "torch": "test",
     }
+    if plan["settings"].get("worker_cls") == "hotkernel_dense.DenseWorker":
+        raw["runtime"] = {"projections": {"eligible_layers": 7, "launched_shapes": 3}}
     Path(cmd[-1]).write_text(json.dumps(raw), encoding="utf-8")
     return {"returncode": 0, "stdout": "private output", "stderr": ""}
 
@@ -560,19 +564,20 @@ def test_missing_task_does_not_start_engine(options: Record, worker: Mock) -> No
     worker.assert_not_called()
 
 
-def test_lfm_mcp_isolates_kernel_and_scheduler(
-    options: Record, worker: Mock, tmp_path: Path
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"model_type": "unseen", "hidden_size": 768, "num_hidden_layers": 5},
+        {"text_config": {"vocab_size": 375, "architectures": ["DifferentDecoder"]}},
+    ],
+)
+def test_kernel_mcp_isolates_projections_and_scheduler(
+    options: Record, worker: Mock, tmp_path: Path, config: Record
 ) -> None:
-    config = {
-        "architectures": ["Lfm2ForCausalLM"],
-        "model_type": "lfm2",
-        "hidden_size": 1024,
-        "num_hidden_layers": 16,
-        "vocab_size": 65536,
-    }
     (Path(options["model"]) / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    saved = tmp_path / "lfm.json"
-    options.update(experiment="lfm_cuda", replay="invariant", save=str(saved))
+    saved = tmp_path / "kernels.json"
+    options.update(experiment="kernels", replay="invariant", save=str(saved))
     service = server._mcp_server(offline=True)
     response = anyio.run(service.call_tool, "optimize_serving", options)
     assert isinstance(response, types.CallToolResult)
@@ -580,16 +585,17 @@ def test_lfm_mcp_isolates_kernel_and_scheduler(
     assert data
     assert not response.is_error
     base, kernel, scheduled, both, sglang = data["trials"]
-    patch = {"worker_cls": "hotkernel_lfm.LfmWorker"}
+    patch = {"worker_cls": "hotkernel_dense.DenseWorker"}
     assert kernel["settings"] == base["settings"] | patch
     assert both["settings"] == scheduled["settings"] | patch
     assert base["settings"]["max_num_batched_tokens"] == 4096
-    assert scheduled["settings"]["max_num_batched_tokens"] == 2048
+    assert scheduled["settings"]["max_num_batched_tokens"] == 512
     graphs = scheduled["settings"]["compilation_config"]["prefill_cudagraph_capture_token_sizes"]
     assert graphs == sorted(set(graphs))
-    assert graphs[-1] == 2048
+    assert graphs[-1] == 512
     assert "worker_cls" not in sglang["settings"]
-    assert sglang["settings"]["chunked_prefill_size"] == 4096
+    assert "chunked_prefill_size" not in sglang["settings"]
+    assert "3 weight shapes executed" in data["summary"]
     assert sglang["settings"]["enable_deterministic_inference"]
     assert scheduled["status"] == "rejected"
     assert "responses differed" in scheduled["reason"]
@@ -610,29 +616,31 @@ def test_lfm_mcp_isolates_kernel_and_scheduler(
         {"replay": "continuous"},
         {"engines": ["sglang"]},
         {"engines": ["sglang", "vllm"]},
-        {"concurrency": 17},
-        {},
+        {"replay": "fixed"},
     ],
 )
-def test_lfm_rejects_incompatible_models_and_modes_before_launch(
+def test_kernels_reject_incompatible_replays_before_launch(
     options: Record, worker: Mock, settings: Record
 ) -> None:
-    options.update(experiment="lfm_cuda", replay="invariant")
+    options.update(experiment="kernels", replay="invariant")
     result = optimize_serving(**(options | settings))
-    assert "lfm_cuda" in result["error"]
+    assert "kernels" in result["error"]
     worker.assert_not_called()
 
 
-@pytest.mark.parametrize("peak", [True, 0, 1, 3])
+@pytest.mark.parametrize("peak", [None, True, 0, 1, 3])
 def test_underfilled_and_invalid_captures_cannot_win(
-    options: Record, worker: Mock, peak: int
+    options: Record, worker: Mock, peak: int | None
 ) -> None:
     def underload(cmd: list[str], *, timeout: int, env: Record) -> Record:
         result = _worker(cmd, timeout=timeout, env=env)
         output = Path(cmd[-1])
         raw = json.loads(output.read_bytes())
         if raw["name"] != "vLLM tuned":
-            raw["runs"][0]["peak"] = peak
+            if peak is None:
+                del raw["runs"][0]["peak"]
+            else:
+                raw["runs"][0]["peak"] = peak
         output.write_text(json.dumps(raw), encoding="utf-8")
         return result
 
@@ -640,3 +648,55 @@ def test_underfilled_and_invalid_captures_cannot_win(
     data = optimize_serving(**options, engines=["vllm"])
     assert data["status"] == "keep_baseline"
     assert all("concurrency" in r["reason"] for r in data["trials"][1:])
+
+
+@pytest.mark.parametrize(
+    ("length", "clients", "chunk"), [(3, 17, 512), (73, 24, 1024), (168, 16, 2048), (512, 64, 4096)]
+)
+def test_tuning_uses_observed_prompt_lengths_and_load(
+    options: Record, length: int, clients: int, chunk: int
+) -> None:
+    path = Path(options["workload"])
+    data = json.loads(path.read_bytes())
+    data["queries"] = [{"id": str(i), "prompt": [i] * length, "limit": 1} for i in range(clients)]
+    workload = read_workload(json.dumps(data).encode(), 4096, clients)
+    search = Search(("vllm",), clients, 2, 4096, 0.3, 1.03, 600, replay="invariant")
+    trials = search.trials(workload)
+    assert len({x.name for x in trials}) == len(trials)
+    assert sum("worker_cls" in t.settings for t in trials) == 2
+    selected = trials[-1].settings
+    assert selected["max_num_seqs"] == clients
+    assert selected["max_num_batched_tokens"] == chunk
+    assert selected["max_model_len"] == 4096
+    assert selected["compilation_config"]["prefill_cudagraph_capture_token_sizes"][-1] == chunk
+
+
+def test_inactive_kernel_cannot_win(options: Record, worker: Mock) -> None:
+    def inactive(cmd: list[str], *, timeout: int, env: Record) -> Record:
+        result = _worker(cmd, timeout=timeout, env=env)
+        output = Path(cmd[-1])
+        raw = json.loads(output.read_bytes())
+        raw.pop("runtime", None)
+        output.write_text(json.dumps(raw), encoding="utf-8")
+        return result
+
+    worker.side_effect = inactive
+    result = optimize_serving(**options, engines=["vllm"], experiment="kernels", replay="invariant")
+    assert result["status"] == "keep_baseline"
+    base, kernel, scheduled, both = result["trials"]
+    assert base["status"] == "baseline"
+    assert kernel["status"] == both["status"] == "failed"
+    assert "projection counts" in kernel["reason"]
+    assert scheduled["status"] == "rejected"
+
+
+def test_default_invariant_search_includes_kernels_only_for_vllm(
+    options: Record, worker: Mock
+) -> None:
+    data = optimize_serving(**options, replay="invariant")
+    trials = data["trials"]
+    assert len(trials) == 10
+    assert all(row["status"] != "failed" for row in trials)
+    assert worker.call_count == len(trials) + 1
+    assert [t["engine"] for t in trials if "worker_cls" in t["settings"]] == ["vllm", "vllm"]
+    assert all("worker_cls" not in t["settings"] for t in trials if t["engine"] == "sglang")

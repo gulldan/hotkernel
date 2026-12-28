@@ -9,6 +9,7 @@ from typing import Any
 
 from hotkernel.results import nonnegative
 from hotkernel.serving.measurement import verdict
+from hotkernel.serving.plan import EXPERIMENTS
 
 Record = dict[str, Any]
 
@@ -377,7 +378,7 @@ def _set_valid(data: Record, *, observed: bool) -> bool:
         and all(
             isinstance(data[k], str) and data[k].strip() for k in ("precision", "replay", "order")
         )
-        and (observed or data["experiment"] in {"control", "tune", "prefix", "lfm_cuda"})
+        and (observed or data["experiment"] in EXPERIMENTS)
     ):
         return False
     return bool(

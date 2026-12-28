@@ -78,10 +78,10 @@ def command(worker: Path, request: Path, output: Path) -> list[str]:
     if "replay" in plan:
         batch_mode += "=1" if plan["replay"] == "invariant" else "=0"
     plugin: list[str] = []
-    if plan.get("settings", {}).get("worker_cls") == "hotkernel_lfm.LfmWorker":
-        module = Path(__file__).resolve().parents[1] / "src/hotkernel/workers/hotkernel_lfm.py"
+    if plan.get("settings", {}).get("worker_cls") == "hotkernel_dense.DenseWorker":
+        module = Path(__file__).resolve().parents[1] / "src/hotkernel/workers/hotkernel_dense.py"
         plugin = [
-            *_mount(module.resolve(strict=True), "/opt/hotkernel/hotkernel_lfm.py"),
+            *_mount(module.resolve(strict=True), "/opt/hotkernel/hotkernel_dense.py"),
             "--env=PYTHONPATH=/opt/hotkernel",
         ]
     args = [

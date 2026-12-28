@@ -28,6 +28,7 @@ from hotkernel.report import check_output, render_report, report_results
 from hotkernel.retrieval import optimize_retrieval
 from hotkernel.runtime.process import DEFAULT_TIMEOUT
 from hotkernel.serving import analyze_serving, optimize_serving
+from hotkernel.serving.plan import EXPERIMENTS
 from hotkernel.suggestions import Variant, suggest_optimizations
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
@@ -252,9 +253,9 @@ def _serving_command(
     _engine_options(parser, "JSON file with tokenized warmup and measured requests.")
     parser.add_argument(
         "--experiment",
-        choices=("tune", "control", "prefix", "lfm_cuda"),
+        choices=EXPERIMENTS,
         default="tune",
-        help="Choose scheduling, controls, prefix reuse or the LFM CUDA trial on Ada.",
+        help="Test scheduling, controls, prefix reuse or BF16 CUDA projections.",
     )
     parser.add_argument("--seed", type=int, default=42, help="Engine and Python hash seed.")
     parser.add_argument(

@@ -102,11 +102,9 @@ Treat token IDs as private data.
    counts the longest **observed** input plus generation, including a terminal
    token when present. `empty_outputs` counts responses containing just an end
    token. These still consume time and count as completed requests. `output_tokens` and `output_p50` exclude that token.
-5. Treat longer architecture limits as separate stress tests. For example,
-   [LFM2.5-350M](https://huggingface.co/LiquidAI/LFM2.5-350M) advertises
-   32,768 tokens. A larger position limit in a config alone cannot establish
-   useful recall. If recall falls, try selecting passages locally. Include
-   retrieval time and score the resulting answers again.
+5. Test longer context limits separately. A position limit in a config alone
+   cannot establish useful recall. If recall falls, try selecting passages
+   locally. Include retrieval time and score the resulting answers again.
 
 ```sh
 for cap in 1 16; do
@@ -168,7 +166,7 @@ to `HOTKERNEL_PYTHON` if its engine-specific variable is unset.
 ```sh
 export HOTKERNEL_VLLM_PYTHON=/opt/vllm/bin/python
 export HOTKERNEL_SGLANG_PYTHON=/opt/sglang/bin/python
-hotkernel --offline optimize-serving /models/LFM2.5-350M /data/requests.json \
+hotkernel --offline optimize-serving /models/assistant /data/requests.json \
   --engines vllm sglang --concurrency 16 --repeats 2 --summary \
   --save results/serving.json --html results/serving.html
 ```
@@ -178,7 +176,7 @@ The agent can inspect the workload, then run the same experiment and render the 
 
 ```python
 analyze_serving(workload="/data/requests.json", block_sizes=[16, 32, 64])
-optimize_serving(model="/models/LFM2.5-350M", workload="/data/requests.json",
+optimize_serving(model="/models/assistant", workload="/data/requests.json",
                  engines=["vllm", "sglang"], concurrency=16, repeats=3,
                  experiment="control", replay="invariant", seed=42,
                  save="results/agent.json")
@@ -208,7 +206,7 @@ needs `uv`, Docker and the NVIDIA Container Toolkit. Use a local Docker daemon.
 ```sh
 docker pull vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
 export HOTKERNEL_VLLM_PYTHON="$PWD/scripts/vllm_docker.py"
-.venv/bin/hotkernel --offline optimize-serving /models/LFM2.5-350M /data/requests.json \
+.venv/bin/hotkernel --offline optimize-serving /models/assistant /data/requests.json \
   --engines vllm --experiment control --replay invariant --concurrency 16 \
   --repeats 3 --summary --save results/image.json --html results/image.html
 ```
@@ -241,32 +239,40 @@ of measurements. The image and PyPI package can ship different CUDA, PyTorch
 or Transformers builds even at the same engine version. Recheck token equality
 and throughput separately after upgrades.
 
-## Test LFM2.5-350M on Ada
+## Isolate CUDA kernels and scheduling
 
-Use the pinned Docker launcher above. For MCP set `experiment="lfm_cuda"`,
-`replay="invariant"` and `engines=["vllm"]`. Append `"sglang"` to measure a
-separate SGLang control with 4,096-token chunks.
+Use `experiment="kernels"` with vLLM first and `replay="invariant"`. This runs
+the reference, the kernel alone, scheduling alone and both together. The
+default `tune` search includes these trials when using vLLM with invariant
+replay. An optional SGLang control runs in a separate process.
 
 ```sh
 HOTKERNEL_VLLM_PYTHON="$PWD/scripts/vllm_docker.py" \
-  .venv/bin/hotkernel --offline optimize-serving /models/LFM2.5-350M /data/requests.json \
-  --engines vllm --experiment lfm_cuda --replay invariant --concurrency 16 \
-  --repeats 4 --summary --save results/lfm.json --html results/lfm.html
+  .venv/bin/hotkernel --offline optimize-serving /models/assistant /data/requests.json \
+  --engines vllm --experiment kernels --replay invariant --concurrency 16 \
+  --repeats 4 --summary --save results/kernels.json --html results/kernels.html
 ```
 
-The four vLLM trials isolate two changes against the same 4,096-token control.
+**Projections.** The worker examines the loaded tensors. It can replace
+standard vLLM linear operations on contiguous BF16 CUDA weights with output
+width divisible by 16 and input width divisible by 64. Triton chooses a tile
+from the batch size, output width and GPU multiprocessor count. FP32 accumulation
+uses the same reduction step of 64 across batches. Quantized layers, custom
+methods, embedding lookups and biased operations keep their engine path.
 
-* **CUDA projections** use smaller Triton tiles for batches of up to 16 decoding
-  requests. All 64 dense projections and the vocabulary head keep BF16 weights,
-  FP32 accumulation and a fixed reduction step of 64. The worker checks the
-  projection layout, GPU capability (8.9) and vLLM version (0.36.0).
-* **Scheduling** limits each step to 2,048 tokens and captures more intermediate
-  CUDA graph sizes to reduce padding. The context window stays unchanged.
+Check `runtime.projections` for eligible layers and the number of distinct
+weight shapes dispatched, including graph capture. A trial without any kernel
+launch is ineligible. The worker uses vLLM internals. Use the pinned image above
+or verify a compatible local build.
 
-Use a second workload for validation. Check the first pass separately for
-compilation delays. Token equality includes the stop token or the full output at
-the length limit. Review limit hits before interpreting that as answer quality.
-The candidate lives only in its worker process.
+**Scheduling.** Multiply the median input length by concurrency, clamp the
+result to 512–4,096 tokens and round down to a power of two. The scheduler
+tests this per-step budget with more CUDA graph sizes. The context window
+and generation limits stay fixed.
+
+Validate on a separate workload. Check the first pass for compilation delays
+and count outputs that hit their length limit. Exact agreement measures whether
+answers changed. Score task accuracy separately.
 
 ## Choose an experiment and a replay policy
 
@@ -274,8 +280,8 @@ The candidate lives only in its worker process.
 | --- | --- |
 | `control` | Only the tuned reference of each requested engine runs. Start here to check repeatability. |
 | `prefix` | Compare each reference with prefix caching enabled. Skip the cache variant if no prompts share a start. |
-| `lfm_cuda` | Test the LFM projections, scheduler and both together. Requires vLLM first, invariant replay and up to 16 clients. |
-| `tune` (default) | Test queue scheduling, CUDA graphs, prefill chunk sizes and layer fusion. Prefix reuse is off. |
+| `kernels` | Isolate BF16 projections and prompt scheduling. Requires vLLM first and invariant replay. |
+| `tune` (default) | Test scheduling, CUDA graphs, chunking and fusion. Includes projection trials for invariant vLLM. |
 
 For an isolated cache comparison, run one engine at a time. The first trial is
 always the reference for all ratios. Cache trials require a successful reset after
@@ -289,8 +295,8 @@ every pass. A high hit rate alone cannot qualify a candidate.
 | `invariant` | Refill continuously with the engine's batch-independent inference option requested. |
 
 Compare like policies. Workers record peak in-flight requests for each pass.
-HotKernel rejects captures that report a peak different from the expected client
-count. The first pass uses file order, the second reverses
+Live trials must report the expected peak concurrency. Offline analysis also
+accepts earlier traces without that field. The first pass uses file order, the second reverses
 it, then the order alternates. The seed defaults to 42. Greedy sampling, fixed
 groups and a seed alone cannot guarantee identical results. The invariant mode
 requests [vLLM batch invariance](https://docs.vllm.ai/en/stable/features/batch_invariance/)

@@ -35,9 +35,10 @@ For concurrent vLLM or SGLang traffic, call `optimize_serving` with a local mode
 tokenized workload. Put the reference engine first. Check `experiment="control"` and
 try `replay="invariant"` if outputs vary. Use `experiment="prefix"` to measure cache hits
 from a cold start per pass or `experiment="tune"` to test scheduling and fusion.
-For BF16 LFM2.5-350M on Ada, use `experiment="lfm_cuda"` with vLLM 0.36.0 first,
-`replay="invariant"` and up to 16 clients. Compare the kernel alone, scheduling
-alone and both together. Keep each checkpoint and engine in its own process.
+For vLLM with `replay="invariant"`, `tune` also tests BF16 CUDA projections.
+Use `experiment="kernels"` with vLLM first to isolate projections and scheduling.
+Check `runtime.projections.launched_shapes` before attributing a gain to CUDA.
+Keep each checkpoint and engine in its own process.
 Compare requests/s at fixed concurrency, P95 reply time and full token agreement across
 repeats. If the reference changes its own
 answers, report the instability and keep the current settings. Recommend `selected` only
@@ -55,13 +56,13 @@ and agreement, including any change to ordered results, then report latency and 
 interval. Compare `profile.movement` and `holdout.profile.movement` on the same warm batch.
 Separate transfers from views and copy kernels. For E5 record `--score-atol` when comparing
 similarity scores. Keep CUDA input/output timing separate from text-to-CPU timing.
-For fixed-length language generation, run `examples/lfm_generate.py` with local weights and texts.
+For fixed-length generation, use a workload compatible with the local checkpoint and tokenizer.
 Run `--tokens 1` for model time to first token and `--tokens 32` for full-request tokens/s including
 prompt processing. Use the same prompt length, fixed reference and preloaded GPU inputs.
 Check `exact_sequence` on both splits. One changed token rejects a candidate. Report whether
 decoding continued past EOS and whether graph capture was excluded. Keep queued throughput
 separate from single-request latency. Inspect CUDA Graph nodes with Nsight Systems if a
-replay trace has incomplete transfer counts. For LFM2 use `analyze_model` with the same arguments
+replay trace has incomplete transfer counts. Use `analyze_model` with the same arguments
 and `--profile-variant` followed by the confirmed variant to recapture the trace independently.
 For a direct E5 comparison, add `--portable-onnx` to the workload arguments so both engines use the full standard graph.
 For E5, request `onnx-fp32` and `onnx-fp16` for ONNX Runtime or `trt-fp32` and `trt-fp16`

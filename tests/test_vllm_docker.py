@@ -123,19 +123,19 @@ def test_worker_refuses_snapshot_links_outside_cache(
         launch()
 
 
-def test_only_lfm_trials_mount_the_fixed_worker_module(
+def test_only_dense_trials_mount_the_fixed_worker_module(
     launch: Callable[[], list[str]], tmp_path: Path
 ) -> None:
     request = tmp_path / "trial.json"
     plan = json.loads(request.read_bytes())
-    plan["settings"] = {"worker_cls": "hotkernel_lfm.LfmWorker"}
+    plan["settings"] = {"worker_cls": "hotkernel_dense.DenseWorker"}
     plan["replay"] = "invariant"
     request.write_text(json.dumps(plan), encoding="utf-8")
     argv = launch()
-    source = _SCRIPT.parents[1] / "src/hotkernel/workers/hotkernel_lfm.py"
-    assert f"type=bind,src={source},dst=/opt/hotkernel/hotkernel_lfm.py,readonly" in argv
+    source = _SCRIPT.parents[1] / "src/hotkernel/workers/hotkernel_dense.py"
+    assert f"type=bind,src={source},dst=/opt/hotkernel/hotkernel_dense.py,readonly" in argv
     assert "--env=PYTHONPATH=/opt/hotkernel" in argv
 
     plan["settings"] = {}
     request.write_text(json.dumps(plan), encoding="utf-8")
-    assert not any("hotkernel_lfm" in item or "PYTHONPATH" in item for item in launch())
+    assert not any("hotkernel_dense" in item or "PYTHONPATH" in item for item in launch())

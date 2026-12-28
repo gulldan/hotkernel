@@ -290,6 +290,23 @@ def _runtime(plan: Record, runtime: Any) -> Record:  # noqa: ANN401 -- engine-sp
     }
 
 
+async def _measure(
+    plan: Record,
+    data: Record,
+    query: Query,
+    runtime: Any,  # noqa: ANN401
+) -> tuple[list[Record], Record]:
+    runs = await _replay(plan, data, query, runtime)
+    metadata = _runtime(plan, runtime)
+    if plan["settings"].get("worker_cls") == "hotkernel_dense.DenseWorker":
+        (stats,) = await runtime.collective_rpc("projection_stats")
+        if not stats["launched_shapes"]:
+            msg = "No active projections in this worker."
+            raise RuntimeError(msg)
+        metadata["projections"] = stats
+    return runs, metadata
+
+
 def _run(plan: Record) -> Record:
     raw = Path(plan["workload"]).read_bytes()
     if "workload_sha256" in plan and hashlib.sha256(raw).hexdigest() != plan["workload_sha256"]:
@@ -311,8 +328,8 @@ def _run(plan: Record) -> Record:
     try:
         import torch  # noqa: PLC0415
 
-        replay = _replay(plan, data, query, runtime)
-        runs = (
+        replay = _measure(plan, data, query, runtime)
+        runs, metadata = (
             runtime.loop.run_until_complete(replay) if engine == "sglang" else asyncio.run(replay)
         )
         return {
@@ -327,7 +344,7 @@ def _run(plan: Record) -> Record:
                 "precision": "BF16",
                 "order": "alternating",
             },
-            "runtime": _runtime(plan, runtime),
+            "runtime": metadata,
             "version": version(engine),
             "torch": str(torch.__version__),
             "gpu": torch.cuda.get_device_name(0),

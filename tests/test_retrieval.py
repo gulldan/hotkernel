@@ -172,7 +172,12 @@ def _worker(cmd: list[str], *, timeout: int, env: Result) -> Result:
             {"id": k, "ids": [8 if fast else 9, 7], "first": 10, "elapsed": elapsed} for k in ids
         ]
         runs.extend(
-            {"batch": batch, "samples": samples[::-1], "wall": elapsed / 1000}
+            {
+                "batch": batch,
+                "samples": samples[::-1],
+                "wall": elapsed / 1000,
+                "peak": min(plan["concurrency"], len(samples)),
+            }
             for _ in range(plan["repeats"])
         )
     protocol = {k: plan[k] for k in ("model", "concurrency", "workload_sha256", "replay", "seed")}

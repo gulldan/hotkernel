@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from hotkernel.results import INPUT_ERRORS, read_json
 from hotkernel.runtime import process
 from hotkernel.serving.measurement import measure, verdict
+from hotkernel.serving.plan import DENSE_WORKER
 from hotkernel.serving.prefix import prefix_budget
 
 if TYPE_CHECKING:
@@ -25,8 +26,9 @@ Result = dict[str, Any]
 _WORKER = Path(__file__).resolve().parents[1] / "workers" / "serving.py"
 
 _FAILURES = {
-    "lfm cuda trials require": "Use vLLM 0.36.0 in invariant mode on an Ada GPU",
-    "expected the dense bf16 lfm": "Incompatible LFM projection layout",
+    "dense projections require": "Use batch invariance on a CUDA GPU with BF16 support",
+    "no eligible projections": "No eligible BF16 projections in this model",
+    "no active projections": "The worker did not execute the projection kernel",
     "illegal memory access": "CUDA reported an illegal memory access",
     "leave no gpu memory for the kv cache": "SGLang has no memory left for its KV cache",
     "out of memory": "Insufficient memory",
@@ -59,6 +61,19 @@ def _failure(engine: str, result: Result, log: Path) -> str:
     exit_code = f"{engine} exited with code {result['returncode']}"
     message = f"{reason} ({exit_code})" if reason is not None else exit_code
     return f"{message}. See {log.name} in evidence_dir if enabled."
+
+
+def _check_execution(trial: Trial, raw: Result) -> None:
+    if any("peak" not in run for run in raw["runs"]):
+        msg = "Missing measured client concurrency."
+        raise ValueError(msg)
+    if trial.settings.get("worker_cls") != DENSE_WORKER:
+        return
+    counts = raw.get("runtime", {}).get("projections", {})
+    layers, shapes = counts.get("eligible_layers"), counts.get("launched_shapes")
+    if type(layers) is not int or type(shapes) is not int or not 0 < shapes <= layers:
+        msg = "Missing or invalid CUDA projection counts."
+        raise ValueError(msg)
 
 
 @dataclass
@@ -145,6 +160,7 @@ class Runner:
         if self.gpu and raw["gpu"] != self.gpu:
             msg = "Workers reported different GPUs."
             raise ValueError(msg)
+        _check_execution(trial, raw)
         versions = raw["version"], raw["torch"]
         if self.versions.setdefault(trial.engine, versions) != versions:
             msg = "Engine or PyTorch version changed during the search."

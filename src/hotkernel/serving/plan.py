@@ -13,11 +13,12 @@ from typing import Any
 from hotkernel.serving.prefix import overlaps
 
 ENGINES = ("vllm", "sglang")
+EXPERIMENTS = ("tune", "control", "prefix", "kernels")
+DENSE_WORKER = "hotkernel_dense.DenseWorker"
 _MAX_CONCURRENCY = 64
 _MIN_REPEATS = 2
 _MAX_REPEATS = 10
 _SHORT_CHUNK = 512
-_LFM_CONCURRENCY = 16
 _MIN_CONTEXT = 32
 _TOKEN_MAX = 2**31 - 1
 _MAX_SIZES = 16
@@ -236,18 +237,16 @@ class Search:
         ):
             msg = "Use auto or a supported SGLang attention backend."
             raise ValueError(msg)
-        if self.experiment not in ("tune", "control", "prefix", "lfm_cuda"):
-            msg = "Choose tune, control, prefix or lfm_cuda for experiment."
+        if self.experiment not in EXPERIMENTS:
+            msg = "Choose tune, control, prefix or kernels for experiment."
             raise ValueError(msg)
         if self.replay not in ("continuous", "fixed", "invariant") or not _token(self.seed):
             msg = "Choose continuous, fixed or invariant replay and a nonnegative 31-bit seed."
             raise ValueError(msg)
-        if self.experiment == "lfm_cuda" and (
-            self.engines[0] != "vllm"
-            or self.replay != "invariant"
-            or self.concurrency > _LFM_CONCURRENCY
+        if self.experiment == "kernels" and (
+            self.engines[0] != "vllm" or self.replay != "invariant"
         ):
-            msg = "lfm_cuda requires vLLM first, invariant replay and at most 16 active requests."
+            msg = "The kernels experiment requires vLLM first and invariant replay."
             raise ValueError(msg)
         if self.kv_cache_mib is not None and (
             type(self.kv_cache_mib) is not int or self.kv_cache_mib <= 0
@@ -275,15 +274,15 @@ class Search:
         trials = []
         for name in self.engines:
             control, *tuning = plans[name](dense, chunk)
-            if self.experiment == "lfm_cuda":
-                if name == "vllm":
-                    trials.extend(_lfm_trials(control))
-                else:
-                    trials.append(tuning[0].align_prefill(4096))
-                continue
             trials.append(control)
             if self.experiment == "tune":
                 trials.extend(tuning)
+            if (
+                name == "vllm"
+                and self.replay == "invariant"
+                and self.experiment in ("kernels", "tune")
+            ):
+                trials.extend(_projection_trials(control, workload))
             elif self.experiment == "prefix" and any(workload.overlap):
                 settings = control.settings | (
                     {"enable_prefix_caching": True}
@@ -360,19 +359,24 @@ class Search:
         ]
 
 
-def _lfm_trials(control: Trial) -> list[Trial]:
-    """Isolate projection and scheduling effects against the same uncached control."""
-    kernel = {"worker_cls": "hotkernel_lfm.LfmWorker"}
-    prefill = [1, 2, 4, 8, 16, 32, 64, *range(128, 1025, 128), *range(1280, 2049, 256)]
-    scheduled = control.settings | {
+def _projection_trials(control: Trial, workload: Workload) -> list[Trial]:
+    """Compare the two changes independently, then measure their interaction."""
+    settings = control.settings
+    clients = settings["max_num_seqs"]
+    wave = int(statistics.median(workload.lengths.values()) * clients)
+    budget = min(settings["max_num_batched_tokens"], max(_SHORT_CHUNK, wave))
+    chunk = 1 << (budget.bit_length() - 1)
+    step = chunk // _MAX_SIZES
+    sizes = sorted({*(1 << k for k in range(step.bit_length())), *range(step, chunk + 1, step)})
+    scheduled = settings | {
         "enable_chunked_prefill": True,
-        "max_num_batched_tokens": prefill[-1],
-        "compilation_config": control.settings["compilation_config"]
-        | {"prefill_cudagraph_capture_token_sizes": prefill},
+        "max_num_batched_tokens": chunk,
+        "compilation_config": settings["compilation_config"]
+        | {"prefill_cudagraph_capture_token_sizes": sizes},
     }
+    kernel = {"worker_cls": DENSE_WORKER}
     return [
-        control,
-        Trial("vllm", "vLLM LFM CUDA", control.settings | kernel),
-        Trial("vllm", "vLLM chunk 2048", scheduled),
-        Trial("vllm", "vLLM LFM CUDA 2048", scheduled | kernel),
+        Trial("vllm", "vLLM dense CUDA", settings | kernel),
+        Trial("vllm", f"vLLM adaptive {chunk}", scheduled),
+        Trial("vllm", f"vLLM dense CUDA {chunk}", scheduled | kernel),
     ]

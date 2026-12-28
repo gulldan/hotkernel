@@ -19,13 +19,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 Result = dict[str, Any]
-_LFM_CONFIG = {
-    "model_type": "lfm2",
-    "architectures": ["Lfm2ForCausalLM"],
-    "hidden_size": 1024,
-    "num_hidden_layers": 16,
-    "vocab_size": 65536,
-}
 
 
 def _finish(result: Result, output: Path | None) -> Result:
@@ -109,9 +102,10 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     These fractions do not cap total process memory.
     Try scheduling, chunking, fusion and CUDA Graph settings at fixed concurrency.
     Use experiment=control to check repeatability, prefix for off vs reset-per-pass
-    cache, or tune for scheduling trials. On Ada, lfm_cuda tests BF16 LFM2.5-350M
-    projections and scheduling with pinned vLLM 0.36.0 first, replay=invariant and
-    up to 16 clients. Replay continuous refills slots, fixed waits
+    cache, or tune for scheduling and fusion. With vLLM and replay=invariant,
+    tune also tests compatible BF16 CUDA projections. Use experiment=kernels
+    to isolate projections, scheduling and both together against vLLM first.
+    Replay continuous refills slots, fixed waits
     for whole waves, invariant requests batch-independent engine kernels. All use
     greedy BF16 and alternate order. Use sglang_backend=auto or a compatible backend.
     Verify actual repeatability regardless of mode. Use by_category only for public
@@ -144,10 +138,6 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
             return {"error": "Expected a trusted local model directory with config.json."}
         config = read_json(path / "config.json")
         text_config = config.get("text_config") or config
-        if experiment == "lfm_cuda" and any(
-            text_config.get(k) != v for k, v in _LFM_CONFIG.items()
-        ):
-            return {"error": "lfm_cuda requires a local LFM2.5-350M checkpoint."}
         data = read_workload(
             workload,
             max_model_len,

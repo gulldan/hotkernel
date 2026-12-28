@@ -87,6 +87,12 @@ def _trial(row: Result) -> list[str]:
             f"{m['limit_hits']}/{m['total']} at token limit"
         ),
     ]
+    projections = row.get("runtime", {}).get("projections")
+    if projections:
+        lines.append(
+            f"  CUDA projections  {projections['eligible_layers']} eligible layers  "
+            f"{projections['launched_shapes']} weight shapes executed"
+        )
     if m.get("empty_outputs"):
         lines.append(
             f"  {m['empty_outputs']}/{m['total']} empty responses counted in the timing. "
