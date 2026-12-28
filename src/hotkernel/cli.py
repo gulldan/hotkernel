@@ -15,6 +15,7 @@ from hotkernel.cpu.report import report_cpu
 from hotkernel.cpu.search import search_cpu
 from hotkernel.cpu.summary import render_search_summary, render_verify_summary
 from hotkernel.cpu.verify import verify_cpu
+from hotkernel.device.arch import MODEL_PRECISIONS
 from hotkernel.device.calibration import calibrate
 from hotkernel.explain import explain_result
 from hotkernel.hub.compare import compare_hub
@@ -197,7 +198,7 @@ def _model_commands(
         "--precisions",
         nargs="+",
         metavar="NAME",
-        help="Override GPU defaults with fp32, fp16, fp16x3, fp8, int8, onnx-fp32 or onnx-fp16.",
+        help=f"Override GPU defaults with a list from {', '.join(MODEL_PRECISIONS)}.",
     )
     parser.add_argument(
         "--max-loss",

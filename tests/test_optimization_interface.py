@@ -79,17 +79,18 @@ def _cli(*args: str, code: int = 0) -> str:
     return output.getvalue().strip()
 
 
-def test_opt_in_runtime_and_queue_throughput(worker: Mock) -> None:
+@pytest.mark.parametrize(("engine", "label"), [("onnx", "ONNX"), ("trt", "TensorRT")])
+def test_opt_in_runtime_and_queue_throughput(worker: Mock, engine: str, label: str) -> None:
     report = worker.return_value
-    report.update(serial_baseline=True, selected="onnx-fp32")
-    report["holdout"]["precision"] = report["trials"][0]["precision"] = "onnx-fp32"
-    data = json.loads(
-        _cli("optimize", "work.py", "--precisions", "onnx-fp32", "onnx-fp16", "--json")
-    )
+    choices = [f"{engine}-fp32", f"{engine}-fp16"]
+    report.update(serial_baseline=True, selected=choices[0])
+    report["holdout"]["precision"] = report["trials"][0]["precision"] = choices[0]
+    data = json.loads(_cli("optimize", "work.py", "--precisions", *choices, "--json"))
     settings = json.loads(worker.call_args.kwargs["args"][0])
-    assert settings["precisions"] == ["onnx-fp32", "onnx-fp16"]
+    assert settings["precisions"] == choices
+    assert data["selected"] == choices[0]
     assert data["holdout"]["timing"]["candidate"]["samples_per_second"] == 10_000
-    assert "increased throughput" in data["diagnosis"]["headline"]
+    assert f"{label} FP32 increased throughput" in data["diagnosis"]["headline"]
     assert "Queue wait is excluded" in data["summary"]
 
 
@@ -228,7 +229,7 @@ def test_mcp_optimization_has_readable_text_and_structured_evidence(
     saved = tmp_path / "trial.json"
     options = {
         "script": "task.py",
-        "precisions": ["fp16"],
+        "precisions": ["fp16", "trt-fp16", "trt-fp32"],
         "args": ["--batch", "8"],
         "min_agreement": 1.0,
         "save": str(saved),
@@ -254,6 +255,7 @@ def test_mcp_optimization_has_readable_text_and_structured_evidence(
     assert not rendered.is_error
     assert "test-backend" in html.read_text(encoding="utf-8")
     worker.assert_called_once()
+    assert json.loads(worker.call_args.kwargs["args"][0])["precisions"] == options["precisions"]
     assert worker.call_args.kwargs["args"][1:] == options["args"]
 
 
@@ -279,6 +281,8 @@ async def _session() -> None:
         assert isinstance(message, types.TextContent)
         assert "optimize_model" in message.text
         assert "min_agreement" in message.text
+        assert "trt-fp32" in message.text
+        assert "trt-fp16" in message.text
         assert "profile.movement" in message.text
         assert "save" in message.text
         assert "task.py" in message.text

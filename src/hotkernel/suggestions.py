@@ -6,7 +6,7 @@ from typing import Any, Literal, get_args
 
 from hotkernel.diagnosis import location_text, model_experiments, trial_evidence
 from hotkernel.explain import explain_result
-from hotkernel.models.architecture import model_architecture
+from hotkernel.models.architecture import model_architecture, precision_label
 from hotkernel.models.diagnosis import diagnose_model, movement_line
 from hotkernel.results import INPUT_ERRORS
 
@@ -60,19 +60,19 @@ def _precision_advice(data: Row, variant: Variant, limit: int) -> Row:
     selected = data.get("selected") if data.get("status") == "confirmed" else None
     if variant == "auto":
         variant = "candidate" if selected else "baseline"
+    label = precision_label(selected) if variant == "candidate" and selected else "FP32 baseline"
     if variant == "baseline":
         diagnosis = diagnose_model(data)
     elif variant == "candidate" and selected:
         diagnosis = data["diagnosis"].get("finalist")
         if not diagnosis:
             diagnosis = {
-                "headline": f"No CUDA profile was saved for the confirmed {selected.upper()} run.",
+                "headline": f"No CUDA profile was saved for the confirmed {label} run.",
                 "next_step": "Profile the confirmed backend on warmed development inputs.",
                 "limitations": data["diagnosis"]["limitations"],
             }
     else:
         return {"error": "No confirmed profile for this variant. Inspect the FP32 baseline."}
-    label = str(selected).upper() if variant == "candidate" else "FP32 baseline"
     diagnosis = {**diagnosis, "scope": f"{label} · warmed development inputs"}
     diagnosis["architecture"] = model_architecture(
         data, {} if selected and variant == "baseline" else diagnosis

@@ -25,8 +25,11 @@ and agreement, including any change to ordered results, then report latency and 
 interval. Compare `profile.movement` and `holdout.profile.movement` on the same warm batch.
 Separate transfers from views and copy kernels. For E5 record `--score-atol` when comparing
 similarity scores. Keep CUDA input/output timing separate from text-to-CPU timing.
-For E5, compare explicit `onnx-fp32` and `onnx-fp16` candidates against the same batch
-size before drawing conclusions about fusion. Report `serial_baseline=true` separately as
+For a direct E5 comparison, add `--portable-onnx` to the workload arguments so both engines use the full standard graph.
+For E5, request `onnx-fp32` and `onnx-fp16` for ONNX Runtime or `trt-fp32` and `trt-fp16`
+for TensorRT. Include the current implementation in the same run. Match batch sizes,
+sequence lengths and input placement. Separate engine build time from warm inference.
+Report `serial_baseline=true` separately as
 queue throughput. It excludes waiting and includes batching. Never describe this result
 as a single-request latency gain.
 Recommend a precision only when `status="confirmed"`. Never choose another candidate

@@ -97,7 +97,9 @@ Ada проверяется. Задать список вручную можно 
 и операции с представлениями тензоров.
 В [инструкции к E5](docs/model-optimization.md#compare-fused-onnx-runtime-and-pytorch)
 показано, как сравнить ONNX Runtime на CUDA с PyTorch и раздельно измерить задержку
-одного запроса и скорость обработки очереди.
+одного запроса и скорость обработки очереди. Можно также [экспортировать E5 в ONNX
+или TensorRT](docs/model-optimization.md#export-e5-to-onnx-or-tensorrt) и проверить оба
+движка на одном графе через MCP.
 
 ```sh
 hotkernel --offline optimize examples/e5_search.py --min-agreement 1 \

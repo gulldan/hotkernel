@@ -8,7 +8,7 @@ from typing import Any
 
 from hotkernel.device import info
 from hotkernel.device.arch import MODEL_PRECISIONS
-from hotkernel.models.architecture import model_architecture
+from hotkernel.models.architecture import model_architecture, precision_label
 from hotkernel.models.diagnosis import diagnose_model, movement_line
 from hotkernel.profiling.torch_profiler import shorten_profile_names
 from hotkernel.runtime import interpreter, process
@@ -17,7 +17,7 @@ Result = dict[str, Any]
 
 
 def _trial_text(trial: Result) -> str:
-    label = trial["precision"].upper()
+    label = precision_label(trial["precision"])
     if not trial.get("timing"):
         return f"{label}  {trial['status']}  {trial.get('reason', '')}"
     timing = trial["timing"]
@@ -61,9 +61,11 @@ def _outcome(result: Result) -> tuple[str, str]:
         if winner:
             ratio = f"{timing['speedup']:.2f}\N{MULTIPLICATION SIGN}"
             if result.get("serial_baseline"):
-                headline = f"Batching with {winner.upper()} increased throughput by {ratio}"
+                headline = (
+                    f"Batching with {precision_label(winner)} increased throughput by {ratio}"
+                )
             else:
-                headline = f"{winner.upper()} sped up held-out inference by {ratio}"
+                headline = f"{precision_label(winner)} sped up held-out inference by {ratio}"
     elif held:
         scope = "The held-out run failed"
     return headline, scope
@@ -142,8 +144,9 @@ def optimize_model(  # noqa: PLR0913 -- public MCP fields
     and held-out batches and per-sample metrics in [0, 1] (higher is better). See
     examples/e5_search.py. Omit precisions for FP32 plus native fp16, fp8 and int8 on the
     workload GPU. Adapters with compensated_fp16=True also test fp16x3 on native FP16 GPUs.
-    Request onnx-fp32 or onnx-fp16 explicitly to test a compatible ONNX Runtime CUDA
-    adapter. An explicit list overrides this filter. max_loss is the allowed
+    With a compatible adapter, explicitly request onnx-fp32 or onnx-fp16 for ONNX
+    Runtime CUDA, or trt-fp32 or trt-fp16 for TensorRT. An explicit list replaces
+    the GPU defaults. max_loss is the allowed
     absolute drop per metric (0.001 = 0.1 percentage points). Prefer zero. Only one finalist
     sees the holdout. min_agreement sets an additional floor for every agreement metric, e.g.
     0.95 for ranked-list stability. Use save with an unused .json path for report_results.

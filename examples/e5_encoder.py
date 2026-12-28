@@ -72,6 +72,21 @@ def _inputs(rows: list[list[int]], capacity: int | None = None) -> torch.Tensor:
     return torch.tensor(tokens + padding + positions + padding + boundaries, dtype=torch.int32)
 
 
+def pack_dense(rows: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Upload three contiguous INT32 tensors with 256-byte aligned starting addresses."""
+    stride = max(map(len, rows))
+    size = len(rows) * stride
+    padded = [row + [_PAD] * (stride - len(row)) for row in rows]
+    mask = torch.tensor([i < len(row) for row in rows for i in range(stride)], dtype=torch.int32)
+    alignment = 256 // mask.element_size()
+    pitch = ((size + alignment - 1) // alignment) * alignment
+    storage = torch.zeros((3, pitch), dtype=torch.int32)
+    storage[:2, :size] = _inputs(padded)[: 2 * size].view(2, size)
+    storage[2, :size] = mask
+    device = storage.cuda(non_blocking=True)[:, :size].view(3, len(rows), stride)
+    return device[:2], device[2]
+
+
 def pack_tokens(rows: list[list[int]]) -> torch.Tensor:
     """Upload unpadded token IDs, position IDs and sequence boundaries in one transfer."""
     return _inputs(rows).cuda(non_blocking=True)

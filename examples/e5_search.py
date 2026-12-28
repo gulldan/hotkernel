@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 from e5_encoder import PackedEncoder, pack_tokens
-from transformers import AutoModel, AutoTokenizer
+from e5_model import load_model
+from transformers import AutoTokenizer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -23,9 +24,6 @@ Ranking = tuple[torch.Tensor, torch.Tensor]
 _TOP = 5
 _DIRECTIONS = ("en", "ru")
 _INDEX_BATCH = 16
-_WIDTH = 768
-_LAYERS = 12
-_HEADS = 12
 
 
 def _validate(rows: list[dict[str, str]], split: int) -> None:
@@ -52,15 +50,29 @@ def _host_topk(similarities: torch.Tensor) -> Ranking:
     return _ranking_views(storage.cpu(), rows)
 
 
-class _OnnxSearch:
+class _RuntimeSearch:
     def __init__(self, task: TranslationSearch, precision: str) -> None:
-        try:
-            from e5_onnx import OnnxEncoder  # noqa: PLC0415 -- optional CUDA runtime
-        except ImportError as exc:
-            msg = f"Install onnx and onnxruntime-gpu in the workload interpreter ({exc})"
-            raise NotImplementedError(msg) from exc
         self.task = task
-        self.encoder = OnnxEncoder(task.model, precision)
+        if precision.startswith("trt-"):
+            try:
+                from e5_export import build_onnx  # noqa: PLC0415 -- optional graph builder
+                from e5_tensorrt import TensorRTEncoder, build_plan  # noqa: PLC0415
+            except ImportError as exc:
+                msg = f"Install onnx and TensorRT in the workload interpreter ({exc})"
+                raise NotImplementedError(msg) from exc
+            dtype = precision.removeprefix("trt-")
+            # Reuse the selected tactics when rebuilding the finalist on held-out inputs.
+            if dtype not in task.plans:
+                task.plans[dtype] = build_plan(build_onnx(task.model, dtype), task.size)
+            self.encoder = TensorRTEncoder(task.plans[dtype], dtype)
+        else:
+            try:
+                from e5_onnx import OnnxEncoder, PortableEncoder  # noqa: PLC0415 -- optional CUDA runtime
+            except ImportError as exc:
+                msg = f"Install onnx and onnxruntime-gpu in the workload interpreter ({exc})"
+                raise NotImplementedError(msg) from exc
+            runtime = PortableEncoder if task.portable_onnx else OnnxEncoder
+            self.encoder = runtime(task.model, precision)
         self.backend = self.encoder.backend
         self.inputs = {batch: self.encoder.pack(task.tokens(batch)) for batch in task.inputs}
 
@@ -119,23 +131,10 @@ class TranslationSearch:
         _validate(rows, args.split)
         self.size = args.batch
         self.serial_baseline = args.compare_serial
+        self.portable_onnx = args.portable_onnx
         self.tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
-        self.model = (
-            AutoModel.from_pretrained(args.model, local_files_only=True, dtype=torch.float32)
-            .eval()
-            .cuda()
-        )
-        config = self.model.config
-        if (
-            config.model_type,
-            config.hidden_size,
-            config.num_hidden_layers,
-            config.num_attention_heads,
-            config.hidden_act,
-            config.pad_token_id,
-        ) != ("xlm-roberta", _WIDTH, _LAYERS, _HEADS, "gelu", 1):
-            msg = "Use the multilingual-e5-base checkpoint"
-            raise ValueError(msg)
+        self.model = load_model(args.model).cuda()
+        self.plans: dict[str, bytes] = {}
         self.queries: dict[str, str] = {}
         self.index: dict[str, torch.Tensor] = {}
         self.words = args.prefix_words
@@ -163,7 +162,8 @@ class TranslationSearch:
             detail += f" · {self.words} words"
         if self.on_device:
             detail += " · GPU I/O"
-        return f"E5 · {detail}"
+        name = "E5 portable" if self.portable_onnx else "E5"
+        return f"{name} · {detail}"
 
     def tokens(self, batch: Batch) -> list[list[int]]:
         """Tokenize actual inputs, with no precomputed outputs or right padding."""
@@ -218,10 +218,10 @@ class TranslationSearch:
         mean = state.masked_fill(~mask[..., None].bool(), 0.0).sum(1) / mask.sum(1)[:, None]
         return F.normalize(mean, dim=1)
 
-    def prepare(self, precision: str) -> _Search | _OnnxSearch:
+    def prepare(self, precision: str) -> _Search | _RuntimeSearch:
         """Keep the same FP32 source weights and prebuilt index for every variant."""
-        if precision in {"onnx-fp32", "onnx-fp16"}:
-            return _OnnxSearch(self, precision)
+        if precision in {"onnx-fp32", "onnx-fp16", "trt-fp32", "trt-fp16"}:
+            return _RuntimeSearch(self, precision)
         return _Search(self, precision)
 
     def score(self, batch: Batch, output: Ranking) -> dict[str, list[float]]:
@@ -274,6 +274,11 @@ def prepare_optimization() -> TranslationSearch:
         "--compare-serial",
         action="store_true",
         help="Compare independent FP32 requests with one batch of already waiting queries.",
+    )
+    parser.add_argument(
+        "--portable-onnx",
+        action="store_true",
+        help="Run the complete standard ONNX export in ONNX Runtime for comparison with TensorRT.",
     )
     parser.add_argument("--split", type=int, default=128)
     parser.add_argument("--prefix-words", type=int, default=0)

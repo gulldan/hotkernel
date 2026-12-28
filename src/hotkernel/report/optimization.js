@@ -1,5 +1,12 @@
 const optimizationNotes = (entries) => entries.map((line) => `<p>${esc(line)}</p>`).join("");
 
+const precisionLabel = (name) =>
+  name
+    .toUpperCase()
+    .replace("FP16X3", "FP16×3")
+    .replace(/^ONNX-/, "ONNX\u00a0")
+    .replace(/^TRT-/, "TensorRT\u00a0");
+
 function optimizationAdvice(architecture) {
   if (!architecture) return "";
   const advice = architecture.advice;
@@ -159,13 +166,7 @@ function showOptimization(run) {
     if (v === 1 || v === 0) return count(v * 100) + "%";
     return v >= 0.99995 ? "&gt;99.99%" : points(v) + "%";
   };
-  const precision = (trial) =>
-    esc(
-      trial.precision
-        .toUpperCase()
-        .replace("FP16X3", "FP16×3")
-        .replace(/^ONNX-/, "ONNX\u00a0"),
-    );
+  const precision = (trial) => esc(precisionLabel(trial.precision));
   const limits = run.max_loss
     ? `Loss limit <b>${points(run.max_loss)}</b> percentage points per metric`
     : "No metric loss allowed";
@@ -178,15 +179,15 @@ function showOptimization(run) {
     error: "Failed",
   };
 
+  function checkName(name) {
+    if (name === "same_top1") return "Top&#8209;1";
+    if (name === "ranked_top5") return "Ordered Top&#8209;5";
+    return esc(name.replaceAll("_", " "));
+  }
+
   function agreement(quality) {
     const items = Object.entries(quality?.agreement ?? {}).map(([name, value]) => {
-      const label =
-        name === "same_top1"
-          ? "Top&#8209;1"
-          : name === "ranked_top5"
-            ? "Ordered Top&#8209;5"
-            : esc(name.replaceAll("_", " "));
-      return `<span>${label} <b class="${value < minAgreement ? "caution" : ""}">${fraction(value)}</b></span>`;
+      return `<span>${checkName(name)} <b class="${value < minAgreement ? "caution" : ""}">${fraction(value)}</b></span>`;
     });
     return items.length
       ? `<p class="opt-agreement"><span>Agreement with baseline</span>${items.join("")}</p>`
@@ -247,7 +248,14 @@ function showOptimization(run) {
     const failed = quality?.passed === false || ["error", "rejected", "slower"].includes(status);
     const color = accepted ? "positive" : failed ? "caution" : "";
     const decision = accepted ? "Confirmed" : labels[status];
-    const description = [trial.backend, trial.reason].filter(Boolean).map(esc).join(" · ");
+    const missed = Object.entries(quality?.agreement ?? {})
+      .filter(([, value]) => value < minAgreement)
+      .map(([name, value]) => `${checkName(name)} (${fraction(value)})`);
+    const reason =
+      status === "rejected" && missed.length
+        ? `Below ${fraction(minAgreement)} agreement · ${missed.join(", ")}`
+        : trial.reason && esc(trial.reason);
+    const description = [trial.backend && esc(trial.backend), reason].filter(Boolean).join(" · ");
     const loss = quality
       ? Object.values(quality.metrics).reduce((worst, m) => Math.max(worst, m.loss), 0)
       : null;
@@ -268,7 +276,7 @@ function showOptimization(run) {
         <span class="opt-ratio"></span>
         <span class="opt-quality">
         <span class="opt-loss ${quality?.passed === false && loss > run.max_loss ? "caution" : ""}">
-          <span>Max loss </span>${loss === null ? "—" : loss === 0 ? "None" : points(loss) + " pp"}</span>
+          <span>Task loss </span>${loss === null ? "—" : loss === 0 ? "None" : points(loss) + " pp"}</span>
         ${agreementCell}
         </span>
         <span class="opt-status ${color}">${decision}</span>
@@ -283,7 +291,7 @@ function showOptimization(run) {
   function group(label, measurements, final) {
     return `<div class="opt-group"><div class="opt-grid opt-head">
       <h3>${label}</h3><span>${before}</span><span>${after}</span>
-      <span>Ratio</span><span>Max loss</span>${hasAgreement ? `<span>${matchLabel}</span>` : ""}<span>Outcome</span></div>
+      <span>Ratio</span><span>Task loss</span>${hasAgreement ? `<span>${matchLabel}</span>` : ""}<span>Outcome</span></div>
       ${measurements.map((trial) => row(trial, final)).join("")}</div>`;
   }
 

@@ -12,6 +12,15 @@ _VERIFY = "Time full calls with conversions. Recheck scores and agreement on uns
 _AGREEMENT_LABELS = {"ranked_top5": "Ordered Top-5", "same_top1": "Top-1"}
 
 
+def precision_label(name: str) -> str:
+    """Spell out the execution engine in human-readable optimization results."""
+    engine, _, dtype = name.partition("-")
+    if engine in {"onnx", "trt"} and dtype:
+        runtime = "TensorRT" if engine == "trt" else "ONNX"
+        return f"{runtime} {dtype.upper()}"
+    return name.upper()
+
+
 def _target(device: Row) -> str | None:
     """Only combine consistent device identifiers. A kernel name can target an older SM."""
     raw = device.get("sm")
@@ -88,7 +97,7 @@ def _rejection(report: Row, trial: Row) -> str:
 def _outcomes(report: Row) -> str:
     notes = []
     for trial in report["trials"]:
-        name = trial["precision"].upper()
+        name = precision_label(trial["precision"])
         match trial["status"]:
             case "rejected":
                 notes.append(f"{name} · {_rejection(report, trial)}.")
@@ -100,13 +109,17 @@ def _outcomes(report: Row) -> str:
                 continue
     held = report.get("holdout")
     if held and report.get("status") != "confirmed":
-        notes.append(f"{held['precision'].upper()} failed confirmation.")
+        notes.append(f"{precision_label(held['precision'])} failed confirmation.")
     return "\n".join(notes)
 
 
 def _follow_up(report: Row, plan: Row) -> tuple[str, str]:
     selected = report.get("selected") if report["status"] == "confirmed" else None
-    title = f"Keep the {selected.upper()} implementation" if selected else "Keep the FP32 reference"
+    title = (
+        f"Keep the {precision_label(selected)} implementation"
+        if selected
+        else "Keep the FP32 reference"
+    )
     rejected = [t for t in report["trials"] if t["status"] == "rejected"]
     if (held := report.get("holdout")) and held["status"] == "rejected":
         rejected.append(held)

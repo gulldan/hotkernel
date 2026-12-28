@@ -3,7 +3,9 @@
 import argparse
 import copy
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import torch
 from transformers import AutoModel, AutoTokenizer
@@ -120,13 +122,29 @@ def _check_single(model: torch.nn.Module) -> None:
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
 
 
-def _check_onnx(model: torch.nn.Module, tokenizer: AutoTokenizer) -> None:
-    from e5_onnx import OnnxEncoder  # noqa: PLC0415 -- optional CUDA provider
+def _engines(model: torch.nn.Module, args: argparse.Namespace) -> Iterator[tuple[str, Any]]:
+    if args.onnx:
+        from e5_onnx import OnnxEncoder, PortableEncoder  # noqa: PLC0415 -- optional runtimes
 
+        for dtype in ("fp32", "fp16"):
+            yield dtype, OnnxEncoder(model, f"onnx-{dtype}")
+            yield dtype, PortableEncoder(model, f"onnx-{dtype}")
+    if args.tensorrt:
+        from e5_export import build_onnx  # noqa: PLC0415
+        from e5_tensorrt import TensorRTEncoder, build_plan  # noqa: PLC0415
+
+        for dtype in ("fp32", "fp16"):
+            plan = build_plan(build_onnx(model, dtype), max_batch=3)
+            yield dtype, TensorRTEncoder(plan, dtype)
+
+
+def _check_engines(
+    model: torch.nn.Module, tokenizer: AutoTokenizer, args: argparse.Namespace
+) -> None:
     rows = [[0, 83, 2], [0, 14, 1, 37, 2], [0, *([122] * 119), 2]]
-    for precision in ("onnx-fp32", "onnx-fp16"):
-        encoder = OnnxEncoder(model, precision)
-        for batch in (rows, rows[:1], rows[1:], rows):
+    longest = [[0, *([49] * 510), 2]]
+    for precision, encoder in _engines(model, args):
+        for batch in (rows, rows[:1], rows[1:], longest, rows):
             data = tokenizer.pad({"input_ids": batch}, padding=True, return_tensors="pt").to("cuda")
             mask = data["attention_mask"]
             state = model(**data).last_hidden_state
@@ -135,12 +153,13 @@ def _check_onnx(model: torch.nn.Module, tokenizer: AutoTokenizer) -> None:
             inputs = encoder.pack(batch)
             outputs = [encoder(*inputs) for _ in range(3)]
             for output in outputs:
-                if precision == "onnx-fp32":
+                if precision == "fp32":
                     torch.testing.assert_close(output, expected, rtol=1e-5, atol=2e-5)
                 elif not (torch.cosine_similarity(output, expected) >= _MIN_COSINE["fp16"]).all():
-                    msg = "ONNX FP16 failed the embedding smoke check"
+                    msg = f"{encoder.backend} failed the FP16 embedding check"
                     raise AssertionError(msg)
-        print(f"{precision} CUDA bindings and alternating input shapes passed")
+        print(f"{encoder.backend} {precision} passed alternating input shapes")
+        del encoder
 
 
 def main() -> None:
@@ -148,6 +167,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--onnx", action="store_true", help="Test ONNX Runtime on CUDA as well.")
+    parser.add_argument("--tensorrt", action="store_true", help="Compile and check TensorRT plans.")
     args = parser.parse_args()
     torch.manual_seed(17)
     torch.set_float32_matmul_precision("highest")
@@ -167,8 +187,7 @@ def main() -> None:
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
         _check_replay(model.eval().cuda(), tokenizer)
         _check_single(model)
-        if args.onnx:
-            _check_onnx(model, tokenizer)
+        _check_engines(model, tokenizer, args)
         print("Graph replay, CUDA inputs, inline padding, overflow and partial batches passed")
 
 

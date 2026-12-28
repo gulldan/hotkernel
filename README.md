@@ -87,7 +87,9 @@ E5 also tests compensated FP16 (`fp16x3`) on GPUs with FP16 Tensor Cores. This e
 requires identical ordered top-five IDs and limits the score difference at every rank.
 The offline report compares data transfers, explicit waits and tensor views.
 The [E5 guide](docs/model-optimization.md#compare-fused-onnx-runtime-and-pytorch) covers
-fused ONNX Runtime on CUDA, single-query latency and queued throughput.
+ONNX Runtime, single-query latency and queued throughput. You can also
+[export E5 to ONNX or TensorRT](docs/model-optimization.md#export-e5-to-onnx-or-tensorrt)
+and test both engines on the same graph through MCP.
 
 ```sh
 hotkernel --offline optimize examples/e5_search.py --min-agreement 1 \

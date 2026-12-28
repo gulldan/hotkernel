@@ -9,7 +9,8 @@ import onnx
 import onnxruntime as ort
 import torch
 import torch.nn.functional as F
-from e5_encoder import _PAD, _inputs
+from e5_encoder import _inputs, pack_dense
+from e5_export import build_onnx
 from onnx import helper, numpy_helper
 
 if TYPE_CHECKING:
@@ -90,17 +91,6 @@ class _Graph:
         )
 
 
-def _dense(rows: list[list[int]]) -> tuple[Tensor, Tensor]:
-    stride = max(map(len, rows))
-    size = len(rows) * stride
-    padded = [row + [_PAD] * (stride - len(row)) for row in rows]
-    mask = torch.tensor([i < len(row) for row in rows for i in range(stride)], dtype=torch.int32)
-    storage = torch.cat((_inputs(padded)[: 2 * size], mask)).cuda(non_blocking=True)
-    return storage[: 2 * size].view(2, len(rows), stride), storage[2 * size :].view(
-        len(rows), stride
-    )
-
-
 def _pack(rows: list[list[int]]) -> tuple[Tensor, Tensor]:
     """Map real tokens to their original positions, followed by the unused padding slots."""
     stride = max(map(len, rows))
@@ -116,18 +106,11 @@ def _pack(rows: list[list[int]]) -> tuple[Tensor, Tensor]:
     return storage[: tokens.numel()], storage[tokens.numel() :].view(len(rows), stride)
 
 
-class OnnxEncoder:
-    """Run fused transformer blocks between PyTorch embeddings and pooling on CUDA."""
+_TYPES = {torch.float16: np.float16, torch.float32: np.float32, torch.int32: np.int32}
 
-    def __init__(self, model: torch.nn.Module, precision: str) -> None:
-        """Fuse the encoder blocks in memory and bind the session to the active device."""
-        self.embedding = model.embeddings
-        self.dtype = torch.float32 if precision == "onnx-fp32" else torch.float16
-        # Unfused FP32 PackedAttention reads a validation flag on the host in each layer.
-        graph = _Graph(self.dtype)
-        self.packed = graph.packed
-        self.pack = _pack if self.packed else _dense
-        self.element_type = np.float32 if self.dtype == torch.float32 else np.float16
+
+class _CudaSession:
+    def __init__(self, graph: bytes) -> None:
         self.stream = torch.cuda.Stream()
         self.device = torch.cuda.current_device()
         options = ort.SessionOptions()
@@ -139,7 +122,7 @@ class OnnxEncoder:
             "use_tf32": "0",
         }
         self.session = ort.InferenceSession(
-            graph.build(model),
+            graph,
             sess_options=options,
             providers=[("CUDAExecutionProvider", cuda)],
         )
@@ -150,6 +133,64 @@ class OnnxEncoder:
         self.output = self.session.get_outputs()[0].name
         self.run = ort.RunOptions()
         self.run.add_run_config_entry("disable_synchronize_execution_providers", "1")
+
+    def run_into(self, inputs: dict[str, Tensor], out: Tensor) -> None:
+        current = torch.cuda.current_stream()
+        if current.device != self.stream.device:
+            msg = "The active CUDA device differs from the ONNX session device"
+            raise ValueError(msg)
+        io = self.session.io_binding()
+        for name, tensor in (*inputs.items(), (self.output, out)):
+            if tensor.device != current.device or not tensor.is_contiguous():
+                msg = f"ONNX Runtime requires a contiguous buffer on {current.device} for {name}"
+                raise ValueError(msg)
+        for name, tensor in inputs.items():
+            io.bind_input(
+                name, "cuda", self.device, _TYPES[tensor.dtype], tensor.shape, tensor.data_ptr()
+            )
+        io.bind_output(
+            self.output, "cuda", self.device, _TYPES[out.dtype], out.shape, out.data_ptr()
+        )
+        self.stream.wait_stream(current)
+        try:
+            self.session.run_with_iobinding(io, self.run)
+        finally:
+            current.wait_stream(self.stream)
+
+
+class PortableEncoder:
+    """Run the complete standard ONNX graph used for TensorRT conversion."""
+
+    pack = staticmethod(pack_dense)
+
+    def __init__(self, model: torch.nn.Module, precision: str) -> None:
+        """Prepare the exported graph for direct comparison with TensorRT."""
+        self.session = _CudaSession(build_onnx(model, precision.removeprefix("onnx-")))
+        self.width = model.config.hidden_size
+        self.backend = f"ONNX Runtime {ort.__version__} CUDA · standard ONNX · full encoder"
+
+    def __call__(self, storage: Tensor, layout: Tensor) -> Tensor:
+        """Produce normalized FP32 vectors on the device."""
+        ids, pos = storage.unbind(0)
+        out = torch.empty((len(layout), self.width), device=storage.device, dtype=torch.float32)
+        self.session.run_into(
+            {"input_ids": ids, "position_ids": pos, "attention_mask": layout}, out
+        )
+        return out
+
+
+class OnnxEncoder:
+    """Run fused transformer blocks between PyTorch embeddings and pooling on CUDA."""
+
+    def __init__(self, model: torch.nn.Module, precision: str) -> None:
+        """Fuse the encoder blocks in memory and bind the session to the active device."""
+        self.embedding = model.embeddings
+        self.dtype = torch.float32 if precision == "onnx-fp32" else torch.float16
+        # Unfused FP32 PackedAttention reads a validation flag on the host in each layer.
+        graph = _Graph(self.dtype)
+        self.packed = graph.packed
+        self.pack = _pack if self.packed else pack_dense
+        self.session = _CudaSession(graph.build(model))
         attention = "PackedAttention" if self.packed else "Attention"
         self.backend = (
             f"ONNX Runtime {ort.__version__} CUDA · {attention}, "
@@ -158,10 +199,6 @@ class OnnxEncoder:
 
     def __call__(self, storage: Tensor, layout: Tensor) -> Tensor:
         """Bind contiguous CUDA inputs and a fresh output, retaining them through enqueue."""
-        current = torch.cuda.current_stream()
-        if current.device != self.stream.device:
-            msg = "The active CUDA device differs from the ONNX session device"
-            raise ValueError(msg)
         if self.packed:
             n = (storage.numel() - len(layout) - 1) // 2
             tokens, positions, offsets = storage.split([n, n, len(layout) + 1])
@@ -173,18 +210,7 @@ class OnnxEncoder:
         x = self.embedding(input_ids=ids, position_ids=pos, token_type_ids=torch.zeros_like(ids))
         x = (x[0] if self.packed else x).to(self.dtype)
         out = torch.empty_like(x)
-        io = self.session.io_binding()
-        io.bind_input("embeddings", "cuda", self.device, self.element_type, x.shape, x.data_ptr())
-        for name, tensor in masks.items():
-            io.bind_input(name, "cuda", self.device, np.int32, tensor.shape, tensor.data_ptr())
-        io.bind_output(
-            self.output, "cuda", self.device, self.element_type, out.shape, out.data_ptr()
-        )
-        self.stream.wait_stream(current)
-        try:
-            self.session.run_with_iobinding(io, self.run)
-        finally:
-            current.wait_stream(self.stream)
+        self.session.run_into({"embeddings": x, **masks}, out)
         if self.packed:
             mean = torch.segment_reduce(
                 out.float(), "mean", offsets=masks["boundaries"], unsafe=True

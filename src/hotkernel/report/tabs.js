@@ -4,7 +4,7 @@ const titles = runs.map((r, i) => {
     case "optimization":
       if (typeof r.workload === "string" && r.workload) return r.workload;
       if (r.precisions?.length === 1 && typeof r.precisions[0] === "string")
-        return r.precisions[0].toUpperCase().replace("FP16X3", "FP16×3") + " only";
+        return precisionLabel(r.precisions[0]) + " only";
       return "Model optimization";
     case "benchmark":
       return "Graph replay";

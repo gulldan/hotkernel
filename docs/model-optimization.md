@@ -68,6 +68,43 @@ FP16 uses PackedAttention. The token offsets and unpadded inputs travel in one u
 
 The [CUDA execution provider](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html) binds GPU buffers on a dedicated stream. Events order the inputs and outputs across streams. CPU fallback and TF32 are disabled. Session initialization and weight packing are outside timing. Check top-five agreement independently for FP16, even if hit rates are unchanged.
 
+## Export E5 to ONNX or TensorRT
+
+Use the same local checkpoint as the search. The export includes token and position embeddings, all 12 transformer layers, masked mean pooling and L2 normalization. Keep the tokenizer, document index and top-five retrieval in the caller.
+
+Install `onnx` in the workload interpreter. For `.plan` files, add the TensorRT Python bindings and libraries that match the GPU and CUDA installation. We tested TensorRT 11.5.0.63 for CUDA 13 on an RTX 4090. Use the [NVIDIA installation guide](https://docs.nvidia.com/deeplearning/tensorrt/latest/installing-tensorrt/overview.html) when selecting packages. After setup, both commands run offline. They refuse to overwrite an existing file.
+
+```sh
+"$HOTKERNEL_PYTHON" scripts/export_e5.py --model "$MODEL" --output results/e5.onnx
+"$HOTKERNEL_PYTHON" scripts/export_e5.py --model "$MODEL" --output results/e5.plan --max-batch 16
+```
+
+The ONNX file uses standard opset 17. Both commands default to FP32. With `--precision fp16`, embeddings, linear layers and attention use FP16 while residual sums, layer normalization and pooling use FP32. Test both precisions on the intended task before using the result. A high cosine similarity can still change the order of near ties.
+
+| Name | Type and shape | Meaning |
+| --- | --- | --- |
+| `input_ids` | INT32 [batch, length] | Tokenize with the local XLM-R tokenizer. Use the same text prefixes, include special tokens, truncate at 512 and pad on the right with ID 1. |
+| `position_ids` | INT32 [batch, length] | Count non-padding IDs starting at 2. Set every ID 1 position to 1, including a literal padding token in the text. |
+| `attention_mask` | INT32 [batch, length] | Use the tokenizer mask. Mark real tokens with 1 and added padding with 0. Each row needs a real token. |
+| `embeddings` | FP32 [batch, 768] | Unit vectors in input order. |
+
+Build a TensorRT plan on the deployment GPU. The profile accepts 1 through `--max-batch` rows and lengths 1 through 512. Its tuning point is the configured maximum batch at 32 tokens. Rebuild when changing the runtime or target GPU. Load only plans you trust. A separate export recompiles the graph and may choose different kernels, so recheck the file used for deployment.
+
+### Compare the same graph on CUDA
+
+For ONNX Runtime, `--portable-onnx` selects the full standard export in place of the default Microsoft fused blocks. TensorRT always uses the full export. The search constructs the graphs and plans in memory and writes only the requested measurements. Each TensorRT finalist reuses its own serialized plan with a fresh execution context. Compilation and warmup are outside the timing window.
+
+```sh
+"$HOTKERNEL_PYTHON" scripts/check_e5.py "$MODEL" --onnx --tensorrt
+uv run hotkernel --offline optimize examples/e5_search.py \
+  --precisions fp32 fp16x3 onnx-fp32 onnx-fp16 trt-fp32 trt-fp16 \
+  --max-loss 0 --min-agreement 1 --summary \
+  --save results/runtime.json --html results/runtime.html \
+  --args --model "$MODEL" --pairs "$PAIRS" --batch 16 --portable-onnx --score-atol 0.000002
+```
+
+Both engines use explicit CUDA buffers and disable TF32. TensorRT accepts GPU inputs on a dedicated stream. Host mode uploads all three aligned tensors together and downloads only the top-five IDs and scores. For a pipeline that already consumes and returns CUDA tensors, measure `--io cuda` separately.
+
 ### Latency and queue throughput
 
 Run each configuration with fresh output paths. Keep the same texts, direction, quality limits and index for each comparison.
@@ -90,7 +127,8 @@ Request the `bottleneck` prompt with `kind="optimize"` or call the tools directl
 optimize_model(
     script="examples/e5_search.py",
     args=["--model", "/models/e5", "--pairs", "/data/pairs.json", "--batch", "16",
-          "--score-atol", "0.000002"],
+          "--portable-onnx", "--score-atol", "0.000002"],
+    precisions=["fp32", "fp16x3", "onnx-fp32", "onnx-fp16", "trt-fp32", "trt-fp16"],
     max_loss=0.0,
     min_agreement=1,
     save="results/precision.json",

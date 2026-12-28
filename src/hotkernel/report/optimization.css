@@ -338,7 +338,7 @@
     display: none;
   }
   .opt-trial .opt-grid {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 4rem;
+    grid-template-columns: minmax(7rem, 1fr) minmax(0, 1fr) 4rem;
     gap: 8px 15px;
     font-size: 0.86rem;
     text-align: left;
@@ -389,6 +389,9 @@
   }
 }
 @container (max-width: 350px) {
+  .opt-trial .opt-grid {
+    column-gap: 10px;
+  }
   .opt-evidence :is(th, td) {
     padding-inline: 3px;
     font-size: 0.755rem;
