@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from hotkernel.models.diagnosis import diagnose_model
+from hotkernel.models.diagnosis import diagnose_model, movement_line
 from hotkernel.models.pipeline import pipeline_checks
 
 _WORKER = Path(__file__).resolve().parents[1] / "src/hotkernel/workers/torch_runner.py"
@@ -299,6 +299,9 @@ def test_missing_copy_event_is_flagged_without_guessing_direction(
     movement = _worker_trace(monkeypatch, events, 1)["movement"]
     assert "CUDA copy calls (1)" in movement["warning"]
     assert movement["transfers"] == {}
+    summary = movement_line({"movement": movement, "cuda_events": 1})
+    assert "Incomplete GPU trace" in summary
+    assert "CPU→GPU 0" not in summary
     events.append(_cuda_event("Memcpy HtoD", 1))
     assert "warning" not in _worker_trace(monkeypatch, events, 1)["movement"]
 

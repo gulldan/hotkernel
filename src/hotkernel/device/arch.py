@@ -85,7 +85,7 @@ TENSOR_TYPES: dict[str, dict[str, tuple[str, ...]]] = {
 
 
 _FORMATS = ("fp32", "fp16", "fp8", "int8")
-MODEL_PRECISIONS = (*_FORMATS, "fp16x3")
+MODEL_PRECISIONS = (*_FORMATS, "fp16x3", "onnx-fp32", "onnx-fp16")
 _FAMILIES = {
     "sm_75": "Turing",
     "sm_80": "Ampere",

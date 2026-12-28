@@ -56,6 +56,7 @@ def test_overlap_and_stream_totals_use_unions() -> None:
         ("matmul_kernel", "matmul"),
         ("rms_norm_fwd", "normalization"),
         ("layernorm_kernel", "normalization"),
+        ("_add_norm", "normalization"),
         ("void at::native::reduce_kernel<float>()", "reduction"),
         ("triton_per_fused_sum_0", "reduction"),
         ("triton_red_fused_max_1", "reduction"),

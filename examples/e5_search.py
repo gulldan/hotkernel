@@ -52,6 +52,31 @@ def _host_topk(similarities: torch.Tensor) -> Ranking:
     return _ranking_views(storage.cpu(), rows)
 
 
+class _OnnxSearch:
+    def __init__(self, task: TranslationSearch, precision: str) -> None:
+        try:
+            from e5_onnx import OnnxEncoder  # noqa: PLC0415 -- optional CUDA runtime
+        except ImportError as exc:
+            msg = f"Install onnx and onnxruntime-gpu in the workload interpreter ({exc})"
+            raise NotImplementedError(msg) from exc
+        self.task = task
+        self.encoder = OnnxEncoder(task.model, precision)
+        self.backend = self.encoder.backend
+        self.inputs = {batch: self.encoder.pack(task.tokens(batch)) for batch in task.inputs}
+
+    def __call__(self, batch: Batch) -> Ranking:
+        database = self.task.index[batch[0].split("/")[0]]
+        inputs = (
+            self.inputs[batch]
+            if self.task.on_device
+            else self.encoder.pack(self.task.tokens(batch))
+        )
+        similarities = self.encoder(*inputs) @ database.T
+        if self.task.on_device:
+            return torch.topk(similarities, _TOP, dim=1)
+        return _host_topk(similarities)
+
+
 class _Search:
     def __init__(self, task: TranslationSearch, precision: str) -> None:
         self.task = task
@@ -64,6 +89,9 @@ class _Search:
 
     def __call__(self, batch: Batch) -> Ranking:
         task = self.task
+        if self.encoder is None and task.serial_baseline and len(batch) > 1:
+            results = [self((key,)) for key in batch]
+            return torch.cat([s for s, _ in results]), torch.cat([i for _, i in results])
         database = task.index[batch[0].split("/")[0]]
         if task.on_device:
             dense, packed = task.inputs[batch]
@@ -73,13 +101,11 @@ class _Search:
                 else task.encode_reference(dense)
             )
             return torch.topk(encoded @ database.T, _TOP, dim=1)
-        texts = [task.queries[key] for key in batch]
         if self.encoder is None:
-            encoded = task.reference(texts)
+            encoded = task.reference([task.queries[key] for key in batch])
             scores, ids = torch.topk(encoded @ database.T, _TOP, dim=1)
             return scores.cpu(), ids.cpu()
-        tokens = task.tokenizer(texts, truncation=True, max_length=512)["input_ids"]
-        return _host_topk(self.encoder(tokens) @ database.T)
+        return _host_topk(self.encoder(task.tokens(batch)) @ database.T)
 
 
 class TranslationSearch:
@@ -92,6 +118,7 @@ class TranslationSearch:
         rows = json.loads(args.pairs.read_text(encoding="utf-8"))
         _validate(rows, args.split)
         self.size = args.batch
+        self.serial_baseline = args.compare_serial
         self.tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
         self.model = (
             AutoModel.from_pretrained(args.model, local_files_only=True, dtype=torch.float32)
@@ -112,12 +139,9 @@ class TranslationSearch:
         self.queries: dict[str, str] = {}
         self.index: dict[str, torch.Tensor] = {}
         self.words = args.prefix_words
-        detail = f"First {self.words} words" if self.words else "Full queries"
         self.on_device = args.io == "cuda"
         self.score_atol = args.score_atol
-        if self.on_device:
-            detail = f"{self.words} words · GPU I/O" if self.words else "GPU I/O"
-        self.label = f"E5 · {detail}"
+        self.label = self._label()
         self.development = self._partition("dev", rows[: args.split])
         self.heldout = self._partition("test", rows[args.split :])
         if self._query_ids(self.development) & self._query_ids(self.heldout):
@@ -128,8 +152,23 @@ class TranslationSearch:
         if self.on_device:
             for batch in (*self.development, *self.heldout):
                 texts = [self.queries[key] for key in batch]
-                tokens = self.tokenizer(texts, truncation=True, max_length=512)["input_ids"]
-                self.inputs[batch] = self.padded(texts), pack_tokens(tokens)
+                self.inputs[batch] = self.padded(texts), pack_tokens(self.tokens(batch))
+
+    def _label(self) -> str:
+        mode = "Queue" if self.serial_baseline else "Batch"
+        detail = f"{mode} {self.size}"
+        if self.size == 1:
+            detail = "1 query" if self.words else "Single query"
+        if self.words:
+            detail += f" · {self.words} words"
+        if self.on_device:
+            detail += " · GPU I/O"
+        return f"E5 · {detail}"
+
+    def tokens(self, batch: Batch) -> list[list[int]]:
+        """Tokenize actual inputs, with no precomputed outputs or right padding."""
+        texts = [self.queries[key] for key in batch]
+        return list(self.tokenizer(texts, truncation=True, max_length=512)["input_ids"])
 
     def _query_ids(self, batches: list[Batch]) -> set[tuple[int, ...]]:
         texts = [self.queries[key] for batch in batches for key in batch]
@@ -179,8 +218,10 @@ class TranslationSearch:
         mean = state.masked_fill(~mask[..., None].bool(), 0.0).sum(1) / mask.sum(1)[:, None]
         return F.normalize(mean, dim=1)
 
-    def prepare(self, precision: str) -> _Search:
+    def prepare(self, precision: str) -> _Search | _OnnxSearch:
         """Keep the same FP32 source weights and prebuilt index for every variant."""
+        if precision in {"onnx-fp32", "onnx-fp16"}:
+            return _OnnxSearch(self, precision)
         return _Search(self, precision)
 
     def score(self, batch: Batch, output: Ranking) -> dict[str, list[float]]:
@@ -229,6 +270,11 @@ def prepare_optimization() -> TranslationSearch:
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--pairs", type=Path, required=True)
     parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument(
+        "--compare-serial",
+        action="store_true",
+        help="Compare independent FP32 requests with one batch of already waiting queries.",
+    )
     parser.add_argument("--split", type=int, default=128)
     parser.add_argument("--prefix-words", type=int, default=0)
     parser.add_argument(
@@ -247,6 +293,9 @@ def prepare_optimization() -> TranslationSearch:
         parser.error("Use a finite nonnegative score tolerance")
     if args.batch < 1 or args.prefix_words < 0:
         parser.error("Use positive --batch and nonnegative --prefix-words")
+    if args.compare_serial and (args.io != "host" or args.batch == 1):
+        parser.error("--compare-serial needs text input and a batch size greater than one")
+    torch.set_float32_matmul_precision("highest")
     return TranslationSearch(args)
 
 

@@ -3,6 +3,7 @@
 import re
 from functools import lru_cache
 
+_FUSED = {"_add_norm": "Add + normalization", "_compensated_gemm": "Compensated matmul"}
 _NAMES = {
     "memset": "Memory fill",
     "silu_kernel": "SiLU activation",
@@ -11,6 +12,10 @@ _NAMES = {
     "elementwise_kernel": "Element-wise operation",
 }
 CONVOLUTION = re.compile(r"conv(?:olution|[123]d|_|$|\b)|(?:dgrad|wgrad|fprop)_")
+NORMALIZATION = re.compile(
+    r"(?:layer|rms|group|batch|instance)_?norm|normalization|softmax|"
+    r"(?<![a-z0-9])add_norm(?![a-z0-9])"
+)
 _POINTWISE = {
     "bias": "Bias",
     "biasadd": "Bias",
@@ -44,7 +49,7 @@ _UNSAFE = re.compile(
 def pointwise_op(name: str) -> str | None:
     """Identify a single operation, declining ambiguous or already combined kernels."""
     lower = name.lower()
-    if _UNSAFE.search(lower):
+    if _UNSAFE.search(lower) or NORMALIZATION.search(lower):
         return None
     if "direct_copy_kernel" in lower:
         return "Copy or cast"
@@ -76,15 +81,16 @@ def kernel_label(name: str, *, compact: bool = False) -> str | None:
         return _copy_label(name, compact=compact)
     if compact and CONVOLUTION.search(name):
         return "Conv"
+    if name in _FUSED:
+        return _FUSED[name]
     if "gemm" in name:
         tile = re.search(r"(?:_|^)(\d+)x(\d+)(?:_|$)", name)
         if tile and compact:
             return f"Matmul {tile[1]}\N{MULTIPLICATION SIGN}{tile[2]}"
         size = f" · {tile[1]} \N{MULTIPLICATION SIGN} {tile[2]}" if tile else ""
         return "Matrix multiplication" + size
-    if compact and (label := _compact_label(name)) is not None:
-        return label
-    return next((title for key, title in _NAMES.items() if key in name), None)
+    label = _compact_label(name) if compact else None
+    return label or next((title for key, title in _NAMES.items() if key in name), None)
 
 
 def _copy_label(name: str, *, compact: bool) -> str:

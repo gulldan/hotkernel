@@ -79,6 +79,20 @@ def _cli(*args: str, code: int = 0) -> str:
     return output.getvalue().strip()
 
 
+def test_opt_in_runtime_and_queue_throughput(worker: Mock) -> None:
+    report = worker.return_value
+    report.update(serial_baseline=True, selected="onnx-fp32")
+    report["holdout"]["precision"] = report["trials"][0]["precision"] = "onnx-fp32"
+    data = json.loads(
+        _cli("optimize", "work.py", "--precisions", "onnx-fp32", "onnx-fp16", "--json")
+    )
+    settings = json.loads(worker.call_args.kwargs["args"][0])
+    assert settings["precisions"] == ["onnx-fp32", "onnx-fp16"]
+    assert data["holdout"]["timing"]["candidate"]["samples_per_second"] == 10_000
+    assert "increased throughput" in data["diagnosis"]["headline"]
+    assert "Queue wait is excluded" in data["summary"]
+
+
 def test_one_run_writes_json_and_html_then_replays_without_execution(
     tmp_path: Path, worker: Mock
 ) -> None:

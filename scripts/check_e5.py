@@ -94,10 +94,60 @@ def _check_replay(model: torch.nn.Module, tokenizer: AutoTokenizer) -> None:
         torch.testing.assert_close(device, expected, rtol=1e-5, atol=2e-5)
 
 
+def _check_single(model: torch.nn.Module) -> None:
+    encoder = PackedEncoder(model, "fp32", 1)
+    limits = (
+        (8, 8),
+        (9, 16),
+        (56, 56),
+        (57, 64),
+        (65, 80),
+        (97, 128),
+        (128, 128),
+        (129, None),
+        (3, 8),
+    )
+    for length, capacity in limits:
+        tokens = [0, *([length] * (length - 2)), 2]
+        ids = torch.tensor([tokens], device="cuda")
+        state = model(input_ids=ids, attention_mask=torch.ones_like(ids)).last_hidden_state
+        expected = torch.nn.functional.normalize(state.mean(1), dim=1)
+        actual = encoder([tokens])
+        replayed = next((n for n, (_, _, out) in encoder.graphs.items() if out is actual), None)
+        if replayed != capacity:
+            msg = f"Unexpected single-query replay path for {length} tokens"
+            raise AssertionError(msg)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
+
+
+def _check_onnx(model: torch.nn.Module, tokenizer: AutoTokenizer) -> None:
+    from e5_onnx import OnnxEncoder  # noqa: PLC0415 -- optional CUDA provider
+
+    rows = [[0, 83, 2], [0, 14, 1, 37, 2], [0, *([122] * 119), 2]]
+    for precision in ("onnx-fp32", "onnx-fp16"):
+        encoder = OnnxEncoder(model, precision)
+        for batch in (rows, rows[:1], rows[1:], rows):
+            data = tokenizer.pad({"input_ids": batch}, padding=True, return_tensors="pt").to("cuda")
+            mask = data["attention_mask"]
+            state = model(**data).last_hidden_state
+            mean = (state * mask[..., None]).sum(1) / mask.sum(1)[:, None]
+            expected = torch.nn.functional.normalize(mean, dim=1)
+            inputs = encoder.pack(batch)
+            outputs = [encoder(*inputs) for _ in range(3)]
+            for output in outputs:
+                if precision == "onnx-fp32":
+                    torch.testing.assert_close(output, expected, rtol=1e-5, atol=2e-5)
+                elif not (torch.cosine_similarity(output, expected) >= _MIN_COSINE["fp16"]).all():
+                    msg = "ONNX FP16 failed the embedding smoke check"
+                    raise AssertionError(msg)
+        print(f"{precision} CUDA bindings and alternating input shapes passed")
+
+
 def main() -> None:
     """Exercise the E5 example without importing Torch into HotKernel itself."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
+    parser.add_argument("--onnx", action="store_true", help="Test ONNX Runtime on CUDA as well.")
     args = parser.parse_args()
     torch.manual_seed(17)
     torch.set_float32_matmul_precision("highest")
@@ -116,6 +166,9 @@ def main() -> None:
         model = AutoModel.from_pretrained(args.model, local_files_only=True, dtype=torch.float32)
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
         _check_replay(model.eval().cuda(), tokenizer)
+        _check_single(model)
+        if args.onnx:
+            _check_onnx(model, tokenizer)
         print("Graph replay, CUDA inputs, inline padding, overflow and partial batches passed")
 
 

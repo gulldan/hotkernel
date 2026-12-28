@@ -673,6 +673,8 @@ def _optimize(script: str, top: int, settings: dict[str, Any]) -> dict[str, Any]
         label = getattr(task, "label", None)
         if isinstance(label, str) and label.strip():
             report["workload"] = label.strip()[:80]
+        if getattr(task, "serial_baseline", False) is True:
+            report["serial_baseline"] = True
         return {**metadata, **report}
 
 

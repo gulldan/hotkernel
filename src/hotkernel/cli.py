@@ -197,7 +197,7 @@ def _model_commands(
         "--precisions",
         nargs="+",
         metavar="NAME",
-        help="Override GPU defaults with a list from fp32, fp16, fp16x3, fp8, int8.",
+        help="Override GPU defaults with fp32, fp16, fp16x3, fp8, int8, onnx-fp32 or onnx-fp16.",
     )
     parser.add_argument(
         "--max-loss",

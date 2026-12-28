@@ -46,8 +46,7 @@ def _profile_lines(headline: str, trace: Result) -> list[str]:
     return [headline, movement] if movement else [headline]
 
 
-def _summarize(result: Result) -> None:
-    diagnosis = diagnose_model(result)
+def _outcome(result: Result) -> tuple[str, str]:
     winner = result["selected"]
     held = result["holdout"]
     headline = "Keep the FP32 baseline"
@@ -56,11 +55,24 @@ def _summarize(result: Result) -> None:
         timing = held["timing"]
         count = held["quality"]["samples"]
         scope = f"{timing['pairs']} paired batches · {count:,} held-out samples"
+        for side in ("baseline", "candidate"):
+            rate = count * 1000 / (timing["pairs"] * timing[side]["mean_ms"])
+            timing[side]["samples_per_second"] = rate
         if winner:
             ratio = f"{timing['speedup']:.2f}\N{MULTIPLICATION SIGN}"
-            headline = f"{winner.upper()} sped up held-out inference by {ratio}"
+            if result.get("serial_baseline"):
+                headline = f"Batching with {winner.upper()} increased throughput by {ratio}"
+            else:
+                headline = f"{winner.upper()} sped up held-out inference by {ratio}"
     elif held:
         scope = "The held-out run failed"
+    return headline, scope
+
+
+def _summarize(result: Result) -> None:
+    diagnosis = diagnose_model(result)
+    winner, held = result["selected"], result["holdout"]
+    headline, scope = _outcome(result)
     evidence = [diagnosis["headline"], *diagnosis["evidence"]]
     result["diagnosis"] = {
         "headline": headline,
@@ -75,9 +87,16 @@ def _summarize(result: Result) -> None:
         lines.insert(1, result["workload"])
     if result.get("reason"):
         lines.append(result["reason"])
+    if result.get("serial_baseline"):
+        lines.insert(1, "Serial FP32 vs one batch of ready inputs. Queue wait is excluded.")
     if held:
         lines.append("Holdout  " + _trial_text(held))
         if winner:
+            timing = held["timing"]
+            lines.append(
+                f"Throughput  {timing['baseline']['samples_per_second']:,.1f} → "
+                f"{timing['candidate']['samples_per_second']:,.1f} samples/s"
+            )
             low, high = held["timing"]["speedup_ci95"]
             lines.append(f"95% paired interval  {low:.2f} to {high:.2f}\N{MULTIPLICATION SIGN}")
             lines.append("Backend  " + held["backend"])
@@ -123,7 +142,8 @@ def optimize_model(  # noqa: PLR0913 -- public MCP fields
     and held-out batches and per-sample metrics in [0, 1] (higher is better). See
     examples/e5_search.py. Omit precisions for FP32 plus native fp16, fp8 and int8 on the
     workload GPU. Adapters with compensated_fp16=True also test fp16x3 on native FP16 GPUs.
-    An explicit list overrides this filter. max_loss is the allowed
+    Request onnx-fp32 or onnx-fp16 explicitly to test a compatible ONNX Runtime CUDA
+    adapter. An explicit list overrides this filter. max_loss is the allowed
     absolute drop per metric (0.001 = 0.1 percentage points). Prefer zero. Only one finalist
     sees the holdout. min_agreement sets an additional floor for every agreement metric, e.g.
     0.95 for ranked-list stability. Use save with an unused .json path for report_results.
@@ -134,7 +154,7 @@ def optimize_model(  # noqa: PLR0913 -- public MCP fields
         or any(p not in MODEL_PRECISIONS for p in precisions)
         or len(precisions) != len(set(precisions))
     ):
-        return {"error": "Use distinct precisions from fp32, fp16, fp16x3, fp8 and int8."}
+        return {"error": f"Use distinct precisions from {', '.join(MODEL_PRECISIONS)}."}
     if not 0 <= max_loss <= 1 or not 0 <= min_agreement <= 1 or timeout <= 0:
         return {"error": "Use max_loss and min_agreement in [0, 1] and a positive timeout."}
     output = Path(save) if save is not None else None

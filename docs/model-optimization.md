@@ -49,6 +49,39 @@ The `fp16x3` path splits weights and activations into an FP16 leading term and a
 
 The fast path relies on PyTorch CUDA operators including `_efficient_attention_forward`, `_scaled_mm` and `_int_mm`. Hardware and build support vary. Recheck the installed combination with `"$HOTKERNEL_PYTHON" scripts/check_e5.py "$MODEL"`. An unavailable or failed candidate cannot win. Check the implementation label and the kernels in `holdout.profile` before attributing a gain to hardware.
 
+## Compare fused ONNX Runtime and PyTorch
+
+Install `onnx` and `onnxruntime-gpu` in the CUDA workload environment. They are optional. Check that the provider matches the installed CUDA and cuDNN libraries. The example was exercised with ONNX 1.24.0 and ONNX Runtime GPU 1.32.0 on an RTX 4090.
+
+```sh
+"$HOTKERNEL_PYTHON" scripts/check_e5.py "$MODEL" --onnx
+uv run hotkernel --offline optimize examples/e5_search.py \
+  --precisions fp32 fp16x3 onnx-fp32 onnx-fp16 fp16 \
+  --max-loss 0 --min-agreement 1 --summary \
+  --save results/engines.json --html results/engines.html \
+  --args --model "$MODEL" --pairs "$PAIRS" --batch 16 --score-atol 0.000002
+```
+
+The two ONNX modes are explicit experiments. They build the 12 transformer blocks in memory using the local checkpoint. Each block combines the query, key and value projections and uses [SkipLayerNormalization and BiasGelu](https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md). PyTorch computes embeddings, mean pooling, normalization and retrieval on the GPU.
+
+FP16 uses PackedAttention. The token offsets and unpadded inputs travel in one upload. FP32 uses Attention with a dense mask. This costs extra work on padding but avoids [a synchronous flag read in the unfused PackedAttention path](https://github.com/microsoft/onnxruntime/blob/main/onnxruntime/contrib_ops/cuda/bert/packed_attention_impl.cu#L46-L80) in each layer. Check the actual copies on the installed version with Nsight Systems. With host input, look for one upload and one download per call. With CUDA input, check for zero host transfers.
+
+The [CUDA execution provider](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html) binds GPU buffers on a dedicated stream. Events order the inputs and outputs across streams. CPU fallback and TF32 are disabled. Session initialization and weight packing are outside timing. Check top-five agreement independently for FP16, even if hit rates are unchanged.
+
+### Latency and queue throughput
+
+Run each configuration with fresh output paths. Keep the same texts, direction, quality limits and index for each comparison.
+
+| Workload argument | Timed comparison |
+| --- | --- |
+| `--batch 1` | One request at a time on both paths. Short single requests can replay a CUDA graph up to 128 tokens. |
+| `--batch 16` | The same batch on both paths, including any partial batch. |
+| `--batch 16 --compare-serial` | Independent FP32 requests served one by one versus the same ready requests processed in one batch. Both return ordered results to the CPU. |
+
+Use at least three batches per language in each split. For example, testing up to 128 requests per batch needs at least 257 sentence pairs in each split. Keep the split fixed across batch sizes.
+
+The queue experiment requires host input. Waiting for requests to arrive is excluded. Report this gain as throughput relative to serial service. It includes the benefit of batching. The chart and `serial_baseline` identify this comparison. Throughput is the number of samples divided by the total time of all measured batches, including the final partial ones. Use the matched-batch experiment to isolate execution speed.
+
 ## Run the cycle from an MCP client
 
 Request the `bottleneck` prompt with `kind="optimize"` or call the tools directly. The following values are tool arguments. File paths belong to the server.

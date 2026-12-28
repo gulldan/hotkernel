@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any
 
-from hotkernel.profiling.labels import CONVOLUTION, pointwise_op
+from hotkernel.profiling.labels import CONVOLUTION, NORMALIZATION, pointwise_op
 from hotkernel.profiling.transfer_advice import UPLOADS
 
 _SHORT_NS = 10_000
@@ -29,7 +29,7 @@ _CATEGORIES = {
     "communication": re.compile(r"nccl"),
     "convolution": CONVOLUTION,
     "matmul": re.compile(r"gem[mv]|mat_?mul|(?:^|::|_)(?:bmm|mm)(?:\W|_|$)"),
-    "normalization": re.compile(r"(?:layer|rms|group|batch|instance)_?norm|normalization|softmax"),
+    "normalization": NORMALIZATION,
     "reduction": re.compile(r"reduc(?:e|tion)|triton_(?:per|red)_"),
     "pointwise": re.compile(r"pointwise|elementwise|triton_poi_"),
 }

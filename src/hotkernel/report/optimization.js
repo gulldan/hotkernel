@@ -50,10 +50,17 @@ function showMovement(run) {
       <button>Count</button><button>GPU time</button><button>CPU time</button>
     </div></div>
     <p class="opt-hotspot" hidden></p>
+    <p class="opt-missing caution" hidden></p>
     <div id="opt-flow-overview" aria-live="polite"></div>
     <details><summary>Operations by name</summary><div id="opt-flow-ops"></div></details>
     <p class="note"></p>`;
 
+  const warnings = [...new Set(profiles.map((p) => p.warning).filter(Boolean))];
+  if (warnings.length) {
+    const message = section.querySelector(".opt-missing");
+    message.hidden = false;
+    message.textContent = `Incomplete GPU trace. ${warnings.join(" ")}`;
+  }
   const hot = run.diagnosis.finalist?.hotspot;
   if (Number.isFinite(hot?.pct) && hot.short_name) {
     const note = section.querySelector(".opt-hotspot");
@@ -74,6 +81,7 @@ function showMovement(run) {
     function comparison(label, key, names) {
       const values = profiles.map((profile) => {
         if (!profile[key]) return null;
+        if (profile.warning && ["device", "transfers", "copy_kernels"].includes(key)) return null;
         let sum = 0;
         for (const name of names) {
           if (!Object.hasOwn(profile[key], name)) continue;
@@ -117,18 +125,16 @@ function showMovement(run) {
       overview.push(comparison(label, key, names));
       for (const name of names) operations.push(comparison(name, key, [name]));
     }
-    const headers = ["Per model call", "Baseline", "Finalist"];
+    const headers = run.serial_baseline
+      ? ["Per group", "Serial", "Batched"]
+      : ["Per model call", "Baseline", "Finalist"];
     byId("opt-flow-overview").innerHTML = overview.length
       ? table(headers, overview)
       : "<p>No matching events recorded.</p>";
     section.querySelector("details").hidden = !operations.length;
     byId("opt-flow-ops").innerHTML = table(headers, operations);
     section.querySelector(".note").textContent =
-      profiles
-        .map((p) => p.warning)
-        .filter(Boolean)
-        .join(" ") +
-      " Warmed development batch. Bars scale by row. " +
+      "Warmed development batch. Bars scale by row. " +
       [
         "Kernel counts include copy kernels. Views share storage.",
         "Times can overlap. A dash means no GPU time was recorded.",
@@ -140,6 +146,9 @@ function showMovement(run) {
 function showOptimization(run) {
   const { diagnosis, holdout, trials } = run;
   const confirmed = run.status === "confirmed";
+  const queued = run.serial_baseline === true;
+  const before = queued ? "Serial FP32" : "Baseline";
+  const after = queued ? "Batched" : "Candidate";
   const stages = holdout ? [holdout, ...trials] : trials;
   const minAgreement = run.min_agreement ?? 0;
   const hasAgreement = minAgreement > 0 || stages.some((t) => t.quality?.agreement);
@@ -150,7 +159,13 @@ function showOptimization(run) {
     if (v === 1 || v === 0) return count(v * 100) + "%";
     return v >= 0.99995 ? "&gt;99.99%" : points(v) + "%";
   };
-  const precision = (trial) => esc(trial.precision.toUpperCase().replace("FP16X3", "FP16×3"));
+  const precision = (trial) =>
+    esc(
+      trial.precision
+        .toUpperCase()
+        .replace("FP16X3", "FP16×3")
+        .replace(/^ONNX-/, "ONNX\u00a0"),
+    );
   const limits = run.max_loss
     ? `Loss limit <b>${points(run.max_loss)}</b> percentage points per metric`
     : "No metric loss allowed";
@@ -199,7 +214,7 @@ function showOptimization(run) {
     const result = quality.passed
       ? "Quality check passed"
       : '<span class="caution">Quality check failed</span>';
-    return `<div><h3>${result}</h3>${table(["Metric", "Baseline", "Candidate", "Change"], rows)}
+    return `<div><h3>${result}</h3>${table(["Metric", before, after, "Change"], rows)}
       <p class="small">${count(quality.samples)} samples · Changes in percentage points (pp)</p>
       ${agreement(quality)}</div>`;
   }
@@ -221,7 +236,7 @@ function showOptimization(run) {
       ],
     ];
     return `<div><h3>${count(timing.pairs)} paired batches</h3>
-      ${table(["Time", "Baseline", "Candidate", "Ratio"], rows)}
+      ${table(["Time", before, after, "Ratio"], rows)}
       <p class="small">95% interval for mean speedup <b>${scale(ci[0])} to ${scale(ci[1])}</b></p>
       ${order}</div>`;
   }
@@ -267,7 +282,7 @@ function showOptimization(run) {
 
   function group(label, measurements, final) {
     return `<div class="opt-group"><div class="opt-grid opt-head">
-      <h3>${label}</h3><span>Baseline</span><span>Candidate</span>
+      <h3>${label}</h3><span>${before}</span><span>${after}</span>
       <span>Ratio</span><span>Max loss</span>${hasAgreement ? `<span>${matchLabel}</span>` : ""}<span>Outcome</span></div>
       ${measurements.map((trial) => row(trial, final)).join("")}</div>`;
   }
@@ -284,7 +299,7 @@ function showOptimization(run) {
     : "";
   const comparison = stages.length
     ? `<section>
-       <div class="section-head"><h2>Latency per batch</h2>
+       <div class="section-head"><h2>${queued ? "Time per group" : "Latency per batch"}</h2>
          <div class="switch" id="opt-stat" role="group" aria-label="Latency statistic">
            <button>Mean</button><button>P95</button>
          </div>
@@ -294,16 +309,30 @@ function showOptimization(run) {
        <p class="note" id="opt-caption" aria-live="polite"></p>
      </section>`
     : "";
+  const gain = queued ? "higher throughput with" : "faster with";
   const title = confirmed
-    ? `<em>${fmt(holdout.timing.speedup, 2)}×</em> faster with ${precision(holdout)}`
+    ? `<em>${fmt(holdout.timing.speedup, 2)}×</em> ${gain} ${precision(holdout)}`
     : "Keep the FP32 baseline";
+  const throughput =
+    holdout?.timing && holdout?.quality
+      ? (key) =>
+          count(
+            (1000 * holdout.quality.samples) / (holdout.timing.pairs * holdout.timing[key].mean_ms),
+          )
+      : null;
+  const rates = throughput
+    ? `<span><b>${throughput("baseline")} → ${throughput("candidate")}</b> samples/s</span>`
+    : "";
+  const queueNote = queued
+    ? "<span>Serial FP32 vs one ready batch. Queue wait is excluded.</span>"
+    : "";
   const requirement = minAgreement
     ? `<span>Required agreement <b>${fraction(minAgreement)}</b> per check</span>`
     : hasAgreement
       ? "<span>No minimum agreement required</span>"
       : "";
   root.innerHTML = `<div class="optimization${hasAgreement ? " opt-matches" : ""}">
-    ${lead(title, `<span>${esc(diagnosis.scope)}</span><span>${limits}</span>${requirement}`)}
+    ${lead(title, `${queueNote}${rates}<span>${esc(diagnosis.scope)}</span><span>${limits}</span>${requirement}`)}
     ${agreement(holdout?.quality)}
     ${comparison}
     <section id="opt-flow" hidden></section>
@@ -326,10 +355,11 @@ function showOptimization(run) {
       const baseline = timing?.baseline[metric];
       const candidate = timing?.candidate[metric];
       const [left, right] = element.querySelectorAll(".opt-time");
-      left.innerHTML = bar("Baseline", baseline, max);
-      right.innerHTML = bar("Candidate", candidate, max);
+      left.innerHTML = bar(before, baseline, max);
+      right.innerHTML = bar(after, candidate, max);
       const ratio = index === 0 ? timing?.speedup : baseline / candidate;
-      element.querySelector(".opt-ratio").textContent = scale(ratio);
+      element.querySelector(".opt-ratio").textContent =
+        ratio >= 10 ? fmt(ratio, 2) + "×" : scale(ratio);
     });
     byId("opt-caption").textContent =
       index === 0

@@ -50,6 +50,8 @@ def movement_line(trace: dict[str, Any]) -> str:
     movement = trace.get("movement")
     if not movement or not trace.get("cuda_events"):
         return ""
+    if warning := movement.get("warning"):
+        return f"Incomplete GPU trace. {warning}"
     transfers = movement["transfers"]
     copies = [
         f"{label} {transfers.get(direction, {}).get('calls_per_call', 0):.4g}"
@@ -70,8 +72,7 @@ def movement_line(trace: dict[str, Any]) -> str:
         if key in movement:
             count = sum(row["calls_per_call"] for row in movement[key].values())
             copies.append(f"{label} {count:g}")
-    summary = "Observed per call  " + " · ".join(copies)
-    return f"{summary}\n{movement['warning']}" if movement.get("warning") else summary
+    return "Observed per call  " + " · ".join(copies)
 
 
 def diagnose_model(report: dict[str, Any]) -> dict[str, Any]:

@@ -25,6 +25,10 @@ and agreement, including any change to ordered results, then report latency and 
 interval. Compare `profile.movement` and `holdout.profile.movement` on the same warm batch.
 Separate transfers from views and copy kernels. For E5 record `--score-atol` when comparing
 similarity scores. Keep CUDA input/output timing separate from text-to-CPU timing.
+For E5, compare explicit `onnx-fp32` and `onnx-fp16` candidates against the same batch
+size before drawing conclusions about fusion. Report `serial_baseline=true` separately as
+queue throughput. It excludes waiting and includes batching. Never describe this result
+as a single-request latency gain.
 Recommend a precision only when `status="confirmed"`. Never choose another candidate
 on the same holdout. Use `suggest_optimizations` for remaining costs and `report_results`
 for the interactive offline chart. See `examples/e5_search.py` and `docs/model-optimization.md`.
