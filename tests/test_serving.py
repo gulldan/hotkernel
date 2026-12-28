@@ -516,3 +516,45 @@ def test_engine_feedback_never_creates_an_unbounded_retry(
     assert result["selected"] is None
     assert worker.call_count == (4 if reported is None else 3)
     assert all(r["status"] == "failed" for r in result["trials"][1:])
+
+
+def test_serving_tasks_are_opt_in_and_independent_of_order(options: Record, worker: Mock) -> None:
+    path = Path(options["workload"])
+    payload = json.loads(path.read_bytes())
+    for q, label in zip(payload["queries"], ["Support", "Review"], strict=True):
+        q["category"] = label
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    options.update(experiment="control")
+    assert "Review" not in json.dumps(optimize_serving(**options))
+    response = anyio.run(
+        server._mcp_server(offline=True).call_tool,
+        "optimize_serving",
+        options | {"by_category": True},
+    )
+    assert isinstance(response, types.CallToolResult)
+    result = response.structured_content
+    assert result is not None
+    assert worker.call_count == 6
+    assert result["context"]["configured"] == 4096
+    assert result["context"]["max_requested"] == 5
+    assert "private-A" not in json.dumps(result)
+    for trial in result["trials"]:
+        a, b = trial["categories"]
+        assert a["input_p50"] == a["input_max"] == 2
+        assert a["output_p50"] == 1
+        assert a["max_used"] == 4
+        assert a["ttft_p95_ms"] == 10
+        assert a["p95_ms"] == 160
+        assert b["label"] == "Review"
+        assert b["limit_hits"] == 2
+        assert b["output_tokens"] == 4
+        assert b["p95_ms"] == 200
+    assert "Review" in result["summary"]
+    path.write_text(json.dumps(result), encoding="utf-8")
+    assert explain_result(str(path)) == result
+
+
+def test_missing_task_does_not_start_engine(options: Record, worker: Mock) -> None:
+    result = optimize_serving(**options, by_category=True)
+    assert "category" in result["error"]
+    worker.assert_not_called()

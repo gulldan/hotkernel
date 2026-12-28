@@ -109,7 +109,10 @@ _INSTRUCTIONS = (
 )
 _WORKFLOWS = {
     "serving": (
-        "First call analyze_serving(workload=target) without a GPU. Keep cache scopes separate. "
+        "First call analyze_serving(workload=target) without a GPU. Check context.input_p95, "
+        "input_max and max_requested against the documented model window. Include real tasks "
+        "and separate full-window tests. Reserve output tokens. Test one and many requests "
+        "separately. Use by_category=True only for public labels. Keep cache scopes separate. "
         "Compare compatible local captures offline. With a trusted local checkpoint call "
         "optimize_serving(model=<local checkpoint>, workload=target) with the "
         "reference engine first. Check experiment='control' for repeatability, replay='invariant' "

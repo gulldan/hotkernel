@@ -40,6 +40,86 @@ within `max_model_len` (default 4,096). Include at least one warmup request.
 For a 120-request test at concurrency 16, put all 120 in `queries` and use separate
 warmups. The two-query illustration only supports concurrency 1 or 2.
 
+## Measure small models on real tasks
+
+Start with an authorized sample from the target app. Keep chat history, system
+instructions, tools and documents intact. If traffic is unavailable, use held-out
+public data and publish the mix. Equal task counts give each task coverage. Overall
+rates then describe that mix only. Weight a separate run by production frequencies
+when those are known.
+
+| Task family | Example sources | Quality check |
+| --- | --- | --- |
+| Assistant, chat history, reply drafting, rewriting | OpenAssistant, HH-RLHF, DialogSum | Review helpfulness, fidelity and tone on held-out conversations |
+| Support routing, spam filtering, sentiment | BANKING77, SMS Spam Collection, IMDb | Class accuracy, per-class errors and the majority-class baseline |
+| Name extraction, tool selection | CoNLL-2003, tool-plannings | Parse the required structure and compare every field without executing tools |
+| Translation, chat and news summaries | OPUS Books, DialogSum, Multi-News | Compare references and review omissions and invented facts |
+| Meeting notes, report briefs | QMSum, GovReport | Check decisions, numbers and actions against complete source documents |
+| Document questions, multi-hop questions | SQuAD, MultiFieldQA, HotpotQA | Exact answers and word overlap with held-out references |
+
+Choose realistic output limits per task. Classifiers often need just a label.
+Check how many summaries stop at the limit. An output that repeats exactly can
+still be incorrect or incomplete.
+
+### Prepare local messages
+
+From the repository root, use a local checkpoint with a supported chat template.
+The source JSON has separate `warm` and `queries` arrays. Each entry needs `id`,
+`messages` in the model's chat format and a positive `limit`. Give each measured
+entry a short public `category`. Include optional `tools` for function calling.
+End each chat immediately before the answer to measure. Keep the reference
+answer outside the messages. The script drops extra metadata and never executes tools.
+
+```sh
+uv run --with transformers --with jinja2 python scripts/prepare_serving.py \
+  /models/assistant /data/chats.json /data/requests.json --context 32768
+hotkernel --offline analyze-serving /data/requests.json --summary
+```
+
+The tokenizer runs locally with remote code disabled. Use `uv run --offline` once
+the dependencies are cached. The script rejects overflow without clipping the
+question or adding padding. Use `--eos` if the template needs a different single
+stop token. Keep the tokenizer revision, input hash and references for scoring.
+Treat token IDs as private data.
+
+### Separate everyday traffic from context limits
+
+1. Read the published context window for this checkpoint. Check `context.input_p50`,
+   `input_p95`, `input_max` and `max_requested` from `analyze_serving`. The last value
+   is the largest **per-request** sum of prompt length and output allowance.
+2. Test the same mix with one active request, then under sustained concurrency.
+   Single-request GPU timings describe that GPU. Use a capture from the target
+   phone to measure the mobile experience.
+3. In a separate test, keep the questions, answers and reply budget fixed. Grow
+   the library from the relevant passage alone through intermediate sizes to the
+   full window using distinct real passages. Balance the evidence across beginning,
+   middle and end. Run a burst of full windows separately to expose queueing.
+4. Record the exact prompt and generated lengths. With a 32,768-token window,
+   a 32,704-token prompt leaves 64 tokens for an answer. `metrics.max_used`
+   counts the longest **observed** input plus generation, including a terminal
+   token when present. `output_tokens` and `output_p50` exclude that token.
+5. Treat longer architecture limits as separate stress tests. For example,
+   [LFM2.5-350M](https://huggingface.co/LiquidAI/LFM2.5-350M) advertises
+   32,768 tokens. A larger position limit in a config alone cannot establish
+   useful recall. If recall falls, try selecting passages locally. Include
+   retrieval time and score the resulting answers again.
+
+```sh
+for cap in 1 16; do
+  hotkernel --offline optimize-serving /models/assistant /data/requests.json \
+    --engines vllm --experiment control --replay invariant --concurrency "$cap" \
+    --max-model-len 32768 --repeats 3 --by-category --summary \
+    --save "results/tasks-$cap.json" --html "results/tasks-$cap.html"
+done
+```
+
+Size the cache for the model and available device memory before running this
+example. A concurrency cap specifies how many requests can be in flight.
+The scheduler may queue some of them. The task view pools individual response
+times across passes. It does not divide overlapping requests into artificial
+per-task throughput figures.
+
+
 ## Estimate cache reuse offline
 
 `analyze_serving` accepts the same workload without `warm`. It also accepts repeated
@@ -228,7 +308,8 @@ hotkernel --offline analyze-serving /data/requests.json \
 
 * To spot differences hidden by the overall score, add a public `category` label
   to each query **before capturing**. Pass `by_category=True` to `analyze_serving`
-  or `--by-category` on the CLI. This explicitly includes those labels in the report.
+  with captures or to `optimize_serving` directly. The CLI flag is `--by-category`.
+  This includes labels, input and output lengths, latency and limit hits in the report.
   Use up to 32 groups. The chart counts prompts matching every pass when the
   reference is stable. With a variable reference it counts individual matching
   responses instead. Neither measure scores correctness.

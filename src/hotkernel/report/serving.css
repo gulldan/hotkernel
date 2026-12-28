@@ -233,25 +233,75 @@
   margin-bottom: 6px;
   color: var(--muted);
 }
-.srv-groups-chart {
-  display: grid;
-  margin-top: 12px;
-  grid-template-columns: minmax(78px, 0.24fr) 1fr auto;
+.srv-lengths,
+.srv-pickers {
+  display: flex;
   align-items: center;
-  gap: 9px 14px;
-  font-size: 0.86rem;
+  gap: 6px 16px;
+  flex-wrap: wrap;
+}
+.lead .srv-lengths,
+.srv-lengths {
+  max-width: none;
+  margin-top: 14px;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.srv-pickers {
+  min-width: 0;
+  max-width: 100%;
+  gap: 8px;
+}
+.srv-groups select {
+  min-height: 36px;
+  max-width: calc(100% - 4px);
+  font-size: 0.875rem;
+}
+.srv-groups-chart,
+.srv-groups-chart dd {
+  display: grid;
+  align-items: center;
+  gap: 12px 16px;
+  font-size: 0.9rem;
+}
+.srv-groups-chart {
+  grid-template-columns: minmax(160px, 0.36fr) 1fr;
+}
+.srv-groups-chart dt {
+  color: var(--ink);
   overflow-wrap: anywhere;
 }
-.srv-groups-chart .track {
-  grid-column: 2;
-  height: 10px;
+.srv-groups-chart small {
+  color: var(--muted);
+  display: inline-block;
+  margin-left: 10px;
+  white-space: nowrap;
 }
-.srv-groups-chart span:nth-child(3n) {
+.srv-groups-chart dd {
+  grid-template-columns: minmax(0, 1fr) 17ch;
   text-align: right;
   white-space: nowrap;
 }
-.srv-groups select {
-  max-width: calc(100% - 4px);
+.srv-groups-chart .track {
+  grid-column: 1;
+  height: 9px;
+}
+@container (max-width: 600px) {
+  .srv-groups-chart {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 3px;
+  }
+  .srv-groups-chart dd {
+    margin-bottom: 7px;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+}
+@media (pointer: coarse) {
+  .srv-groups select {
+    min-height: 44px;
+  }
 }
 .srv-passes select,
 .srv-groups .section-head select,

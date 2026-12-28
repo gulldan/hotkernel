@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import statistics
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,8 @@ _SHORT_CHUNK = 512
 _MIN_CONTEXT = 32
 _TOKEN_MAX = 2**31 - 1
 _MAX_SIZES = 16
+_MAX_GROUPS = 32
+_MAX_LABEL = 64
 
 
 @dataclass(frozen=True)
@@ -32,6 +35,20 @@ class Workload:
     lengths: dict[str, int]
     overlap: tuple[int, ...]
     scopes: int
+    groups: dict[str, list[str]]
+
+    def context_stats(self) -> dict[str, float]:
+        """Measure prompt lengths separately from the largest requested token budget."""
+        lengths = list(self.lengths.values())
+        return {
+            "input_min": min(lengths),
+            "input_p50": statistics.median(lengths),
+            "input_p95": statistics.quantiles(lengths, n=20, method="inclusive")[-1]
+            if len(lengths) > 1
+            else lengths[0],
+            "input_max": max(lengths),
+            "max_requested": max(n + self.limits[k] for k, n in self.lengths.items()),
+        }
 
     @property
     def digest(self) -> str:
@@ -84,16 +101,36 @@ def _rows(
     return longest
 
 
-def read_workload(
-    file: str,
+def _categories(queries: list[dict[str, Any]]) -> dict[str, list[str]]:
+    groups: dict[str, list[str]] = {}
+    for q in queries:
+        label = q.get("category")
+        if (
+            not isinstance(label, str)
+            or not label.strip()
+            or not label.isprintable()
+            or len(label) > _MAX_LABEL
+        ):
+            msg = "Each query needs a printable category of 1-64 characters for this breakdown."
+            raise ValueError(msg)
+        groups.setdefault(label, []).append(q["id"])
+        if len(groups) > _MAX_GROUPS:
+            msg = "Use at most 32 categories."
+            raise ValueError(msg)
+    return groups
+
+
+def read_workload(  # noqa: PLR0913 -- independent input checks and explicit label opt-in
+    file: str | bytes,
     context: int,
     concurrency: int,
     *,
     vocab_size: int | None = None,
     offline: bool = False,
+    by_category: bool = False,
 ) -> Workload:
     """Allow trace duplicates and isolated cache scopes only for offline analysis."""
-    raw = Path(file).expanduser().read_bytes()
+    raw = file if isinstance(file, bytes) else Path(file).expanduser().read_bytes()
     data = json.loads(raw)
     if not isinstance(data, dict) or not _token(data.get("eos")):
         msg = "The workload needs one nonnegative integer eos token ID."
@@ -122,7 +159,10 @@ def read_workload(
         msg = "Provide at least as many queries as concurrent requests."
         raise ValueError(msg)
     lengths = {q["id"]: len(q["prompt"]) for q in queries}
-    return Workload(raw, data["eos"], seen, longest, lengths, overlaps(queries), len(scopes))
+    groups = _categories(queries) if by_category else {}
+    return Workload(
+        raw, data["eos"], seen, longest, lengths, overlaps(queries), len(scopes), groups
+    )
 
 
 @dataclass(frozen=True)

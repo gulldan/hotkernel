@@ -88,7 +88,9 @@ For [LFM2.5 generation](docs/model-optimization.md#check-lfm2-generation-offline
 cached Transformers BF16 with CUDA Graph replay and fused decode kernels. Measure the first
 token separately from full requests. A single changed token rejects a variant.
 
-Start with `analyze_serving` to estimate how many input tokens the cache can reuse.
+Start with `analyze_serving` to check context coverage and estimate prompt reuse.
+[Prepare real chat and document workloads](docs/serving.md#measure-small-models-on-real-tasks)
+and use `by_category=True` with public labels to compare per-task latency and output limits.
 Compare traces from any compatible runtime offline, with per-pass output checksums.
 For concurrent requests, [tune vLLM and SGLang](docs/serving.md) with `optimize_serving`.
 It checks throughput, tail latency and exact token agreement against the first engine

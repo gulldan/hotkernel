@@ -104,9 +104,29 @@ def _trial(row: Result) -> list[str]:
     return lines
 
 
+def _context_summary(control: Result) -> list[str]:
+    lines = []
+    if "max_used" in control["metrics"]:
+        metrics = control["metrics"]
+        lines.append(f"Longest observed sequence  {metrics['max_used']} tokens including any EOS")
+    if control.get("categories") and "p95_ms" in control["categories"][0]:
+        longest = max(control["categories"], key=lambda g: g["p95_ms"])
+        first = max(control["categories"], key=lambda g: g["ttft_p95_ms"])
+        lines.append(
+            f"Highest baseline p95  first token {first['label']} {first['ttft_p95_ms']:.1f} ms  "
+            f"response {longest['label']} {longest['p95_ms']:.1f} ms"
+        )
+    return lines
+
+
 def serving_summary(result: Result) -> str:
     """Render a local decision from the measurements, ignoring saved display text."""
     lines = [_headline(result)]
+    if context := result.get("context"):
+        lines.append(
+            f"Input tokens  median {context['input_p50']:g}  p95 {context['input_p95']:g}  "
+            f"max {context['input_max']}  largest input + output budget {context['max_requested']}"
+        )
     if "prefix" in result:
         budget = result["prefix"]
         lines.append(
@@ -132,6 +152,7 @@ def serving_summary(result: Result) -> str:
     for row in result["trials"]:
         lines.extend(_trial(row))
     control = result["trials"][0]
+    lines.extend(_context_summary(control))
     if control["quality"]["repeatable"] < result["requests"]:
         lines.append("Baseline outputs varied. Check task accuracy before switching.")
     if "recheck" in control:

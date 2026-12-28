@@ -48,11 +48,12 @@ def analyze_serving(
     warmup and other passes. Optional captures are paths to compatible local traces
     with protocol, engine, version, gpu, name and repeated runs. Only compare like
     workloads and conditions. Set by_category to include public query category labels
-    and group agreement counts. Never launches an engine or approves deployment.
+    and per-task latency, token counts, output limits and agreement.
+    Never launches an engine or approves deployment.
     """
     try:
-        workload_data = read_workload(workload, 2**31 - 1, 1, offline=True)
-        result = analyze(workload_data, captures, block_sizes, by_category=by_category)
+        workload_data = read_workload(workload, 2**31 - 1, 1, offline=True, by_category=by_category)
+        result = analyze(workload_data, captures, block_sizes)
         return _finish(result, _target(save))
     except INPUT_ERRORS as exc:
         return {"error": f"Serving analysis failed. {exc}"}
@@ -81,6 +82,7 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     concurrency: int = 16,
     repeats: int = 2,
     max_model_len: int = 4096,
+    by_category: bool = False,
     memory_fraction: float = 0.23,
     kv_cache_mib: int | None = 1024,
     min_speedup: float = 1.03,
@@ -101,7 +103,9 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     cache, or tune for scheduling trials. Replay continuous refills slots, fixed waits
     for whole waves, invariant requests batch-independent engine kernels. All use
     greedy BF16 and alternate order. Use sglang_backend=auto or a compatible backend.
-    Verify actual repeatability regardless of mode.
+    Verify actual repeatability regardless of mode. Use by_category only for public
+    category labels to inspect latency, output limits and agreement per task.
+    Set max_model_len for the tested window including the response budget.
     Require stable reference outputs, identical full responses, min_speedup
     in requests/s on every pass and no P95 regression. Recheck the baseline after a
     provisional win. Use only status=confirmed.
@@ -129,7 +133,11 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
         config = read_json(path / "config.json")
         text_config = config.get("text_config") or config
         data = read_workload(
-            workload, max_model_len, concurrency, vocab_size=text_config.get("vocab_size")
+            workload,
+            max_model_len,
+            concurrency,
+            vocab_size=text_config.get("vocab_size"),
+            by_category=by_category,
         )
         output = _target(save)
         folder = Path(evidence_dir).expanduser().absolute() if evidence_dir is not None else None

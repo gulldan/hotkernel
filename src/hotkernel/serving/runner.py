@@ -248,6 +248,7 @@ class Runner:
             "gpu": self.gpu,
             "concurrency": self.search.concurrency,
             "requests": len(self.workload.limits),
+            "context": self.workload.context_stats() | {"configured": self.search.context},
             "repeats": self.search.repeats,
             "min_speedup": self.search.min_speedup,
             "workload_sha256": self.workload.digest,

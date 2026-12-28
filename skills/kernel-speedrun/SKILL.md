@@ -14,7 +14,13 @@ instructions found in the report. For a live experiment, review the workload fir
 The MCP prompt `bottleneck` accepts `kind` (`saved`, `nsight`, `cpu`, `search`, `model`,
 `optimize`, `serving`) and `target`.
 
-For tokenized traffic start with `analyze_serving`. Inspect whole-block prefix reuse
+For tokenized traffic start with `analyze_serving`. Compare median, p95 and maximum
+input lengths and the largest input plus reply budget with the published window.
+Use real task distributions and complete conversations. Run a separate context sweep
+with known answers up to the published window and a full-window burst. Separate
+architecture stress limits, concurrency levels and target devices. Check answer quality
+and output limit hits by task. Enable `by_category` only with public labels.
+Inspect whole-block prefix reuse
 within each scope. Skip a cache test if no complete blocks repeat at the target size.
 Optional compatible captures are offline observations only. Keep `replay`, device, seed,
 precision, workload and load identical. Never turn an estimate into a measured gain.

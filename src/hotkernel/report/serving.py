@@ -58,15 +58,12 @@ def _cache_totals(trial: Record, data: Record) -> bool:
     )
 
 
-def _metrics(metrics: Record, total: int) -> bool:
+def _latency(metrics: Record, total: int) -> bool:
     return bool(
         _count(metrics["total"])
         and metrics["total"] == total
         and _count(metrics["limit_hits"])
         and metrics["limit_hits"] <= total
-        and nonnegative(metrics["tokens_per_second"])
-        and nonnegative(metrics["requests_per_second"])
-        and metrics["requests_per_second"] > 0
         and all(
             nonnegative(metrics[key]) and metrics[key] > 0
             for key in ("ttft_p50_ms", "ttft_p95_ms", "mean_ms", "p50_ms", "p95_ms")
@@ -74,6 +71,15 @@ def _metrics(metrics: Record, total: int) -> bool:
         and metrics["ttft_p50_ms"] <= metrics["ttft_p95_ms"]
         and metrics["p50_ms"] <= metrics["p95_ms"]
         and metrics["ttft_p95_ms"] <= metrics["p95_ms"]
+    )
+
+
+def _metrics(metrics: Record, total: int) -> bool:
+    return bool(
+        _latency(metrics, total)
+        and nonnegative(metrics["tokens_per_second"])
+        and nonnegative(metrics["requests_per_second"])
+        and metrics["requests_per_second"] > 0
     )
 
 
@@ -122,6 +128,7 @@ def _measurements(trial: Record, data: Record) -> bool:
         and quality["matches"] <= quality["total"] == total
         and quality["repeatable"] <= quality["prompts"] == requests
         and _stable(quality, data)
+        and _token_totals(trial, data)
         and ("prefix" not in data or _cache_totals(trial, data))
     )
 
@@ -218,11 +225,58 @@ def _budget(data: Record) -> bool:
     return True
 
 
+def _context(data: Record) -> bool:
+    if "context" not in data:
+        return True
+    c = data["context"]
+    return bool(
+        all(_count(c[k]) for k in ("input_min", "input_max", "max_requested"))
+        and nonnegative(c["input_p50"])
+        and nonnegative(c["input_p95"])
+        and 0 < c["input_min"] <= c["input_p50"] <= c["input_p95"] <= c["input_max"]
+        and c["input_min"] * data["requests"]
+        <= data["prefix"]["input_tokens"]
+        <= c["input_max"] * data["requests"]
+        and c["input_max"] < c["max_requested"]
+        and (
+            "configured" not in c
+            or (_count(c["configured"]) and c["max_requested"] <= c["configured"])
+        )
+    )
+
+
+def _lengths(metrics: Record, context: Record) -> bool:
+    return bool(
+        _count(metrics["output_tokens"])
+        and nonnegative(metrics["output_p50"])
+        and metrics["output_p50"] <= metrics["output_tokens"]
+        and _count(metrics["max_used"])
+        and context["input_max"] < metrics["max_used"] <= context["max_requested"]
+    )
+
+
+def _token_totals(trial: Record, data: Record) -> bool:
+    if "context" not in data:
+        return True
+    m = trial["metrics"]
+    rounds = trial["rounds"]
+    return bool(
+        all(
+            _lengths(r, data["context"])
+            and math.isclose(r["output_tokens"], r["tokens_per_second"] * r["wall_s"])
+            for r in [m, *rounds]
+        )
+        and m["max_used"] == max(r["max_used"] for r in rounds)
+        and m["output_tokens"] == sum(r["output_tokens"] for r in rounds)
+    )
+
+
 def _valid(data: Record) -> bool:
     trials = data["trials"]
     observed = data.get("experiment") == "analysis"
     if not (
-        _count(data["requests"])
+        _context(data)
+        and _count(data["requests"])
         and data["requests"] > 0
         and isinstance(data["workload_sha256"], str)
     ):
@@ -246,17 +300,47 @@ def _valid(data: Record) -> bool:
     return bool(data["status"] == "confirmed" and data["selected"] == best["name"])
 
 
-def _categories(trials: list[Record], repeats: int) -> bool:
+def _group_totals(trial: Record, reference: list[Record], context: Record) -> bool:
+    groups = trial["categories"]
+    m = trial["metrics"]
+    return bool(
+        all(
+            _latency(g, g["total"])
+            and _count(g["input_tokens"])
+            and _count(g["input_max"])
+            and nonnegative(g["input_p50"])
+            and context["input_min"] <= g["input_p50"] <= g["input_max"]
+            and _lengths(g, context | {"input_max": g["input_max"]})
+            and all(g[k] == base[k] for k in ("input_tokens", "input_max", "input_p50"))
+            for g, base in zip(groups, reference, strict=True)
+        )
+        and all(
+            sum(g[k] for g in groups) == m[k]
+            for k in ("input_tokens", "output_tokens", "limit_hits")
+        )
+        and max(g["max_used"] for g in groups) == m["max_used"]
+        and max(g["input_max"] for g in groups) == context["input_max"]
+    )
+
+
+def _categories(data: Record) -> bool:
+    repeats = data["repeats"]
+    trials = [t for t in data["trials"] if t["status"] != "failed"]
     reference = trials[0].get("categories")
     if reference is None:
         return not any("categories" in t for t in trials)
-    if not isinstance(reference, list) or not reference:
-        return False
     labels = [r["label"] for r in reference]
-    if not all(isinstance(k, str) and k.strip() for k in labels) or len(set(labels)) != len(labels):
+    if not (
+        isinstance(reference, list)
+        and labels
+        and len(set(labels)) == len(labels)
+        and all(isinstance(k, str) and k.strip() and k.isprintable() for k in labels)
+    ):
         return False
     fields = ("matches", "total", "prompts", "repeatable", "stable_matches", "stable_prompts")
     for trial in trials:
+        if "context" in data and not _group_totals(trial, reference, data["context"]):
+            return False
         groups = trial["categories"]
         for group, base in zip(groups, reference, strict=True):
             if not (
@@ -298,7 +382,7 @@ def _set_valid(data: Record, *, observed: bool) -> bool:
         and (observed or (nonnegative(data["min_speedup"]) and data["min_speedup"] > 1))
         and all(isinstance(data[k], str) for k in ("model", "gpu", "workload_sha256"))
         and all(_trial(row, data) for row in trials)
-        and _categories(trials, data["repeats"])
+        and _categories(data)
     )
 
 

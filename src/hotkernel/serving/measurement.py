@@ -106,26 +106,56 @@ def _stream_metrics(rows: list[Result], workload: Workload) -> Result:
     }
 
 
-def _metrics(runs: list[Result], workload: Workload) -> Result:
-    rows = [s for r in runs for s in r["samples"]]
-    wall = math.fsum(r["wall"] for r in runs)
+def _latency(rows: list[Result], workload: Workload) -> Result:
     first = [r["first"] for r in rows]
     times = [r["elapsed"] for r in rows]
-    stops = sum(r["ids"][-1] == workload.eos for r in rows)
-    useful = sum(len(r["ids"]) for r in rows) - stops
+    outputs = [len(r["ids"]) - (r["ids"][-1] == workload.eos) for r in rows]
     return {
-        "requests_per_second": len(rows) / wall,
-        "tokens_per_second": useful / wall,
         "ttft_p50_ms": statistics.median(first),
         "ttft_p95_ms": _p95(first),
         "p50_ms": statistics.median(times),
         "p95_ms": _p95(times),
         "mean_ms": statistics.mean(times),
-        "limit_hits": len(rows) - stops,
+        "limit_hits": sum(r["ids"][-1] != workload.eos for r in rows),
         "total": len(rows),
+        "output_p50": statistics.median(outputs),
+        "output_tokens": sum(outputs),
+        "max_used": max(workload.lengths[r["id"]] + len(r["ids"]) for r in rows),
+    }
+
+
+def _metrics(runs: list[Result], workload: Workload) -> Result:
+    rows = [s for r in runs for s in r["samples"]]
+    wall = math.fsum(r["wall"] for r in runs)
+    latency = _latency(rows, workload)
+    return {
+        "requests_per_second": len(rows) / wall,
+        "tokens_per_second": latency["output_tokens"] / wall,
         "wall_s": wall,
+        **latency,
         **_stream_metrics(rows, workload),
     }
+
+
+def _categories(
+    runs: list[Result], workload: Workload, answers: list[Tokens], reference: list[Tokens]
+) -> list[Result]:
+    indexed = [{r["id"]: r for r in run["samples"]} for run in runs]
+    groups = []
+    for label, ids in workload.groups.items():
+        rows = [samples[k] for samples in indexed for k in ids]
+        lengths = [workload.lengths[k] for k in ids]
+        groups.append(
+            {
+                "label": label,
+                "input_p50": statistics.median(lengths),
+                "input_max": max(lengths),
+                "input_tokens": sum(lengths) * len(runs),
+                **_latency(rows, workload),
+                **agreement(ids, answers, reference),
+            }
+        )
+    return groups
 
 
 def _fingerprint(responses: Tokens) -> str:
@@ -167,14 +197,17 @@ def measure(
         msg = "Worker did not complete every repeat."
         raise ValueError(msg)
     responses = [_check_run(r, workload, concurrency) for r in runs]
-    return {
+    stats: Result = {
         "metrics": _metrics(runs, workload),
         "rounds": [_metrics([r], workload) for r in runs],
         "quality": {
             **agreement(workload.limits, responses, reference or responses),
             "output_sha256": [_fingerprint(r) for r in responses],
         },
-    }, responses
+    }
+    if workload.groups:
+        stats["categories"] = _categories(runs, workload, responses, reference or responses)
+    return stats, responses
 
 
 def _faster(candidate: Result, baseline: Result, minimum: float) -> bool:

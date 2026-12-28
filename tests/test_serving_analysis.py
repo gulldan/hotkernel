@@ -311,3 +311,40 @@ def test_category_breakdown_requires_opt_in(workload: Path, tmp_path: Path) -> N
     assert explain_result(_write(tmp_path / "check.json", result)) == result
     code["matches"] = 0
     assert "error" in explain_result(_write(tmp_path / "check.json", result))
+
+
+def test_context_budget_excludes_warmup_and_distinguishes_input_from_limit(workload: Path) -> None:
+    data = json.loads(workload.read_bytes())
+    data["warm"] = [{"id": "warm", "prompt": [2] * 50000, "limit": 1}]
+    a, b = data["queries"]
+    a.update(prompt=[1] * 32704, limit=64)
+    b.update(prompt=[2] * 2048, limit=512)
+    result = analyze_serving(_write(workload, data))
+    ctx = result["context"]
+    assert ctx["input_min"] == 2048
+    assert ctx["input_max"] == 32704
+    assert ctx["input_p50"] == 17376
+    assert ctx["input_p95"] == pytest.approx(31171.2)
+    assert ctx["max_requested"] == 32768
+    data["queries"] = [a]
+    ctx = analyze_serving(_write(workload, data))["context"]
+    assert ctx["input_p95"] == ctx["input_max"] == 32704
+
+
+@pytest.mark.parametrize(
+    "field", ["input_tokens", "output_tokens", "max_used", "ttft_p95_ms", "limit_hits"]
+)
+def test_task_report_rejects_inconsistent_totals(
+    workload: Path, tmp_path: Path, field: str
+) -> None:
+    data = json.loads(workload.read_bytes())
+    for q in data["queries"]:
+        q["category"] = "Dialogue"
+    _write(workload, data)
+    trace = _write(tmp_path / "capture.json", _capture(workload, "base"))
+    result = analyze_serving(str(workload), captures=[trace], by_category=True)
+    row = result["trials"][0]["categories"][0]
+    assert row["prompts"] == 2
+    assert row["limit_hits"] == 2
+    row[field] = 99999
+    assert "error" in explain_result(_write(tmp_path / "edited.json", result))

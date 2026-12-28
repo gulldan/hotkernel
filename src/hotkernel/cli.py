@@ -236,15 +236,18 @@ def _serving_command(
     audit.add_argument("workload", help="Tokenized request JSON.")
     audit.add_argument("--captures", nargs="+", help="Compatible local capture JSON files.")
     audit.add_argument("--block-sizes", type=int, nargs="+", help="Block sizes in tokens.")
-    audit.add_argument(
-        "--by-category", action="store_true", help="Include public category labels and agreement."
-    )
     audit.add_argument("--save", metavar="PATH", help="Save to a fresh .json file.")
     _output_options(audit, lambda result: result["summary"])
     _html_option(audit)
     parser = command(
         "optimize-serving", optimize_serving, "Tune local vLLM or SGLang on matched requests."
     )
+    for action in (audit, parser):
+        action.add_argument(
+            "--by-category",
+            action="store_true",
+            help="Report public task labels, timings and agreement.",
+        )
     parser.add_argument("model", help="Local model directory.")
     parser.add_argument("workload", help="JSON file with tokenized warmup and measured requests.")
     parser.add_argument(

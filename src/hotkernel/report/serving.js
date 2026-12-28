@@ -72,42 +72,115 @@ function showServing(run) {
   function categories() {
     const section = add(root, "section", "", "srv-groups");
     const head = add(section, "div", "", "section-head");
-    const heading = add(head, "h2");
-    const choices = run.trials.length === 1 ? run.trials : run.trials.slice(1);
-    let select;
-    if (choices.length > 1) {
-      select = add(head, "select");
-      select.setAttribute("aria-label", "Compared configuration");
-      for (const t of choices) add(select, "option", t.name);
-      select.onchange = update;
+    add(head, "h2", "By task");
+    const choices = run.trials.filter((t) => t.categories);
+    const measured = run.context && "p95_ms" in baseline.categories[0];
+    const form = add(head, "div", "", "srv-pickers");
+    function picker(label, items) {
+      if (items.length < 2) return null;
+      const control = add(form, "select");
+      control.setAttribute("aria-label", label);
+      for (const item of items) add(control, "option", item);
+      control.addEventListener("change", update);
+      return control;
     }
+    const config = picker(
+      "Task configuration",
+      choices.map((t) => t.name),
+    );
+    if (!measured && config) config.selectedIndex = 1;
+    const options = [
+      ["Response p95", "p95_ms", time, "Time to finish 95% of responses, including queueing."],
+      [
+        "First token p95",
+        "ttft_p95_ms",
+        time,
+        "Time to start 95% of responses, including queueing.",
+      ],
+      ["Median input", "input_p50", tokens, "Prompt length in tokens, excluding warmup."],
+      [
+        "Median output",
+        "output_p50",
+        tokens,
+        "Generated tokens per response, excluding the end token.",
+      ],
+      [
+        "Output limits",
+        "limit_hits",
+        null,
+        "Responses that reached the output limit without an end token.",
+      ],
+      ["Repeatability", "repeatable", null, "Prompts with the same answer in every pass."],
+    ];
+    if (choices.length > 1) options.push(["Agreement", "matches", null, ""]);
+    const select =
+      measured &&
+      picker(
+        "Task metric",
+        options.map(([label]) => label),
+      );
     const context = add(section, "p");
-    const chart = add(section, "div", "", "srv-groups-chart");
-    chart.setAttribute("aria-live", "polite");
+    context.setAttribute("aria-live", "polite");
+    const chart = add(section, "dl", "", "srv-groups-chart");
+    function tokens(n) {
+      return fmt(n, Number.isInteger(n) ? 0 : 1) + "\u00a0tokens";
+    }
     function update() {
-      const trial = choices[select?.selectedIndex ?? 0];
-      const solo = trial === baseline;
+      const trial = choices[config?.selectedIndex ?? (measured ? 0 : choices.length - 1)];
       const stable = baseline.quality.repeatable === run.requests;
-      const numerator = solo ? "repeatable" : stable ? "stable_matches" : "matches";
-      const denominator = solo || stable ? "prompts" : "total";
-      heading.textContent = solo ? "Repeatability by category" : "Agreement by category";
-      context.textContent = solo
-        ? "Prompts with identical answers in every pass."
-        : `${trial.name} vs. ${baseline.name} · ` +
-          (stable ? "Prompts matching in every pass" : "Exact outputs across all passes");
+      const fallback = trial === baseline ? "repeatable" : "matches";
+      let [, key, format, note] = select
+        ? options[select.selectedIndex]
+        : options.find((o) => o[1] === fallback);
+      let denominator = key === "repeatable" ? "prompts" : "total";
+      if (key === "matches") {
+        if (stable) {
+          key = "stable_matches";
+          denominator = "prompts";
+        }
+        note =
+          (stable ? "Prompts matching in every pass" : "Exact outputs across all passes") +
+          " vs. " +
+          baseline.name +
+          ".";
+      }
+      const value = (g) => (format ? g[key] : g[key] / g[denominator]);
+      const descending = format || key === "limit_hits";
+      const groups = [...trial.categories].sort(
+        (a, b) => (value(b) - value(a)) * (descending ? 1 : -1),
+      );
+      const maximum = format ? value(groups[0]) || 1 : 1;
+      const equal = groups.every((g) => g.prompts === groups[0].prompts);
+      const size = (g) => count(g.prompts) + (g.prompts === 1 ? " prompt" : " prompts");
+      context.textContent = format && equal ? note + " " + size(groups[0]) + " per task." : note;
       chart.replaceChildren();
-      const fraction = (g) => g[numerator] / g[denominator];
-      const groups = [...trial.categories].sort((a, b) => fraction(a) - fraction(b));
       for (const g of groups) {
-        add(chart, "span", g.label);
-        const track = add(chart, "div", "", "track");
-        add(track, "i").style.width = 100 * fraction(g) + "%";
-        add(chart, "span", ratio(g[numerator], g[denominator]));
+        const term = add(chart, "dt", g.label);
+        if (format && !equal) add(term, "small", size(g));
+        const row = add(chart, "dd");
+        const track = add(row, "div", "", "track");
+        track.setAttribute("aria-hidden", "true");
+        add(track, "i").style.width = (100 * value(g)) / maximum + "%";
+        add(row, "span", format ? format(g[key]) : ratio(g[key], g[denominator]));
       }
     }
     update();
   }
 
+  function lengths(parent) {
+    const c = run.context;
+    if (!c) return;
+    const line = add(parent, "p", "", "srv-lengths");
+    add(
+      line,
+      "span",
+      `Input · median\u00a0${fmt(c.input_p50, Number.isInteger(c.input_p50) ? 0 : 1)} · p95\u00a0${count(c.input_p95)} · max\u00a0${count(c.input_max)}\u00a0tokens`,
+    );
+    const used = baseline?.metrics.max_used;
+    add(line, "span", `Input + output budget\u00a0${count(c.max_requested)}`);
+    if (used) add(line, "span", `Longest sequence\u00a0${count(used)}`);
+    if (c.configured) add(line, "span", `Window\u00a0${count(c.configured)}`);
+  }
   function method() {
     const panel = add(root, "details", "", "srv-method");
     add(panel, "summary", baseline ? "How this was measured" : "How reuse was estimated");
@@ -190,6 +263,7 @@ function showServing(run) {
         ? "Select the block size reported by your engine to estimate how much of that overlap it can use."
         : "Skip a prefix cache trial for this workload.",
     );
+    lengths(intro);
     prefixChart();
     method();
     return;
@@ -509,7 +583,8 @@ function showServing(run) {
     add(keys, "span", `First token\u00a0${share(m.first_share)}`);
     add(keys, "span", `After first token\u00a0${share(after)}`);
   }
-  if (imported && baseline.categories) categories();
+  lengths(panel);
+  if (baseline.categories) categories();
   if (!budget && !imported && run.trials.length > 1) {
     const gain = Number(((run.min_speedup - 1) * 100).toFixed(6));
     add(
