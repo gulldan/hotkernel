@@ -8,6 +8,7 @@ import textwrap
 from typing import Any
 
 from hotkernel.diagnosis import location_text, model_experiments, trial_lines
+from hotkernel.models.diagnosis import movement_line
 from hotkernel.models.review import trial_error
 from hotkernel.profiling.labels import kernel_label, nsight_label
 
@@ -257,6 +258,8 @@ def _model(data: Result) -> list[str]:
             "",
         ]
     )
+    if movement := movement_line(data.get("profile", {})):
+        lines.extend([*textwrap.wrap(movement, 76), ""])
     lines.extend(_model_actions(diag))
     if not lead:
         return [*lines, "→ Check GPU execution and access to CUDA profiling tools (CUPTI)."]

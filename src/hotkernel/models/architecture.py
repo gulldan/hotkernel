@@ -119,6 +119,11 @@ def _follow_up(report: Row, plan: Row) -> tuple[str, str]:
             title,
             "Inspect the failed checks before changing precision. Keep the quality limits.",
         )
+    if selected == "fp16x3":
+        return title, (
+            "Keep FP32 accumulation and the correction terms. Check score differences on "
+            "near ties before changing the matrix kernels."
+        )
     if selected in {"fp16", "fp32"} and any(
         t["precision"] in ("fp8", "int8") and t["precision"] in plan["native"] for t in rejected
     ):
@@ -140,7 +145,10 @@ def _follow_up(report: Row, plan: Row) -> tuple[str, str]:
 
 def model_architecture(report: Row, diagnosis: Row) -> Row:
     """Separate hardware support, possible experiments and measured outcomes."""
-    plan = arch.precision_plan(_target(report.get("device") or {}))
+    plan = arch.precision_plan(
+        _target(report.get("device") or {}),
+        compensated="fp16x3" in (report.get("precisions") or []),
+    )
     search = report.get("kind") == "optimization"
     if search:
         plan["mode"] = report.get("precision_source", "unspecified")

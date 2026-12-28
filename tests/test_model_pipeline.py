@@ -109,7 +109,7 @@ def _copy(name: str, device: int = 0) -> SimpleNamespace:
 
 
 def _worker_trace(
-    monkeypatch: pytest.MonkeyPatch, events: list[SimpleNamespace], top: int
+    monkeypatch: pytest.MonkeyPatch, events: list[SimpleNamespace], top: int, steps: int = 1
 ) -> dict[str, Any]:
     torch = MagicMock()
     torch.__version__ = "test"
@@ -120,7 +120,7 @@ def _worker_trace(
     profile.events.return_value = events
     profile.profiler = None
     worker = runpy.run_path(str(_WORKER))
-    return worker["_collect_trace"](lambda: None, top, steps=1, model=True)
+    return worker["_collect_trace"](lambda: None, top, steps=steps, model=True)
 
 
 def test_worker_caps_host_rows_and_keeps_the_cuda_stage_ranking(
@@ -242,20 +242,127 @@ def _cuda_event(name: str, duration: float, count: int = 1) -> SimpleNamespace:
 def test_copy_totals_include_events_below_display_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     events = [
         _cuda_event("matrix_product", 35),
+        _cuda_event("Memset (Device)", 0.75, 4),
         _cuda_event("Memcpy HtoD (Pageable -> Device)", 13.25, 3),
         _cuda_event("Memcpy HtoD (Pinned -> Device)", 1.125, 2),
         _cuda_event("[CUDA memcpy DtoH]", 2.5, 2),
         _cuda_event("Memcpy DtoD", 6),
         _cuda_event("Memcpy", 4),
         _cuda_event("memcpy_kernel", 2),
+        _cuda_event("void unrolled<at::native::direct_copy_kernel_cuda(...)>", 1.125, 3),
+        _cuda_event("void vectorized<at::native::float16_copy_kernel_cuda(...)>", 0.5, 2),
+        _cuda_event("my_direct_copy_kernel_cuda", 1),
     ]
-    trace = _worker_trace(monkeypatch, events, 1)
+    trace = _worker_trace(monkeypatch, events, 1, steps=2)
     assert len(trace["kernels"]) == 1
+    assert trace["movement"]["device"] == {
+        "kernels": {"calls_per_call": 4, "device_us_per_call": 19.8125},
+        "memsets": {"calls_per_call": 2, "device_us_per_call": 0.375},
+    }
     assert trace["host_copies"] == {
         "HtoD": {"calls": 5, "device_time_us": 14.375},
         "DtoH": {"calls": 2, "device_time_us": 2.5},
     }
+    assert trace["movement"]["transfers"] == {
+        "HtoD": {"calls_per_call": 2.5, "device_us_per_call": 7.1875},
+        "DtoH": {"calls_per_call": 1, "device_us_per_call": 1.25},
+        "DtoD": {"calls_per_call": 0.5, "device_us_per_call": 3},
+        "other": {"calls_per_call": 0.5, "device_us_per_call": 2},
+    }
+    assert trace["movement"]["copy_kernels"] == {
+        "direct_copy_kernel_cuda": {"calls_per_call": 1.5, "device_us_per_call": 0.5625},
+        "float16_copy_kernel_cuda": {"calls_per_call": 1, "device_us_per_call": 0.25},
+    }
     assert not pipeline_checks(trace)
+
+
+def _cpu_event(
+    name: str, cpu: float, gpu: float = 0, parent: SimpleNamespace | None = None
+) -> SimpleNamespace:
+    event = _annotation(name, cpu, gpu)
+    event.is_user_annotation = False
+    event.time_range = SimpleNamespace(start=10, end=10 + cpu)
+    event.cpu_parent = parent
+    return event
+
+
+def _calls() -> SimpleNamespace:
+    event = _cpu_event("hotkernel::profiled_calls", 100)
+    event.is_user_annotation = True
+    return event
+
+
+def test_missing_copy_event_is_flagged_without_guessing_direction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [_calls(), _cpu_event("cudaMemcpyAsync", 1), _cuda_event("matmul", 5)]
+    movement = _worker_trace(monkeypatch, events, 1)["movement"]
+    assert "CUDA copy calls (1)" in movement["warning"]
+    assert movement["transfers"] == {}
+    events.append(_cuda_event("Memcpy HtoD", 1))
+    assert "warning" not in _worker_trace(monkeypatch, events, 1)["movement"]
+
+
+def test_sync_times_exclude_profiler_flushes_and_nested_driver_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    explicit = _cpu_event("cudaDeviceSynchronize", 6)
+    flush = _cpu_event("cudaDeviceSynchronize", 400)
+    flush.time_range = SimpleNamespace(start=110, end=510)
+    fake = _cpu_event("cudaStreamSynchronize", 30)
+    fake.is_user_annotation = True
+    events = [
+        _calls(),
+        explicit,
+        _cpu_event("cuCtxSynchronize", 5, parent=explicit),
+        _cpu_event("cudaEventSynchronize", 4),
+        _cpu_event("cudaStreamWaitEvent", 10),
+        fake,
+        flush,
+    ]
+    trace = _worker_trace(monkeypatch, events, 1, steps=2)
+    assert trace["movement"]["synchronizations"] == {
+        "cudaDeviceSynchronize": {"calls_per_call": 0.5, "cpu_us_per_call": 3},
+        "cudaEventSynchronize": {"calls_per_call": 0.5, "cpu_us_per_call": 2},
+    }
+    assert trace["cpu_stages"] == []
+    assert trace["stages"] == []
+
+
+def test_copy_and_view_counts_follow_the_outer_operation(monkeypatch: pytest.MonkeyPatch) -> None:
+    convert = _cpu_event("aten::_to_copy", 40, 8)
+    copy = _cpu_event("aten::copy_", 32, 8, parent=convert)
+    clone = _cpu_event("aten::clone", 21, 5)
+    transpose = _cpu_event("aten::transpose", 3)
+    events = [
+        _calls(),
+        convert,
+        copy,
+        _cpu_event("cudaStreamSynchronize", 10, parent=copy),
+        clone,
+        _cpu_event("aten::copy_", 18, 5, parent=clone),
+        _cpu_event("aten::copy_.Tensor", 1, 0),
+        _cpu_event("aten::to", 3),
+        _cpu_event("aten::contiguous", 4),
+        _cpu_event("aten::reshape", 1),
+        _cpu_event("aten::view", 1),
+        transpose,
+        _cpu_event("aten::as_strided", 1, parent=transpose),
+        _cpu_event("aten::permute", 2, 3),
+    ]
+    movement = _worker_trace(monkeypatch, events, 1)["movement"]
+    assert movement["materializations"] == {
+        "aten::_to_copy": {"calls_per_call": 1, "cpu_us_per_call": 40, "device_us_per_call": 8},
+        "aten::clone": {"calls_per_call": 1, "cpu_us_per_call": 21, "device_us_per_call": 5},
+        "aten::copy_": {"calls_per_call": 1, "cpu_us_per_call": 1, "device_us_per_call": 0},
+    }
+    assert movement["views"] == {
+        "aten::view": {"calls_per_call": 1, "cpu_us_per_call": 1},
+        "aten::transpose": {"calls_per_call": 1, "cpu_us_per_call": 3},
+    }
+    assert movement["synchronizations"]["cudaStreamSynchronize"]["cpu_us_per_call"] == 10
+    assert not movement["transfers"]
+    assert "overlap" in movement["note"]
 
 
 def test_roundtrip_only_shows_cpu_ops_between_confirmed_transfers(

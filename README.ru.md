@@ -91,10 +91,15 @@ Ada проверяется. Задать список вручную можно 
 оценки по любой метрике запрещено. Для поиска можно дополнительно задать минимальную
 долю совпадений результатов. Значение `min_agreement=1` требует полного совпадения.
 
+На GPU с тензорными ядрами FP16 пример E5 проверяет и FP16 с компенсацией округления
+(`fp16x3`). Команда ниже требует совпадения всех пяти результатов в том же порядке и
+ограничивает расхождение каждой оценки. В отчёте видны передачи данных, явные ожидания
+и операции с представлениями тензоров.
+
 ```sh
-hotkernel --offline optimize examples/e5_search.py --min-agreement 0.95 \
+hotkernel --offline optimize examples/e5_search.py --min-agreement 1 \
   --summary --save results/search.json --html results/search.html \
-  --args --model /models/multilingual-e5-base --pairs /data/pairs.json
+  --args --model /models/multilingual-e5-base --pairs /data/pairs.json --score-atol 0.000002
 ```
 
 Ускорение подтверждает только `status="confirmed"`. [Инструкция для E5 и других моделей](docs/model-optimization.md)

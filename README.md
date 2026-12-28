@@ -83,10 +83,14 @@ FP8 and INT8 paths listed as native on the workload GPU. For example, Ampere ski
 Ada includes it. Pass `precisions` to override the list. Use `max_loss=0` to reject any drop in average
 task scores. Add `min_agreement` to protect output stability, such as the order of search hits.
 
+E5 also tests compensated FP16 (`fp16x3`) on GPUs with FP16 Tensor Cores. This example
+requires identical ordered top-five IDs and limits the score difference at every rank.
+The offline report compares data transfers, explicit waits and tensor views.
+
 ```sh
-hotkernel --offline optimize examples/e5_search.py --min-agreement 0.95 \
+hotkernel --offline optimize examples/e5_search.py --min-agreement 1 \
   --summary --save results/search.json --html results/search.html \
-  --args --model /models/multilingual-e5-base --pairs /data/pairs.json
+  --args --model /models/multilingual-e5-base --pairs /data/pairs.json --score-atol 0.000002
 ```
 
 Only `status="confirmed"` identifies a verified speedup. The [workload guide](docs/model-optimization.md)

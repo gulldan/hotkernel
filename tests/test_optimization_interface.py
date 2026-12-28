@@ -265,6 +265,7 @@ async def _session() -> None:
         assert isinstance(message, types.TextContent)
         assert "optimize_model" in message.text
         assert "min_agreement" in message.text
+        assert "profile.movement" in message.text
         assert "save" in message.text
         assert "task.py" in message.text
         response = await client.call_tool(tool.name, {"script": "task.py", "max_loss": 2})
@@ -364,3 +365,30 @@ def test_missing_agreement_cannot_justify_a_quantization_change(
     result = suggest_optimizations(str(saved))
     assert result["variant"] == "baseline"
     assert result["actions"][0]["title"] == "Keep the FP32 reference"
+
+
+def test_mcp_replay_separates_device_traffic_from_views(tmp_path: Path, worker: Mock) -> None:
+    report = worker.return_value
+    report["profile"].update(
+        cuda_events=20,
+        movement={
+            "transfers": {"DtoH": {"calls_per_call": 2, "device_us_per_call": 1.3}},
+            "views": {"aten::view": {"calls_per_call": 42, "cpu_us_per_call": 30}},
+        },
+    )
+    report["holdout"]["profile"] = {
+        **report["profile"],
+        "movement": {"transfers": {}, "views": {"aten::view": {"calls_per_call": 5}}},
+    }
+    saved = tmp_path / "movement.json"
+    summary = _cli("optimize", "work.py", "--summary", "--save", str(saved))
+    assert "GPU→CPU 2" in summary
+    assert "GPU→CPU 0" in summary
+    assert "views 42" in summary
+    result = suggest_optimizations(str(saved))
+    assert result["movement"]["transfers"] == {}
+    assert "views 5" in result["summary"]
+    assert "GPU→CPU 2" not in result["summary"]
+    baseline = suggest_optimizations(str(saved), variant="baseline")
+    assert "GPU→CPU 2" in baseline["summary"]
+    worker.assert_called_once()

@@ -7,7 +7,7 @@ from typing import Any, Literal, get_args
 from hotkernel.diagnosis import location_text, model_experiments, trial_evidence
 from hotkernel.explain import explain_result
 from hotkernel.models.architecture import model_architecture
-from hotkernel.models.diagnosis import diagnose_model
+from hotkernel.models.diagnosis import diagnose_model, movement_line
 from hotkernel.results import INPUT_ERRORS
 
 Row = dict[str, Any]
@@ -77,10 +77,21 @@ def _precision_advice(data: Row, variant: Variant, limit: int) -> Row:
     diagnosis["architecture"] = model_architecture(
         data, {} if selected and variant == "baseline" else diagnosis
     )
+    source = data["holdout"] if variant == "candidate" else data
     advice = rank_optimizations(
-        {"source": "analyze_model", "diagnosis": diagnosis}, "baseline", limit
+        {"source": "analyze_model", "diagnosis": diagnosis, "profile": source.get("profile", {})},
+        "baseline",
+        limit,
     )
     return {**advice, "variant": variant, "selected": selected}
+
+
+def _model_variant(variant: Variant, trials: Row) -> Variant:
+    if variant != "auto":
+        return variant
+    if "candidate" in trials:
+        return "candidate"
+    return "compile" if "compile" in trials else "baseline"
 
 
 def rank_optimizations(data: Row, variant: Variant, limit: int = 3) -> Row:
@@ -91,19 +102,15 @@ def rank_optimizations(data: Row, variant: Variant, limit: int = 3) -> Row:
     if data.get("tool") not in ("nsys", "ncu") and data.get("source") != "analyze_model":
         return {"error": "Use a model analysis or Nsight profile. For CPU data use explain_result."}
     trials = diagnosis.get("trials", {})
-    if variant == "auto":
-        variant = (
-            "candidate"
-            if "candidate" in trials
-            else "compile"
-            if "compile" in trials
-            else "baseline"
-        )
+    variant = _model_variant(variant, trials)
     result: Row = {"variant": variant}
     observations: list[str] = []
     if variant == "baseline":
         if "architecture" in diagnosis:
             result["architecture"] = diagnosis["architecture"]
+        if line := movement_line(data.get("profile") or {}):
+            result["movement"] = data["profile"]["movement"]
+            observations.append(line)
         heading = diagnosis["headline"]
         actions = _baseline(data, diagnosis)
         scope = diagnosis["scope"]

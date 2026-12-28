@@ -65,6 +65,8 @@ def test_optimization_and_model_in_same_offline_report(
     result: dict[str, Any], tmp_path: Path
 ) -> None:
     marker = "</script><img src=x onerror=alert(1)>"
+    movement = {"transfers": {}, "views": {marker: {"calls_per_call": 1}}}
+    result["profile"] = result["holdout"]["profile"] = {"movement": movement, "cuda_events": 1}
     result["trials"][1]["reason"] = marker
     for trial in (result["holdout"], result["trials"][0]):
         trial["quality"]["metrics"][marker] = _TRIAL["quality"]["metrics"]["top1"]
@@ -86,6 +88,8 @@ def test_optimization_and_model_in_same_offline_report(
     assert "connect-src 'none'" in html
     assert 'const kinds = ["optimization", "model"]' in html
     assert "function showOptimization(" in html
+    assert "Data movement" in html
+    assert "Operations by name" in html
     assert ".opt-trial" in html
     payload = html.split('id="runs">', 1)[1].split("</script>", 1)[0]
     assert json.loads(payload) == [result, model]

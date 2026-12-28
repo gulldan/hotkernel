@@ -18,6 +18,7 @@
   min-width: 0;
 }
 .opt-agreement {
+  max-width: none;
   display: flex;
   flex-wrap: wrap;
   gap: 3px 18px;
@@ -191,6 +192,61 @@
 }
 .optimization section + details {
   margin-top: 0;
+}
+#opt-flow .tableArea {
+  margin: 9px 0 0;
+}
+#opt-flow table {
+  table-layout: fixed;
+}
+#opt-flow :is(th, td) {
+  min-width: 0;
+  padding: 7px 0;
+  font-size: 0.85rem;
+}
+#opt-flow :is(th, td):first-child {
+  width: 26%;
+}
+#opt-flow td + td {
+  padding-left: 6%;
+}
+#opt-flow details {
+  margin-top: 0;
+  border: none;
+}
+#opt-flow summary {
+  padding: 10px 0;
+  width: fit-content;
+  color: var(--blue);
+  font-weight: 530;
+}
+#opt-flow .opt-hotspot {
+  margin: 8px 0 12px;
+  max-width: none;
+  overflow-wrap: anywhere;
+}
+#opt-flow .opt-hotspot b {
+  color: var(--ink);
+}
+#opt-flow .note {
+  margin-top: 5px;
+  font-size: 0.83rem;
+}
+@container (max-width: 740px) {
+  #opt-flow :is(th, td):first-child {
+    width: 36%;
+  }
+  #opt-flow td + td {
+    padding-left: 6px;
+  }
+  #opt-flow :is(th, td, .opt-time) {
+    font-size: 0.8rem;
+  }
+}
+@container (max-width: 455px) {
+  #opt-flow details :is(th, td):first-child {
+    width: 10rem;
+  }
 }
 .optimization .opt-advice {
   padding-block: 17px 12px;

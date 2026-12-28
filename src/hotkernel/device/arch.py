@@ -84,7 +84,8 @@ TENSOR_TYPES: dict[str, dict[str, tuple[str, ...]]] = {
 }
 
 
-MODEL_PRECISIONS = ("fp32", "fp16", "fp8", "int8")
+_FORMATS = ("fp32", "fp16", "fp8", "int8")
+MODEL_PRECISIONS = (*_FORMATS, "fp16x3")
 _FAMILIES = {
     "sm_75": "Turing",
     "sm_80": "Ampere",
@@ -115,12 +116,15 @@ def cuda_arch(value: str) -> str | None:
     return None
 
 
-def precision_plan(sm: str | None) -> dict[str, Any]:
+def precision_plan(sm: str | None, *, compensated: bool = False) -> dict[str, Any]:
     """Model search defaults for one target. FP32 is the control, independent of MMA support."""
     target = cuda_arch(sm or "")
     base = (target or "").rstrip("af")
     types = tensor_types(base)
-    native = [p for p in MODEL_PRECISIONS if types is not None and p in types]
+    native = [p for p in _FORMATS if types is not None and p in types]
+    suggested = ["fp32", *native]
+    if compensated and "fp16" in native:
+        suggested.append("fp16x3")
     reason = (
         f"No native Tensor Core path listed for {base}."
         if types is not None
@@ -130,10 +134,8 @@ def precision_plan(sm: str | None) -> dict[str, Any]:
         "sm": target,
         "family": _FAMILIES.get(base),
         "native": native,
-        "suggested": ["fp32", *native],
+        "suggested": suggested,
         "skipped": [
-            {"precision": p, "reason": reason}
-            for p in MODEL_PRECISIONS
-            if p != "fp32" and p not in native
+            {"precision": p, "reason": reason} for p in _FORMATS if p != "fp32" and p not in native
         ],
     }

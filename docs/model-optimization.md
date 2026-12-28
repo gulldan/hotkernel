@@ -16,6 +16,8 @@ Omit `precisions` to use the GPU selected by the workload after `prepare_optimiz
 | Blackwell SM 10.3 | FP32, FP16, FP8 |
 | Unlisted target | FP32 |
 
+An adapter with `compensated_fp16 = True` also gets a `fp16x3` trial when the GPU supports native FP16. This algorithm uses three FP16 products to approximate a matrix product with FP32 inputs. The search lists it separately from native hardware types.
+
 Inspect `precision_plan` on each GPU returned by `gpu_info`. Set `precisions=["fp16", "fp8"]` or `--precisions fp16 fp8` to test specific implementations, including custom fallback kernels. The list keeps its order. An implementation can still report `unsupported` or fail during measurement.
 
 Inspect `architecture.skipped` for automatic exclusions and `trials` for actual results. When a matrix kernel dominates, `architecture.advice` in the search and `diagnosis.architecture` in the model profile explain an experiment for that GPU. A confirmed run uses the finalist's profile. On a saved file, `suggest_optimizations` uses the recorded device. A kernel named `ampere_sgemm` can run on Ada. For Nsight Compute each launch has its own compute capability and counters. An unknown target never justifies a precision recommendation.
@@ -32,14 +34,18 @@ export MODEL=/path/to/multilingual-e5-base
 export PAIRS=/path/to/pairs.json
 
 uv run hotkernel --offline optimize examples/e5_search.py \
-  --max-loss 0 --min-agreement 0.95 \
+  --max-loss 0 --min-agreement 1 \
   --save results/e5-search.json --html results/e5-search.html --summary \
-  --args --model "$MODEL" --pairs "$PAIRS" --batch 16
+  --args --model "$MODEL" --pairs "$PAIRS" --batch 16 --score-atol 0.000002
 ```
 
-Place `--args` last. For a harder check add `--prefix-words 5` after the model arguments and use fresh output paths. The first 128 pairs form the development set by default. Change the boundary with `--split`. Each split builds its own FP32 document index in each direction. Index construction, model loading, graph capture and scoring are outside the timed call. The timed path starts with input strings and ends when the top five IDs and scores reach the CPU. The last batch in each direction can be smaller. It counts in both quality and timing.
+Place `--args` last. For a harder check add `--prefix-words 5` after the model arguments and use fresh output paths. The first 128 pairs form the development set by default. Change the boundary with `--split`. Each split builds its own FP32 document index in each direction. Index construction, model loading, graph capture and scoring are outside the timed call. The default `--io host` path starts with input strings and ends when the top five IDs and scores reach the CPU. The last batch in each direction can be smaller. It counts in both quality and timing.
+
+In host mode the packed encoder uploads the tokens, positions and boundaries together. Top-five IDs and scores share a single download buffer. Use `--io cuda` only for a pipeline that already has tokenized inputs in GPU memory and consumes results there. Both models receive preloaded inputs, compute fresh rankings and return CUDA tensors. Timing includes waiting for completion. It excludes tokenization, upload and the later CPU checks. Compare speeds only within the same I/O mode.
 
 The E5 adapter concatenates query, key and value projections per layer. It packs unpadded tokens, bounds attention by sentence and replays a CUDA graph sized for the current batch. Long or partial batches run eagerly. Pooling, layer normalization, the reference indexes and ranking use FP32. FP16 runs dense layers and attention in half precision. FP8 uses E4M3 operands and FP32 accumulation output. INT8 uses signed operands and INT32 output. Both 8-bit variants quantize activations per row, scale weights per output channel, apply scales and bias, and use FP16 attention. These are mixed-precision paths. Runtime quantization is timed.
+
+The `fp16x3` path splits weights and activations into an FP16 leading term and a scaled residual. It adds the main product and both cross products with FP32 accumulation, omitting the product of the residuals. It keeps FP32 attention, uses FP32 for short feed-forward reductions and fuses the expansion with GELU. A single kernel combines each residual addition and layer normalization. This approximation can change scores or break ties. Check it on your data.
 
 The fast path relies on PyTorch CUDA operators including `_efficient_attention_forward`, `_scaled_mm` and `_int_mm`. Hardware and build support vary. Recheck the installed combination with `"$HOTKERNEL_PYTHON" scripts/check_e5.py "$MODEL"`. An unavailable or failed candidate cannot win. Check the implementation label and the kernels in `holdout.profile` before attributing a gain to hardware.
 
@@ -50,9 +56,10 @@ Request the `bottleneck` prompt with `kind="optimize"` or call the tools directl
 ```python
 optimize_model(
     script="examples/e5_search.py",
-    args=["--model", "/models/e5", "--pairs", "/data/pairs.json", "--batch", "16"],
+    args=["--model", "/models/e5", "--pairs", "/data/pairs.json", "--batch", "16",
+          "--score-atol", "0.000002"],
     max_loss=0.0,
-    min_agreement=0.95,
+    min_agreement=1,
     save="results/precision.json",
 )
 explain_result(result_file="results/precision.json")
@@ -62,11 +69,22 @@ report_results(results=["results/precision.json"], output="results/precision.htm
 
 Read `structuredContent` and check `error`, `status`, `selected`, `holdout.quality` and `holdout.timing`. Give the user the measured holdout result, both scores and any loss of agreement. Inspect `diagnosis.finalist` for remaining costs. The follow-up suggestion uses the confirmed profile by default. If there is no winner it returns to the reference. A secondary profiling failure is recorded in `profile_error`.
 
+### Where the time went
+
+Compare `profile.movement` and `holdout.profile.movement` or open **Data movement** in the offline report. Both profiles use the same warmed development batch. The latency and quality check uses separate held-out samples. Counts and times are per model call.
+
+- `device` separates kernel launches from memory fills. Kernel counts include copy kernels. The profile records the top CUDA event separately from the total count.
+- `transfers` groups CUDA copy events by direction. `copy_kernels` tracks observed copy kernels separately. Use Nsight Systems with CUDA graph node tracing to verify the launches and bytes. If a model search sees more CUDA copy API calls than recorded transfer events, it profiles the same development batch once more. Check `movement.previous_warning` for the initial mismatch and `movement.warning` for an unresolved discrepancy. This retry never changes the timed pairs.
+- `synchronizations` covers explicit wait calls inside the profiled region. Blocking memory copies and unobserved waits can also cost time.
+- `materializations` groups tensor copies, clones and conversions. A copy operation may include a transfer or a copy kernel. Times overlap.
+- `views` counts metadata operations without linked GPU work. Graph replay hides some CPU operations. A view alone does not establish that bytes moved.
+
 ### How to read quality
 
 - `max_loss` is the largest permitted absolute drop in **each** average task score on **each** split. Zero is the default. A value of 0.001 permits a drop of 0.1 percentage points.
 - E5 reports the fraction of translations ranked first (`hit1`), the fraction found in the first five (`hit5`) and mean reciprocal rank within five (`mrr5`, zero for a miss).
 - A correct translation can stay first while nearby results trade places. `same_top1` compares first IDs and `ranked_top5` requires all five IDs in the same order. `min_agreement` sets a separate floor for **each** comparison. Zero disables this additional gate. A positive floor requires agreement data. Choose 1 for exact list agreement.
+- In this example `--score-atol 0.000002` adds a check on the largest absolute score difference among all five positions per query. With `min_agreement=1`, every query must meet that limit and match all five IDs in order. Use `--score-atol 0` to require numerically equal scores. Without `--score-atol`, agreement covers IDs only.
 - Pick tolerances before the search. Reusing a validation set for repeated tuning weakens the evidence. Reserve a fresh set for final release evaluation.
 
 ## Adapt another model

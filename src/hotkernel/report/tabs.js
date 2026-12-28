@@ -2,10 +2,10 @@ const kinds = __HOTKERNEL_KINDS__;
 const titles = runs.map((r, i) => {
   switch (kinds[i]) {
     case "optimization":
+      if (typeof r.workload === "string" && r.workload) return r.workload;
       if (r.precisions?.length === 1 && typeof r.precisions[0] === "string")
-        return r.precisions[0].toUpperCase() + " only";
-      if (r.min_agreement === 1) return "Exact agreement";
-      return typeof r.workload === "string" && r.workload ? r.workload : "Model optimization";
+        return r.precisions[0].toUpperCase().replace("FP16X3", "FP16×3") + " only";
+      return "Model optimization";
     case "benchmark":
       return "Graph replay";
     case "nsight":

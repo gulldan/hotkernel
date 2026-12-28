@@ -9,6 +9,7 @@ import re
 import runpy
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -58,8 +59,28 @@ _STAGE_LIMIT = 10
 _OP_LIMIT = 8
 _ROUNDTRIP = re.compile(r"round[ _-]?trip(?:$|[:/ ._-])", re.IGNORECASE)
 _DOWNLOAD = re.compile(r"(?:download|post[ _-]?process(?:ing)?)(?:$|[:/ ._-])", re.IGNORECASE)
-_MEMORY_EVENT = re.compile(r"\[?(?:CUDA )?(?:memcpy|memset)\b", re.IGNORECASE)
-_HOST_COPY = re.compile(r"\[?(?:CUDA )?memcpy (DtoH|HtoD)\b", re.IGNORECASE)
+_MEMORY_EVENT = re.compile(r"\[?(?:CUDA )?(memcpy|memset)\b", re.IGNORECASE)
+_TRANSFER = re.compile(r"\[?(?:CUDA )?memcpy (DtoH|HtoD|DtoD)\b", re.IGNORECASE)
+_DIRECTIONS = {"dtoh": "DtoH", "htod": "HtoD", "dtod": "DtoD"}
+_COPY_KERNEL = re.compile(r"\b(?:direct|b?float(?:8|16))_copy_kernel_cuda\b")
+_CALLS = "hotkernel::profiled_calls"
+_SYNC = re.compile(r"(?:cuda(?:Device|Stream|Event)|cu(?:Ctx|Stream|Event))Synchronize(?:_ptsz)?")
+_MATERIALIZE = {"aten::copy_", "aten::_to_copy", "aten::clone"}
+_VIEWS = {
+    "aten::view",
+    "aten::_unsafe_view",
+    "aten::_reshape_alias",
+    "aten::as_strided",
+    "aten::permute",
+    "aten::transpose",
+    "aten::t",
+    "aten::expand",
+    "aten::slice",
+    "aten::select",
+    "aten::squeeze",
+    "aten::unsqueeze",
+}
+_Costs = dict[str, dict[str, float]]
 
 
 def _linked_kernels(event: Any) -> Iterator[Any]:  # noqa: ANN401 -- profiler event
@@ -76,17 +97,111 @@ def _linked_kernels(event: Any) -> Iterator[Any]:  # noqa: ANN401 -- profiler ev
 
 
 def _copy_direction(name: str) -> str | None:
-    match = _HOST_COPY.match(name)
-    if not match:
-        return None
-    return "DtoH" if match[1].lower() == "dtoh" else "HtoD"
+    match = _TRANSFER.match(name)
+    return _DIRECTIONS[match[1].lower()] if match else None
 
 
-def _record_copy(totals: dict[str, dict[str, Any]], name: str, calls: int, us: float) -> None:
-    if (direction := _copy_direction(name)) is not None:
-        row = totals.setdefault(direction, {"calls": 0, "device_time_us": 0.0})
+def _record_device_event(totals: _Costs, name: str, calls: int, us: float) -> None:
+    if memory := _MEMORY_EVENT.match(name):
+        keys = ["memsets" if memory[1].lower() == "memset" else _copy_direction(name) or "other"]
+    else:
+        keys = ["kernels"]
+        if kernel := _COPY_KERNEL.search(name):
+            keys.append(kernel[0])
+    for key in keys:
+        row = totals.setdefault(key, {"calls": 0, "device_time_us": 0.0})
         row["calls"] += calls
         row["device_time_us"] += us
+
+
+def _movement_group(name: str) -> str | None:
+    if name in _MATERIALIZE:
+        return "materializations"
+    if name in _VIEWS:
+        return "views"
+    if _SYNC.fullmatch(name):
+        return "synchronizations"
+    return None
+
+
+def _record_operation(groups: dict[str, _Costs], event: Any) -> None:  # noqa: ANN401 -- profiler event
+    """Count the outer operation once, including a nested copy_ or as_strided."""
+    key = event.key.partition(".")[0]
+    group = _movement_group(key)
+    if group is None:
+        return
+    parent = event.cpu_parent
+    while parent is not None:
+        if not parent.is_user_annotation:
+            owner = _movement_group(parent.key.partition(".")[0])
+            if owner == group or (group == "views" and owner == "materializations"):
+                return
+        parent = parent.cpu_parent
+    cpu, device = event.cpu_time_total, event.device_time_total
+    if not (0 <= cpu < math.inf and 0 <= device < math.inf) or (group == "views" and device):
+        return
+    row = groups[group].setdefault(key, {"calls_per_call": 0, "cpu_us_per_call": 0.0})
+    row["calls_per_call"] += 1
+    row["cpu_us_per_call"] += cpu
+    if group == "materializations":
+        row["device_us_per_call"] = row.get("device_us_per_call", 0.0) + device
+
+
+def _device_group(name: str) -> str:
+    if name in {"kernels", "memsets"}:
+        return "device"
+    if name in _DIRECTIONS.values() or name == "other":
+        return "transfers"
+    return "copy_kernels"
+
+
+def _host_activity(prof: profile, groups: dict[str, _Costs]) -> int:
+    """Count only calls inside the model, excluding profiler and worker synchronization."""
+    events = prof.events()
+    span = next(
+        (e.time_range for e in events if e.key == _CALLS and str(e.device_type).endswith("CPU")),
+        None,
+    )
+    if span is None:
+        return 0
+    groups.update(synchronizations={}, materializations={}, views={})
+    calls = 0
+    for event in events:
+        if event.is_user_annotation or not str(event.device_type).endswith("CPU"):
+            continue
+        if span.start <= event.time_range.start and event.time_range.end <= span.end:
+            calls += int(event.key in {"cudaMemcpy", "cudaMemcpyAsync", "cudaMemcpyAsync_ptsz"})
+            _record_operation(groups, event)
+    return calls
+
+
+def _movement(prof: profile, activity: _Costs, steps: int) -> dict[str, Any]:
+    groups: dict[str, _Costs] = {"device": {}, "transfers": {}, "copy_kernels": {}}
+    for name, row in activity.items():
+        groups[_device_group(name)][name] = {
+            "calls_per_call": row["calls"],
+            "device_us_per_call": row["device_time_us"],
+        }
+    calls = _host_activity(prof, groups)
+    observed = sum(row["calls_per_call"] for row in groups["transfers"].values())
+    for rows in groups.values():
+        for costs in rows.values():
+            for metric in costs:
+                costs[metric] /= steps
+    result: dict[str, Any] = {
+        **groups,
+        "note": (
+            "Per model call. CPU times include child work and sync API overhead. "
+            "Kernels include copy kernels. Copy operators can include transfers. Groups overlap. "
+            "_to_copy can change device, layout or dtype. Views have no linked CUDA time."
+        ),
+    }
+    if calls > observed:
+        result["warning"] = (
+            f"CUDA copy calls ({calls}) exceed recorded GPU copy events ({observed:g}). "
+            "Verify transfer counts with Nsight Systems."
+        )
+    return result
 
 
 def _append_operation(names: list[str], key: str) -> None:
@@ -175,7 +290,7 @@ def _downloads(stage: Any) -> dict[str, Any] | None:  # noqa: ANN401 -- profiler
 def _annotation_name(event: Any) -> str | None:  # noqa: ANN401 -- profiler event
     parent = getattr(event, "cpu_parent", None)
     while parent is not None:
-        if parent.is_user_annotation:
+        if parent.is_user_annotation and parent.key != _CALLS:
             return str(parent.key)
         parent = parent.cpu_parent
     return None
@@ -247,14 +362,17 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
         record_shapes=True,
         with_flops=model,
     ) as prof:
-        for _ in range(steps or 1):
-            call()
+        with torch.profiler.record_function(_CALLS) if model else nullcontext():
+            for _ in range(steps or 1):
+                call()
         torch.cuda.synchronize()
     kernels, ops, cpu, stages = [], [], [], []
-    host_copies: dict[str, dict[str, Any]] = {}
+    device_totals: _Costs = {}
     aten_ops = set()
     flops = 0
     for event in prof.key_averages(group_by_input_shape=steps is not None):
+        if model and event.key == _CALLS:
+            continue
         us = getattr(event, "device_time_total", None)
         if us is None:
             us = getattr(event, "cuda_time_total", 0)
@@ -267,10 +385,10 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
         }
         is_annotation = getattr(event, "is_user_annotation", False)
         if str(event.device_type).endswith("CUDA"):
-            if us > 0 and not is_annotation:
+            if 0 < us < math.inf and not is_annotation:
                 kernels.append(row)
                 if model:
-                    _record_copy(host_copies, event.key, int(event.count), us)
+                    _record_device_event(device_totals, event.key, int(event.count), us)
             continue
         if event.key.startswith(_RUNTIME_ROWS):
             continue
@@ -312,7 +430,8 @@ def _collect_trace(  # noqa: C901, PLR0912 -- one pass that sorts every profiler
         result.update(
             cpu_ops=cpu[:top],
             stages=stages[:top],
-            host_copies=host_copies,
+            host_copies={k: v for k, v in device_totals.items() if k in {"HtoD", "DtoH"}},
+            movement=_movement(prof, device_totals, steps or 1),
             **_pipeline_stages(prof, stages, top),
             aten_ops=sorted(aten_ops),
             stages_note="User annotations include child operations and may overlap.",
@@ -530,12 +649,19 @@ def _optimize(script: str, top: int, settings: dict[str, Any]) -> dict[str, Any]
         if settings["precisions"] is None:
             # The user's interpreter need not have HotKernel installed.
             arch = runpy.run_path(str(Path(__file__).resolve().parents[1] / "device" / "arch.py"))
-            plan = arch["precision_plan"](metadata["device"]["sm"])
+            plan = arch["precision_plan"](
+                metadata["device"]["sm"],
+                compensated=getattr(task, "compensated_fp16", False) is True,
+            )
             settings = {**settings, "precisions": plan["suggested"]}
         search = runpy.run_path(str(Path(__file__).with_name("precision_search.py")))
 
         def trace(call: Callable[[], object]) -> dict[str, Any]:
-            return _collect_trace(call, top, steps=3, model=True)
+            sample = _collect_trace(call, top, steps=3, model=True)
+            if warning := sample["movement"].get("warning"):
+                sample = _collect_trace(call, top, steps=3, model=True)
+                sample["movement"]["previous_warning"] = warning
+            return sample
 
         report = search["run_search"](
             task,

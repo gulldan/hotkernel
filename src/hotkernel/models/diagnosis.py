@@ -45,10 +45,41 @@ def _evidence(trace: dict[str, Any], steps: int, first: dict[str, Any]) -> list[
     return lines
 
 
+def movement_line(trace: dict[str, Any]) -> str:
+    """Summarize observed operations without conflating tensor views with data transfers."""
+    movement = trace.get("movement")
+    if not movement or not trace.get("cuda_events"):
+        return ""
+    transfers = movement["transfers"]
+    copies = [
+        f"{label} {transfers.get(direction, {}).get('calls_per_call', 0):.4g}"
+        for direction, label in (("HtoD", "CPU→GPU"), ("DtoH", "GPU→CPU"), ("DtoD", "GPU→GPU"))
+    ]
+    if other := transfers.get("other"):
+        copies.append(f"other copies {other['calls_per_call']:.4g}")
+    if activity := movement.get("device"):
+        copies.insert(0, f"kernels {activity.get('kernels', {}).get('calls_per_call', 0):.4g}")
+        if fills := activity.get("memsets"):
+            copies.append(f"memory fills {fills['calls_per_call']:.4g}")
+    for key, label in (
+        ("copy_kernels", "copy kernels"),
+        ("synchronizations", "explicit syncs"),
+        ("materializations", "copies/casts"),
+        ("views", "views"),
+    ):
+        if key in movement:
+            count = sum(row["calls_per_call"] for row in movement[key].values())
+            copies.append(f"{label} {count:g}")
+    summary = "Observed per call  " + " · ".join(copies)
+    return f"{summary}\n{movement['warning']}" if movement.get("warning") else summary
+
+
 def diagnose_model(report: dict[str, Any]) -> dict[str, Any]:
     """Keep annotated CPU experiments separate from the model's largest CUDA event."""
     diagnosis = _cuda_diagnosis(report)
     diagnosis.update(model_review(report))
+    if movement := movement_line(report["profile"]):
+        diagnosis["evidence"].append(movement)
     if report.get("kind") != "optimization" and not diagnosis.get("trials"):
         plan = model_architecture(report, diagnosis)
         if "advice" in plan:
@@ -61,7 +92,11 @@ def _cuda_diagnosis(report: dict[str, Any]) -> dict[str, Any]:
     trace = report["profile"]
     first = trace["kernels"][0] if trace["kernels"] else {}
     steps = trace.get("profiled_calls")
-    scope = "Warmed baseline model"
+    scope = (
+        "Warmed development batch"
+        if report.get("kind") == "optimization"
+        else "Warmed baseline model"
+    )
     evidence = []
     limitations = _timing_limits(report.get("gpu_state"))
     if steps:

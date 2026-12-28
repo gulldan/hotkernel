@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
-from e5_encoder import PackedEncoder
+from e5_encoder import PackedEncoder, pack_tokens
 from transformers import AutoModel, AutoTokenizer
 
 if TYPE_CHECKING:
@@ -37,29 +39,53 @@ def _validate(rows: list[dict[str, str]], split: int) -> None:
             raise ValueError(msg)
 
 
+def _ranking_views(storage: torch.Tensor, rows: int) -> Ranking:
+    # Put the int64 IDs first so they stay aligned even for an odd number of results.
+    ids, scores = storage.split([2 * rows * _TOP, rows * _TOP])
+    return scores.view(torch.float32).view(rows, _TOP), ids.view(torch.int64).view(rows, _TOP)
+
+
+def _host_topk(similarities: torch.Tensor) -> Ranking:
+    rows = similarities.shape[0]
+    storage = torch.empty(3 * rows * _TOP, device=similarities.device, dtype=torch.int32)
+    torch.topk(similarities, _TOP, dim=1, out=_ranking_views(storage, rows))
+    return _ranking_views(storage.cpu(), rows)
+
+
 class _Search:
     def __init__(self, task: TranslationSearch, precision: str) -> None:
         self.task = task
         self.encoder = (
-            None if precision == "baseline" else PackedEncoder(task.model, precision, task.size)
+            None
+            if precision == "baseline"
+            else PackedEncoder(task.model, precision, task.size, graphs=not task.on_device)
         )
         self.backend = self.encoder.backend if self.encoder else "Transformers FP32"
 
     def __call__(self, batch: Batch) -> Ranking:
         task = self.task
-        texts = [task.queries[key] for key in batch]
-        if self.encoder:
-            ids = task.tokenizer(texts, truncation=True, max_length=512)["input_ids"]
-            encoded = self.encoder(ids)
-        else:
-            encoded = task.reference(texts)
         database = task.index[batch[0].split("/")[0]]
-        scores, ids = torch.topk(encoded @ database.T, _TOP, dim=1)
-        return scores.cpu(), ids.cpu()
+        if task.on_device:
+            dense, packed = task.inputs[batch]
+            encoded = (
+                self.encoder.encode_device(packed, len(batch))
+                if self.encoder
+                else task.encode_reference(dense)
+            )
+            return torch.topk(encoded @ database.T, _TOP, dim=1)
+        texts = [task.queries[key] for key in batch]
+        if self.encoder is None:
+            encoded = task.reference(texts)
+            scores, ids = torch.topk(encoded @ database.T, _TOP, dim=1)
+            return scores.cpu(), ids.cpu()
+        tokens = task.tokenizer(texts, truncation=True, max_length=512)["input_ids"]
+        return _host_topk(self.encoder(tokens) @ database.T)
 
 
 class TranslationSearch:
     """Compare encoders against fixed, independent FP32 indexes in both directions."""
+
+    compensated_fp16 = True
 
     def __init__(self, args: argparse.Namespace) -> None:
         """Build both reference indexes and query schedules."""
@@ -86,13 +112,24 @@ class TranslationSearch:
         self.queries: dict[str, str] = {}
         self.index: dict[str, torch.Tensor] = {}
         self.words = args.prefix_words
-        detail = f"{self.words} words" if self.words else f"batch {self.size}"
+        detail = f"First {self.words} words" if self.words else "Full queries"
+        self.on_device = args.io == "cuda"
+        self.score_atol = args.score_atol
+        if self.on_device:
+            detail = f"{self.words} words · GPU I/O" if self.words else "GPU I/O"
         self.label = f"E5 · {detail}"
         self.development = self._partition("dev", rows[: args.split])
         self.heldout = self._partition("test", rows[args.split :])
         if self._query_ids(self.development) & self._query_ids(self.heldout):
             msg = "Tokenized queries overlap across splits. Check truncation and prefixes."
             raise ValueError(msg)
+
+        self.inputs: dict[Batch, tuple[dict[str, torch.Tensor], torch.Tensor]] = {}
+        if self.on_device:
+            for batch in (*self.development, *self.heldout):
+                texts = [self.queries[key] for key in batch]
+                tokens = self.tokenizer(texts, truncation=True, max_length=512)["input_ids"]
+                self.inputs[batch] = self.padded(texts), pack_tokens(tokens)
 
     def _query_ids(self, batches: list[Batch]) -> set[tuple[int, ...]]:
         texts = [self.queries[key] for batch in batches for key in batch]
@@ -123,11 +160,20 @@ class TranslationSearch:
         rng.shuffle(batches)
         return batches
 
+    def padded(self, texts: list[str]) -> dict[str, torch.Tensor]:
+        """Prepare the original Transformers input on CUDA."""
+        return dict(
+            self.tokenizer(
+                texts, max_length=512, truncation=True, padding=True, return_tensors="pt"
+            ).to("cuda")
+        )
+
     def reference(self, texts: list[str]) -> torch.Tensor:
+        """Encode text with the original FP32 model."""
+        return self.encode_reference(self.padded(texts))
+
+    def encode_reference(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
         """Run the model card's masked mean pooling in FP32."""
-        batch = self.tokenizer(
-            texts, max_length=512, truncation=True, padding=True, return_tensors="pt"
-        ).to("cuda")
         state = self.model(**batch).last_hidden_state
         mask = batch["attention_mask"]
         mean = state.masked_fill(~mask[..., None].bool(), 0.0).sum(1) / mask.sum(1)[:, None]
@@ -137,12 +183,23 @@ class TranslationSearch:
         """Keep the same FP32 source weights and prebuilt index for every variant."""
         return _Search(self, precision)
 
-    @staticmethod
-    def score(batch: Batch, output: Ranking) -> dict[str, list[float]]:
+    def score(self, batch: Batch, output: Ranking) -> dict[str, list[float]]:
         """Return one correct-translation hit and reciprocal rank per query."""
         scores, ids = output
-        if not torch.isfinite(scores).all():
-            msg = "Non-finite retrieval score"
+        scores, ids = scores.cpu(), ids.cpu()
+        count = len(self.index[batch[0].split("/")[0]])
+        if (
+            scores.shape != (len(batch), _TOP)
+            or ids.shape != scores.shape
+            or scores.dtype != torch.float32
+            or ids.dtype != torch.int64
+            or not torch.isfinite(scores).all()
+            or (scores[:, 1:] > scores[:, :-1]).any()
+            or (ids < 0).any()
+            or (ids >= count).any()
+            or (ids.sort().values.diff() == 0).any()
+        ):
+            msg = "Expected finite sorted top-5 scores and distinct in-range int64 IDs"
             raise ValueError(msg)
         truth = torch.tensor([int(key.split("/")[1]) for key in batch])
         correct = ids == truth[:, None]
@@ -152,14 +209,18 @@ class TranslationSearch:
             "mrr5": (correct / torch.arange(1, _TOP + 1)).sum(dim=1).tolist(),
         }
 
-    @staticmethod
-    def agreement(reference: Ranking, candidate: Ranking) -> dict[str, list[float]]:
+    def agreement(self, reference: Ranking, candidate: Ranking) -> dict[str, list[float]]:
         """Count exact agreement separately from relevance to the ground truth."""
         match = reference[1] == candidate[1]
-        return {
+        checks: dict[str, list[float]] = {
             "same_top1": match[:, 0].float().tolist(),
             "ranked_top5": match.all(dim=1).float().tolist(),
         }
+        if self.score_atol is not None:
+            delta = (reference[0] - candidate[0]).abs().amax(dim=1)
+            name = f"Score error ≤ {Decimal(str(self.score_atol)):f}"
+            checks[name] = (delta <= self.score_atol).float().tolist()
+        return checks
 
 
 def prepare_optimization() -> TranslationSearch:
@@ -170,7 +231,20 @@ def prepare_optimization() -> TranslationSearch:
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--split", type=int, default=128)
     parser.add_argument("--prefix-words", type=int, default=0)
+    parser.add_argument(
+        "--io",
+        choices=("host", "cuda"),
+        default="host",
+        help="Time text to CPU results, or pretokenized CUDA inputs to CUDA results.",
+    )
+    parser.add_argument(
+        "--score-atol",
+        type=float,
+        help="Count lists whose five scores stay within this absolute error of FP32.",
+    )
     args = parser.parse_args()
+    if args.score_atol is not None and not (0 <= args.score_atol < math.inf):
+        parser.error("Use a finite nonnegative score tolerance")
     if args.batch < 1 or args.prefix_words < 0:
         parser.error("Use positive --batch and nonnegative --prefix-words")
     return TranslationSearch(args)

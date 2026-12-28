@@ -50,7 +50,15 @@ def test_search_uses_only_documented_native_formats(
     assert {s["precision"] for s in plan["skipped"] if s["reason"]} == set(_ALL) - set(formats)
 
 
-@pytest.mark.parametrize("override", [None, ["int8", "fp8"]])
+def test_compensation_is_an_opt_in_algorithm_not_a_native_dtype() -> None:
+    assert "fp16x3" not in arch.precision_plan("sm_89")["suggested"]
+    assert "fp16x3" not in arch.precision_plan("sm_110", compensated=True)["suggested"]
+    plan = arch.precision_plan("sm_89", compensated=True)
+    assert plan["native"] == ["fp16", "fp8", "int8"]
+    assert plan["suggested"] == [*_ALL, "fp16x3"]
+
+
+@pytest.mark.parametrize("override", [None, ["int8", "fp8"], ["fp16x3"]])
 def test_search_reads_active_gpu_after_preparation_and_honors_user_selection(
     monkeypatch: pytest.MonkeyPatch, override: list[str] | None
 ) -> None:
@@ -68,7 +76,7 @@ def test_search_reads_active_gpu_after_preparation_and_honors_user_selection(
 
     def prepare() -> object:
         torch.cuda.current_device.return_value = 1
-        return object()
+        return SimpleNamespace(compensated_fp16=True)
 
     def load(path: str) -> dict[str, Any]:
         if path == "workload.py":
@@ -81,7 +89,7 @@ def test_search_reads_active_gpu_after_preparation_and_honors_user_selection(
     report = worker["_optimize"]("workload.py", 8, {"precisions": override})
     torch.cuda.get_device_properties.assert_called_once_with(1)
     assert report["device"]["sm"] == "sm_86"
-    assert search.call_args.kwargs["precisions"] == (override or _NO_FP8)
+    assert search.call_args.kwargs["precisions"] == (override or [*_NO_FP8, "fp16x3"])
 
 
 def _model(device: dict[str, Any], event: str = "ampere_sgemm") -> dict[str, Any]:

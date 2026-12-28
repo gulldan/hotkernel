@@ -52,6 +52,7 @@ def _model_summary(data: dict[str, Any]) -> dict[str, Any]:
         "profile": {
             "kernels": data["profile"].get("kernels", [])[:5],
             "profiled_calls": data["profile"].get("profiled_calls"),
+            **{k: data["profile"][k] for k in ("movement", "cuda_events") if k in data["profile"]},
         },
         **trials,
         "diagnosis": diagnosis,

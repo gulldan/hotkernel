@@ -4,7 +4,7 @@ function optimizationAdvice(architecture) {
   if (!architecture) return "";
   const advice = architecture.advice;
   const text = (value) => (typeof value === "string" ? value.trim() : "");
-  const title = text(advice?.title);
+  const title = text(advice?.title).replace("FP16X3", "FP16×3");
   const change = text(advice?.change);
 
   const list = (values) => (Array.isArray(values) ? values : []);
@@ -35,21 +35,125 @@ function optimizationAdvice(architecture) {
   </section>`;
 }
 
+function showMovement(run) {
+  const profiles = [run.profile?.movement, run.holdout?.profile?.movement];
+  if (
+    !profiles.every((p) => p?.transfers) ||
+    !run.profile.cuda_events ||
+    !run.holdout.profile.cuda_events
+  )
+    return;
+  const section = byId("opt-flow");
+  section.hidden = false;
+  section.innerHTML = `<div class="section-head"><h2>Data movement</h2>
+    <div class="switch" role="group" aria-label="Profile metric">
+      <button>Count</button><button>GPU time</button><button>CPU time</button>
+    </div></div>
+    <p class="opt-hotspot" hidden></p>
+    <div id="opt-flow-overview" aria-live="polite"></div>
+    <details><summary>Operations by name</summary><div id="opt-flow-ops"></div></details>
+    <p class="note"></p>`;
+
+  const hot = run.diagnosis.finalist?.hotspot;
+  if (Number.isFinite(hot?.pct) && hot.short_name) {
+    const note = section.querySelector(".opt-hotspot");
+    const name =
+      hot.short_name === "_compensated_gemm" ? "Compensated matrix multiplication" : hot.short_name;
+    note.hidden = false;
+    note.innerHTML = `${esc(name)} accounts for <b>${pct(hot.pct)}</b> of the finalist’s recorded CUDA time.`;
+  }
+
+  const groups = [
+    ["copy_kernels", "Copy kernels"],
+    ["synchronizations", "Sync API calls"],
+    ["materializations", "Copies and casts"],
+    ["views", "Tensor views"],
+  ];
+  bindRows(section.querySelector(".switch"), (index) => {
+    const metric = ["calls_per_call", "device_us_per_call", "cpu_us_per_call"][index];
+    function comparison(label, key, names) {
+      const values = profiles.map((profile) => {
+        if (!profile[key]) return null;
+        let sum = 0;
+        for (const name of names) {
+          if (!Object.hasOwn(profile[key], name)) continue;
+          const value = profile[key][name]?.[metric];
+          if (!Number.isFinite(value) || value < 0) return null;
+          sum += value;
+        }
+        return sum;
+      });
+      const max = Math.max(...values);
+      const cells = values.map((value, side) => {
+        if (value === null || (index && !value)) return "—";
+        const width = max ? (100 * value) / max : 0;
+        const number = index ? time(value / 1000) : fmt(value, Number.isInteger(value) ? 0 : 2);
+        return `<span class="opt-time ${side ? "" : "opt-base"}"><i aria-hidden="true" style="--size:${width}%"></i>${number}</span>`;
+      });
+      return [esc(label), ...cells];
+    }
+    const overview = [];
+    const operations = [];
+    if (index !== 2) {
+      if (profiles.every((profile) => profile.device)) {
+        overview.push(
+          comparison("GPU kernels", "device", ["kernels"]),
+          comparison("Memory fills", "device", ["memsets"]),
+        );
+      }
+      overview.push(
+        comparison("CPU → GPU", "transfers", ["HtoD"]),
+        comparison("GPU → CPU", "transfers", ["DtoH"]),
+        comparison("GPU → GPU", "transfers", ["DtoD"]),
+      );
+      if (profiles.some((profile) => profile.transfers.other))
+        overview.push(comparison("Other copies", "transfers", ["other"]));
+    }
+    for (const [key, label] of groups) {
+      if (index === 1 && (key === "views" || key === "synchronizations")) continue;
+      if (index === 2 && key === "copy_kernels") continue;
+      const names = new Set(profiles.flatMap((p) => Object.keys(p[key] ?? {})));
+      if (!names.size) continue;
+      overview.push(comparison(label, key, names));
+      for (const name of names) operations.push(comparison(name, key, [name]));
+    }
+    const headers = ["Per model call", "Baseline", "Finalist"];
+    byId("opt-flow-overview").innerHTML = overview.length
+      ? table(headers, overview)
+      : "<p>No matching events recorded.</p>";
+    section.querySelector("details").hidden = !operations.length;
+    byId("opt-flow-ops").innerHTML = table(headers, operations);
+    section.querySelector(".note").textContent =
+      profiles
+        .map((p) => p.warning)
+        .filter(Boolean)
+        .join(" ") +
+      " Warmed development batch. Bars scale by row. " +
+      [
+        "Kernel counts include copy kernels. Views share storage.",
+        "Times can overlap. A dash means no GPU time was recorded.",
+        "Sync times cover explicit calls only. Graph replay can hide CPU work. A dash means no time was recorded.",
+      ][index];
+  });
+}
+
 function showOptimization(run) {
   const { diagnosis, holdout, trials } = run;
   const confirmed = run.status === "confirmed";
   const stages = holdout ? [holdout, ...trials] : trials;
   const minAgreement = run.min_agreement ?? 0;
   const hasAgreement = minAgreement > 0 || stages.some((t) => t.quality?.agreement);
+  const ranked = stages.some((t) => t.quality?.agreement?.ranked_top5 != null);
+  const matchLabel = ranked ? "Top 5 order" : "Min match";
   const points = (v) => (v > 0 && v < 0.0001 ? "&lt;0.01" : fmt(v * 100, 2));
   const fraction = (v) => {
     if (v === 1 || v === 0) return count(v * 100) + "%";
     return v >= 0.99995 ? "&gt;99.99%" : points(v) + "%";
   };
-  const precision = (trial) => esc(trial.precision.toUpperCase());
+  const precision = (trial) => esc(trial.precision.toUpperCase().replace("FP16X3", "FP16×3"));
   const limits = run.max_loss
     ? `Loss limit <b>${points(run.max_loss)}</b> percentage points per metric`
-    : "No score loss allowed";
+    : "No metric loss allowed";
   const labels = {
     faster: "Faster",
     inconclusive: "Inconclusive",
@@ -132,12 +236,14 @@ function showOptimization(run) {
     const loss = quality
       ? Object.values(quality.metrics).reduce((worst, m) => Math.max(worst, m.loss), 0)
       : null;
-    const match = Object.values(quality?.agreement ?? {}).reduce(
-      (minimum, v) => Math.min(minimum, v),
-      Infinity,
-    );
+    const match = ranked
+      ? (quality?.agreement?.ranked_top5 ?? Infinity)
+      : Object.values(quality?.agreement ?? {}).reduce(
+          (minimum, v) => Math.min(minimum, v),
+          Infinity,
+        );
     const agreementCell = hasAgreement
-      ? `<span class="opt-match ${match < minAgreement ? "caution" : ""}"><span>Min match </span>${Number.isFinite(match) ? fraction(match) : "—"}</span>`
+      ? `<span class="opt-match ${match < minAgreement ? "caution" : ""}"><span>${matchLabel} </span>${Number.isFinite(match) ? fraction(match) : "—"}</span>`
       : "";
     return `<details class="opt-trial${!trial.timing && !quality ? " opt-empty" : ""}">
       <summary class="opt-grid">
@@ -162,7 +268,7 @@ function showOptimization(run) {
   function group(label, measurements, final) {
     return `<div class="opt-group"><div class="opt-grid opt-head">
       <h3>${label}</h3><span>Baseline</span><span>Candidate</span>
-      <span>Ratio</span><span>Max loss</span>${hasAgreement ? "<span>Min match</span>" : ""}<span>Outcome</span></div>
+      <span>Ratio</span><span>Max loss</span>${hasAgreement ? `<span>${matchLabel}</span>` : ""}<span>Outcome</span></div>
       ${measurements.map((trial) => row(trial, final)).join("")}</div>`;
   }
 
@@ -189,7 +295,7 @@ function showOptimization(run) {
      </section>`
     : "";
   const title = confirmed
-    ? `${precision(holdout)} was <em>${fmt(holdout.timing.speedup, 2)}×</em> faster on average`
+    ? `<em>${fmt(holdout.timing.speedup, 2)}×</em> faster with ${precision(holdout)}`
     : "Keep the FP32 baseline";
   const requirement = minAgreement
     ? `<span>Required agreement <b>${fraction(minAgreement)}</b> per check</span>`
@@ -200,11 +306,13 @@ function showOptimization(run) {
     ${lead(title, `<span>${esc(diagnosis.scope)}</span><span>${limits}</span>${requirement}`)}
     ${agreement(holdout?.quality)}
     ${comparison}
+    <section id="opt-flow" hidden></section>
     ${optimizationAdvice(run.architecture)}
     ${explanation}
     ${diagnosis.finalist ? detail("Finalist profile", optimizationNotes([diagnosis.finalist.headline, ...diagnosis.finalist.evidence])) : ""}
     <div class="opt-limits">${optimizationNotes(diagnosis.limitations)}</div>
   </div>`;
+  showMovement(run);
   if (!stages.length) return;
   const rows = root.querySelectorAll(".opt-trial");
   bindRows(byId("opt-stat"), (index) => {

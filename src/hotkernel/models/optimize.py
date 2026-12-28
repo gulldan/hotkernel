@@ -9,7 +9,7 @@ from typing import Any
 from hotkernel.device import info
 from hotkernel.device.arch import MODEL_PRECISIONS
 from hotkernel.models.architecture import model_architecture
-from hotkernel.models.diagnosis import diagnose_model
+from hotkernel.models.diagnosis import diagnose_model, movement_line
 from hotkernel.profiling.torch_profiler import shorten_profile_names
 from hotkernel.runtime import interpreter, process
 
@@ -41,6 +41,11 @@ def _architecture_lines(result: Result, diagnosis: Result) -> list[str]:
     return lines
 
 
+def _profile_lines(headline: str, trace: Result) -> list[str]:
+    movement = movement_line(trace)
+    return [headline, movement] if movement else [headline]
+
+
 def _summarize(result: Result) -> None:
     diagnosis = diagnose_model(result)
     winner = result["selected"]
@@ -65,7 +70,7 @@ def _summarize(result: Result) -> None:
         "limitations": diagnosis["limitations"],
         "pipeline": diagnosis.get("pipeline", []),
     }
-    lines = [headline, scope, evidence[0]]
+    lines = [headline, scope, *_profile_lines(evidence[0], result["profile"])]
     if result.get("workload"):
         lines.insert(1, result["workload"])
     if result.get("reason"):
@@ -82,7 +87,7 @@ def _summarize(result: Result) -> None:
         remaining = diagnose_model({**result, "profile": held["profile"]})
         result["diagnosis"]["finalist"] = remaining
         current = remaining if winner else diagnosis
-        lines.append(f"Finalist profile  {remaining['headline']}")
+        lines.extend(_profile_lines(f"Finalist profile  {remaining['headline']}", held["profile"]))
     if held and "profile_error" in held:
         lines.append(f"Finalist profile unavailable  {held['profile_error']}")
     lines.extend(_architecture_lines(result, current))
@@ -117,7 +122,8 @@ def optimize_model(  # noqa: PLR0913 -- public MCP fields
     The workload supplies a fixed FP32 reference, named implementations, disjoint development
     and held-out batches and per-sample metrics in [0, 1] (higher is better). See
     examples/e5_search.py. Omit precisions for FP32 plus native fp16, fp8 and int8 on the
-    workload GPU. An explicit list overrides this filter. max_loss is the allowed
+    workload GPU. Adapters with compensated_fp16=True also test fp16x3 on native FP16 GPUs.
+    An explicit list overrides this filter. max_loss is the allowed
     absolute drop per metric (0.001 = 0.1 percentage points). Prefer zero. Only one finalist
     sees the holdout. min_agreement sets an additional floor for every agreement metric, e.g.
     0.95 for ranked-list stability. Use save with an unused .json path for report_results.
@@ -128,7 +134,7 @@ def optimize_model(  # noqa: PLR0913 -- public MCP fields
         or any(p not in MODEL_PRECISIONS for p in precisions)
         or len(precisions) != len(set(precisions))
     ):
-        return {"error": "Use distinct precisions from fp32, fp16, fp8 and int8."}
+        return {"error": "Use distinct precisions from fp32, fp16, fp16x3, fp8 and int8."}
     if not 0 <= max_loss <= 1 or not 0 <= min_agreement <= 1 or timeout <= 0:
         return {"error": "Use max_loss and min_agreement in [0, 1] and a positive timeout."}
     output = Path(save) if save is not None else None
