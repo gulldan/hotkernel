@@ -27,14 +27,17 @@ function showRetrieval(run) {
       '<span class="qa-separator"> · </span><span class="qa-answer"><em>' +
       answer(rows[selected]) +
       "</em> exact answers</span>"
-    : "Keep the three-passage baseline";
-  const intro = selected
-    ? selected === "reader"
-      ? `${location(run.reader)} copies the answer directly from the text. Median latency was ${ms(rows.reader.p50_ms)}.`
-      : "This setting passed the quality, throughput and latency checks against every baseline."
-    : run.finalist
-      ? "The selected policy failed confirmation. Inspect its latency and answer changes."
-      : "No candidate met the quality and speed targets during tuning.";
+    : "Keep the baseline";
+  const varied = engines.filter((key) => !run.tune[key].stable || !rows[key].stable);
+  const intro = varied.length
+    ? `Baseline answers varied between passes on ${varied.map(label).join(" and ")}. Scores reflect the first pass.`
+    : selected
+      ? selected === "reader"
+        ? `${location(run.reader)} copies the answer directly from the text. Median latency was ${ms(rows.reader.p50_ms)}.`
+        : "This setting passed the quality, throughput and latency checks against every baseline."
+      : run.finalist
+        ? "The selected policy failed confirmation. Inspect its latency and answer changes."
+        : "No candidate passed all checks during tuning.";
   const caption =
     location(run.model) +
     " · " +
@@ -98,9 +101,14 @@ function showRetrieval(run) {
     markSelection(buttons, i);
     const picked = r.policy;
     const comparison = run.comparisons[name]?.[base];
-    const note = comparison
-      ? `${count(comparison.gained)} gained, ${count(comparison.lost)} lost against ${labels[base]}. ${comparison.issues.length ? esc(comparison.issues.join(". ")) + "." : ""}`
-      : "Original three-passage policy.";
+    let note = "Original three-passage policy.";
+    if (comparison) {
+      note = `${count(comparison.gained)} gained, ${count(comparison.lost)} lost against ${labels[base]}.`;
+      const issues = comparison.issues.filter((reason) => reason !== "Responses varied");
+      if (issues.length) note += " " + esc(issues.join(". ")) + ".";
+    }
+    if (!r.stable) note += " This method returned different answers across passes.";
+    else if (!rows[base].stable) note += " Only the baseline varied in this pair.";
     const scope =
       name.endsWith("_guided") || name === "reader" ? "tokens per pair" : "tokens including output";
     const details =
@@ -108,7 +116,7 @@ function showRetrieval(run) {
         ? `<p>Median input ${count(r.tokens_p50)} tokens · ${fmt(r.fragments_p50, Number.isInteger(r.fragments_p50) ? 0 : 1)} ${r.fragments_p50 === 1 ? "passage" : "passages"} per question.</p>`
         : `<p>Median preparation ${ms(r.prepare_ms)} · Engine ${ms(r.gpu_ms)} · First token ${ms(r.ttft_ms)} · Engine alone ${rate(r.engine_rate)}</p>`;
     byId("qa-reading").innerHTML =
-      `<p><b>${esc(label(name))}</b> · ${count(picked.context)} ${scope} · Up to ${count(picked.fragments)} ${picked.fragments === 1 ? "passage" : "passages"}</p>
+      `<p><b>${esc(label(name))}</b> · ${count(picked.context)} ${scope} · Up to ${count(picked.fragments)} ${picked.fragments === 1 ? "passage" : "passages"}</p>
       <p>${count(r.covered)}/${count(r.questions)} inputs contained a reference answer. ${note}</p>${details}`;
   }
   buttons.forEach((button, i) => {

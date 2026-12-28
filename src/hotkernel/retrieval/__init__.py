@@ -197,11 +197,18 @@ def summary(data: Result) -> str:
         if not selected
         else f"Confirmed on held-out questions · {_title(selected)}"
     ]
+    for stage, label in (("tune", "Tuning"), ("check", "Held-out")):
+        varied = [_title(e) for e in data["versions"] if not data[stage][e]["stable"]]
+        if varied:
+            lines.append(
+                f"{label} baseline answers varied between passes on {' and '.join(varied)}."
+            )
     for name, row in data["check"].items():
         p = row["policy"]
+        warning = "" if row["stable"] else "  ·  Answers varied"
         lines.append(
             f"{_title(name)}  {row['exact']}/{row['questions']} exact  F1 {row['f1']:.1%}"
-            f"  {p['context']} tokens  top {p['fragments']}"
+            f"  {p['context']} tokens  top {p['fragments']}{warning}"
         )
         lines.append(
             f"  {row['p50_ms']:.1f} ms median  {row['p95_ms']:.1f} ms P95"

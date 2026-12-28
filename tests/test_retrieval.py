@@ -215,6 +215,27 @@ def test_offline_tool_selects_then_checks_without_leaking_labels(
     assert "error" in retrieval.optimize_retrieval(**options)
 
 
+def test_unstable_reference_explains_rejection(
+    options: Result, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def changed(cmd: list[str], *, timeout: int, env: Result) -> Result:
+        result = _worker(cmd, timeout=timeout, env=env)
+        output = Path(cmd[-1])
+        data = json.loads(output.read_bytes())
+        if data["engine"] == "vllm" and output.parent.name == "tune":
+            data["runs"][0]["samples"][0]["ids"][0] = 8
+            output.write_text(json.dumps(data), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(process, "run", changed)
+    data = retrieval.optimize_retrieval(**options)
+    assert data["status"] == "keep_baseline"
+    assert data["finalist"] is None
+    text = retrieval.summary(data)
+    assert "Tuning baseline answers varied between passes on vLLM." in text
+    assert "Held-out baseline answers varied" not in text
+
+
 def test_held_out_failure_never_reselects(options: Result, monkeypatch: pytest.MonkeyPatch) -> None:
     def changed(cmd: list[str], *, timeout: int, env: Result) -> Result:
         result = _worker(cmd, timeout=timeout, env=env)
