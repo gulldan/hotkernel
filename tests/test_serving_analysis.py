@@ -348,3 +348,24 @@ def test_task_report_rejects_inconsistent_totals(
     assert row["limit_hits"] == 2
     row[field] = 99999
     assert "error" in explain_result(_write(tmp_path / "edited.json", result))
+
+
+def test_empty_replies_count_separately_from_output_limits(workload: Path, tmp_path: Path) -> None:
+    data = json.loads(workload.read_bytes())
+    for q in data["queries"]:
+        q["category"] = "Reading"
+    _write(workload, data)
+    capture = _capture(workload, "base")
+    for run in capture["runs"]:
+        run["samples"][0].update(ids=[7], gaps_ms=[])
+    trace = _write(tmp_path / "capture.json", capture)
+    result = analyze_serving(str(workload), captures=[trace], by_category=True)
+    t = result["trials"][0]
+    assert t["metrics"]["empty_outputs"] == 2
+    assert t["metrics"]["limit_hits"] == 2
+    assert t["categories"][0]["empty_outputs"] == 2
+    assert t["rounds"][0]["empty_outputs"] == 1
+    assert "2/4 empty responses" in result["summary"]
+    assert explain_result(_write(tmp_path / "saved.json", result)) == result
+    t["categories"][0]["empty_outputs"] = 0
+    assert "error" in explain_result(_write(tmp_path / "edited.json", result))

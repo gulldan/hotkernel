@@ -1,3 +1,6 @@
+.lead .srv-empty {
+  color: var(--red);
+}
 .srv-meta span:not(:last-child)::after {
   content: "\00a0·\00a0";
 }

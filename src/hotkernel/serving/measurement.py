@@ -120,6 +120,7 @@ def _latency(rows: list[Result], workload: Workload) -> Result:
         "total": len(rows),
         "output_p50": statistics.median(outputs),
         "output_tokens": sum(outputs),
+        "empty_outputs": outputs.count(0),
         "max_used": max(workload.lengths[r["id"]] + len(r["ids"]) for r in rows),
     }
 

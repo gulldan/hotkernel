@@ -97,7 +97,8 @@ Treat token IDs as private data.
 4. Record the exact prompt and generated lengths. With a 32,768-token window,
    a 32,704-token prompt leaves 64 tokens for an answer. `metrics.max_used`
    counts the longest **observed** input plus generation, including a terminal
-   token when present. `output_tokens` and `output_p50` exclude that token.
+   token when present. `empty_outputs` counts responses containing just an end
+   token. These still consume time and count as completed requests. `output_tokens` and `output_p50` exclude that token.
 5. Treat longer architecture limits as separate stress tests. For example,
    [LFM2.5-350M](https://huggingface.co/LiquidAI/LFM2.5-350M) advertises
    32,768 tokens. A larger position limit in a config alone cannot establish

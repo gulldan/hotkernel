@@ -112,6 +112,13 @@ function showServing(run) {
       ],
       ["Repeatability", "repeatable", null, "Prompts with the same answer in every pass."],
     ];
+    if (choices.some((t) => t.metrics.empty_outputs))
+      options.push([
+        "Empty replies",
+        "empty_outputs",
+        null,
+        "Responses that started with the end token.",
+      ]);
     if (choices.length > 1) options.push(["Agreement", "matches", null, ""]);
     const select =
       measured &&
@@ -145,7 +152,7 @@ function showServing(run) {
           ".";
       }
       const value = (g) => (format ? g[key] : g[key] / g[denominator]);
-      const descending = format || key === "limit_hits";
+      const descending = format || key === "limit_hits" || key === "empty_outputs";
       const groups = [...trial.categories].sort(
         (a, b) => (value(b) - value(a)) * (descending ? 1 : -1),
       );
@@ -332,6 +339,16 @@ function showServing(run) {
     add(intro, "p", reason);
   }
 
+  if (baseline.metrics.empty_outputs) {
+    const m = baseline.metrics;
+    add(
+      intro,
+      "p",
+      ratio(m.empty_outputs, m.total) +
+        " baseline replies ended before producing text. These replies count toward throughput.",
+      "srv-empty",
+    );
+  }
   const panel = add(root, "section", "", "serving");
   const head = add(panel, "div", "", "section-head");
   const heading = add(head, "h2");
@@ -401,6 +418,9 @@ function showServing(run) {
             ["Response p50", ...page.map((m) => time(m.p50_ms))],
             ["Response p95", ...page.map((m) => time(m.p95_ms))],
             ["At token limit", ...page.map((m) => ratio(m.limit_hits, m.total))],
+            ...(trial.metrics.empty_outputs
+              ? [["Empty replies", ...page.map((m) => ratio(m.empty_outputs, m.total))]]
+              : []),
             ...(budget
               ? [
                   ["Gap p99", ...page.map((m) => time(m.gap_p99_ms))],

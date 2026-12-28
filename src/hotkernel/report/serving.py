@@ -248,11 +248,19 @@ def _context(data: Record) -> bool:
 def _lengths(metrics: Record, context: Record) -> bool:
     return bool(
         _count(metrics["output_tokens"])
+        and _count(metrics.get("empty_outputs", 0))
+        and metrics.get("empty_outputs", 0) + metrics["limit_hits"] <= metrics["total"]
         and nonnegative(metrics["output_p50"])
         and metrics["output_p50"] <= metrics["output_tokens"]
         and _count(metrics["max_used"])
         and context["input_max"] < metrics["max_used"] <= context["max_requested"]
     )
+
+
+def _empty_totals(metrics: Record, rows: list[Record]) -> bool:
+    if "empty_outputs" not in metrics:
+        return all("empty_outputs" not in row for row in rows)
+    return bool(metrics["empty_outputs"] == sum(row["empty_outputs"] for row in rows))
 
 
 def _token_totals(trial: Record, data: Record) -> bool:
@@ -268,6 +276,7 @@ def _token_totals(trial: Record, data: Record) -> bool:
         )
         and m["max_used"] == max(r["max_used"] for r in rounds)
         and m["output_tokens"] == sum(r["output_tokens"] for r in rounds)
+        and _empty_totals(m, rounds)
     )
 
 
@@ -318,6 +327,7 @@ def _group_totals(trial: Record, reference: list[Record], context: Record) -> bo
             sum(g[k] for g in groups) == m[k]
             for k in ("input_tokens", "output_tokens", "limit_hits")
         )
+        and _empty_totals(m, groups)
         and max(g["max_used"] for g in groups) == m["max_used"]
         and max(g["input_max"] for g in groups) == context["input_max"]
     )

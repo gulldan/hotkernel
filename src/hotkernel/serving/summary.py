@@ -87,6 +87,11 @@ def _trial(row: Result) -> list[str]:
             f"{m['limit_hits']}/{m['total']} at token limit"
         ),
     ]
+    if m.get("empty_outputs"):
+        lines.append(
+            f"  {m['empty_outputs']}/{m['total']} empty responses counted in the timing. "
+            "Check task accuracy."
+        )
     if "cached_tokens" in m:
         gap = m["gap_p99_ms"]
         hits = m["cached_tokens"]
