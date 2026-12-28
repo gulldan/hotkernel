@@ -39,6 +39,8 @@ Linux CPU 工具无需 GPU。用 `cpu-info` 查看可用的逻辑处理器，用
 作为基准，对比 CUDA Graph 回放和融合解码内核。首个词元的延迟与完整请求的吞吐量分开测量。
 只要有一个输出词元不同，就会拒绝该候选方案。
 
+先用 `analyze_serving` 离线估算可复用的输入词元数。还可以导入不同推理引擎的兼容记录，
+逐轮核对输出校验值，无需 GPU。
 对于并发请求，可用 `optimize_serving` [调优 vLLM 和 SGLang](docs/serving.md)。
 工具以列表中的首个引擎为基准，在相同的提示词和输出长度上限下比较吞吐量、P95 延迟和逐词元一致性。
 
@@ -174,6 +176,7 @@ uv run hotkernel new silu --from torch.nn.functional:silu --shape 512x4096 --dty
 | `report_cpu(results, output)` | `hotkernel cpu-report` | 将一个或多个 `search.json` 整理为离线 HTML 报告 |
 | `explain_result(result_file)` | `hotkernel explain` | 解读已保存的 CPU、模型或 Nsight 测量结果 |
 | `suggest_optimizations` | `hotkernel suggest` | 从已保存的模型或 Nsight 报告中选择优化实验 |
+| `analyze_serving(workload)` | `hotkernel analyze-serving` | 离线估算前缀复用量，比较兼容的本地推理记录。 |
 | `optimize_serving(model, workload)` | `hotkernel optimize-serving` | 在并发负载下调优 vLLM 和 SGLang，并核对每条回复 |
 | `report_results(results, output)` | `hotkernel report` | 将 CPU、模型、推理服务和 Nsight 结果整理为离线 HTML 报告 |
 | `inspect_nsight` | `hotkernel nsight` | 查找 kernel，查看时间轴或比较两次采集结果 |

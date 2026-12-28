@@ -19,6 +19,7 @@ can read them instead of crashing):
   torch_trace   run a script under torch.profiler, return the top CUDA kernels by GPU time
   analyze_model measure a prepared model, profile hotspots, offer targets for hot ops, and
                 compare prepare_candidate() or torch.compile with the model as it is
+  analyze_serving estimate shared prompts or inspect compatible traces without a GPU
   optimize_serving tune local vLLM and SGLang with matched concurrent requests
   optimize_model compare model variants and validate a finalist on held-out data
   profile_tensorrt measure an engine with trtexec or read its timing and layer exports
@@ -70,7 +71,7 @@ from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.report import report_results
 from hotkernel.roofline.tool import roofline
 from hotkernel.runtime.offline import is_offline
-from hotkernel.serving import optimize_serving
+from hotkernel.serving import analyze_serving, optimize_serving
 from hotkernel.suggestions import suggest_optimizations
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
@@ -108,8 +109,13 @@ _INSTRUCTIONS = (
 )
 _WORKFLOWS = {
     "serving": (
-        "Use optimize_serving(model=<trusted local checkpoint>, workload=target) with the "
-        "reference engine first. Compare request and token rates, P95, output limits and exact "
+        "First call analyze_serving(workload=target) without a GPU. Keep cache scopes separate. "
+        "Compare compatible local captures offline. With a trusted local checkpoint call "
+        "optimize_serving(model=<local checkpoint>, workload=target) with the "
+        "reference engine first. Check experiment='control' for repeatability, replay='invariant' "
+        "for batch-independent kernels. Never compare different replay modes as a speedup. "
+        "Use experiment='prefix' only for reusable input. Verify observed cache hits separately "
+        "from estimated reuse and first-token latency. Compare throughput, P95 and exact "
         "agreement at fixed concurrency. Only recommend a confirmed selection. Render saved "
         "results with report_results. Never deploy automatically."
     ),
@@ -204,6 +210,7 @@ _TOOLS = (
     compare_hub,
     analyze_model,
     optimize_model,
+    analyze_serving,
     optimize_serving,
     record,
     new_target,
@@ -230,7 +237,7 @@ def _mcp_server(*, offline: bool) -> MCPServer:
     for func in _TOOLS:
         if offline and func is compare_hub:
             continue
-        if func in (*profile_queries, analyze_model, optimize_model):
+        if func in (*profile_queries, analyze_model, optimize_model, analyze_serving):
             annotations = read_only if func in profile_queries else None
             server.tool(structured_output=True, annotations=annotations)(text_response(func))
             continue

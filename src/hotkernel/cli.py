@@ -26,7 +26,7 @@ from hotkernel.profiling.insights import Order, View, inspect_nsight
 from hotkernel.profiling.transfers import memory_transfers
 from hotkernel.report import check_output, render_report, report_results
 from hotkernel.runtime.process import DEFAULT_TIMEOUT
-from hotkernel.serving import optimize_serving
+from hotkernel.serving import analyze_serving, optimize_serving
 from hotkernel.suggestions import Variant, suggest_optimizations
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
@@ -228,6 +228,20 @@ def _model_commands(
 def _serving_command(
     command: Callable[[str, Callable[..., dict[str, Any]], str], argparse.ArgumentParser],
 ) -> None:
+    audit = command(
+        "analyze-serving",
+        analyze_serving,
+        "Inspect prefix reuse and traces from any local runtime.",
+    )
+    audit.add_argument("workload", help="Tokenized request JSON.")
+    audit.add_argument("--captures", nargs="+", help="Compatible local capture JSON files.")
+    audit.add_argument("--block-sizes", type=int, nargs="+", help="Block sizes in tokens.")
+    audit.add_argument(
+        "--by-category", action="store_true", help="Include public category labels and agreement."
+    )
+    audit.add_argument("--save", metavar="PATH", help="Save to a fresh .json file.")
+    _output_options(audit, lambda result: result["summary"])
+    _html_option(audit)
     parser = command(
         "optimize-serving", optimize_serving, "Tune local vLLM or SGLang on matched requests."
     )
@@ -241,6 +255,22 @@ def _serving_command(
     )
     parser.add_argument(
         "--concurrency", type=int, default=16, help="Maximum active requests (default 16)."
+    )
+    parser.add_argument(
+        "--experiment",
+        choices=("tune", "control", "prefix"),
+        default="tune",
+        help="Tune, check repeatability or compare cold-start prefix caching.",
+    )
+    parser.add_argument(
+        "--replay",
+        choices=("continuous", "fixed", "invariant"),
+        default="continuous",
+        help="Refill slots, wait for fixed waves or request batch-invariant kernels.",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Engine and Python hash seed.")
+    parser.add_argument(
+        "--sglang-backend", default="auto", help="SGLang attention backend (auto by default)."
     )
     parser.add_argument("--repeats", type=int, default=2, help="Measured passes per trial.")
     parser.add_argument("--max-model-len", type=int, default=4096, help="Context limit in tokens.")

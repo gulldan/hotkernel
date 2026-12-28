@@ -12,11 +12,216 @@ function showServing(run) {
   const engines = { vllm: "vLLM", sglang: "SGLang" };
   const baseline = run.trials[0];
   const winner = run.trials.find((t) => t.name === run.selected);
-  const rate = (v) => fmt(v, 2) + "\u00a0req/s";
+  const number = (v, places = 1) =>
+    v >= 10000
+      ? v.toLocaleString("en-US", { notation: "compact", maximumSignificantDigits: 4 })
+      : fmt(v, places);
+  const rate = (v) => number(v, 2) + "\u00a0req/s";
   const ratio = (n, total) => count(n) + "/" + count(total);
   const intro = add(root, "div", "", "lead");
   const title = add(intro, "h1");
-  if (winner) {
+  const imported = run.experiment === "analysis";
+  const share = (fraction) =>
+    !Number.isFinite(fraction)
+      ? "—"
+      : fraction > 0 && fraction < 0.0001
+        ? "<0.01%"
+        : fmt(fraction * 100, fraction === 0 ? 0 : 2) + "%";
+  const budget = run.prefix;
+  function prefixChart() {
+    const section = add(root, "section", "", "srv-prefix");
+    const head = add(section, "div", "", "section-head");
+    add(head, "h2", "How many input tokens could be reused?");
+    const label = add(head, "label", "Block size ");
+    const select = add(label, "select");
+    for (const b of budget.blocks)
+      add(select, "option", count(b.size) + (b.size === 1 ? " token" : " tokens")).value = b.size;
+    const size = baseline?.runtime?.block_size;
+    if (budget.blocks.some((b) => b.size === size)) select.value = String(size);
+    const scope = add(
+      section,
+      "p",
+      `${count(run.requests)}\u00a0prompts · ${count(budget.input_tokens)}\u00a0input\u00a0tokens · Longest\u00a0match\u00a0${count(budget.max_shared_tokens)}\u00a0tokens`,
+    );
+    if (budget.scopes > 1) scope.append(` · ${count(budget.scopes)}\u00a0isolated\u00a0groups`);
+    const line = add(section, "div", "", "srv-budget");
+    line.setAttribute("aria-live", "polite");
+    const possible = add(line, "strong");
+    const distinct = add(line, "span");
+    const bar = add(add(section, "div", "", "track"), "i");
+    const note = add(section, "p", "", "note");
+    function update() {
+      const b = budget.blocks[select.selectedIndex];
+      const value = b.tokens / budget.input_tokens;
+      possible.textContent = b.tokens
+        ? `Up to ${count(b.tokens)} reusable · ${share(value)}`
+        : "No reusable blocks";
+      distinct.textContent = `${count(budget.input_tokens - b.tokens)} to process`;
+      bar.style.width = 100 * value + "%";
+      const context = size === b.size ? "Baseline block size. " : "Hypothetical block size. ";
+      note.textContent =
+        context +
+        (b.tokens === 0
+          ? "No two prompts share a full block in the same group."
+          : "This estimate assumes an empty cache at the start of a pass, complete blocks and no eviction. Concurrent requests can miss the same prefix.");
+    }
+    select.addEventListener("change", update);
+    update();
+  }
+
+  function categories() {
+    const section = add(root, "section", "", "srv-groups");
+    const head = add(section, "div", "", "section-head");
+    const heading = add(head, "h2");
+    const choices = run.trials.length === 1 ? run.trials : run.trials.slice(1);
+    let select;
+    if (choices.length > 1) {
+      select = add(head, "select");
+      select.setAttribute("aria-label", "Compared configuration");
+      for (const t of choices) add(select, "option", t.name);
+      select.onchange = update;
+    }
+    const context = add(section, "p");
+    const chart = add(section, "div", "", "srv-groups-chart");
+    chart.setAttribute("aria-live", "polite");
+    function update() {
+      const trial = choices[select?.selectedIndex ?? 0];
+      const solo = trial === baseline;
+      const stable = baseline.quality.repeatable === run.requests;
+      const numerator = solo ? "repeatable" : stable ? "stable_matches" : "matches";
+      const denominator = solo || stable ? "prompts" : "total";
+      heading.textContent = solo ? "Repeatability by category" : "Agreement by category";
+      context.textContent = solo
+        ? "Prompts with identical answers in every pass."
+        : `${trial.name} vs. ${baseline.name} · ` +
+          (stable ? "Prompts matching in every pass" : "Exact outputs across all passes");
+      chart.replaceChildren();
+      const fraction = (g) => g[numerator] / g[denominator];
+      const groups = [...trial.categories].sort((a, b) => fraction(a) - fraction(b));
+      for (const g of groups) {
+        add(chart, "span", g.label);
+        const track = add(chart, "div", "", "track");
+        add(track, "i").style.width = 100 * fraction(g) + "%";
+        add(chart, "span", ratio(g[numerator], g[denominator]));
+      }
+    }
+    update();
+  }
+
+  function method() {
+    const panel = add(root, "details", "", "srv-method");
+    add(panel, "summary", baseline ? "How this was measured" : "How reuse was estimated");
+    if (baseline) {
+      const modes = new Map([
+        ["continuous", "Each completed request released a slot for the next one."],
+        ["fixed", "Each group finished before the next group started."],
+        [
+          "invariant",
+          "The engine was asked to keep outputs independent of batch composition. Slots were refilled continuously.",
+        ],
+      ]);
+      const order =
+        run.order === "alternating"
+          ? "Forward and reverse order alternated."
+          : "Order: " + run.order + ".";
+      add(panel, "p", `${modes.get(run.replay) ?? run.replay} ${order} Seed ${run.seed}.`);
+      add(
+        panel,
+        "p",
+        "First token includes queueing and prompt processing. Response is the full request. The p95 value covers 95% of observations. Gap p99 measures pauses between single streamed tokens. A dash means the measurement was unavailable.",
+      );
+      add(
+        panel,
+        "p",
+        "Repeatable counts prompts with identical tokens across passes. Exact outputs compare each response with the baseline in the same pass, up to the token limit. Check task accuracy separately.",
+      );
+      add(
+        panel,
+        "p",
+        "The time split adds up request durations, including overlapping requests. It shows where users waited.",
+      );
+      if (run.experiment === "prefix")
+        add(
+          panel,
+          "p",
+          "Each cache trial clears stored prefixes after warmup and before timing every pass.",
+        );
+    }
+    if (baseline && !imported && run.trials.length > 1)
+      add(
+        panel,
+        "p",
+        `To pass, a candidate must match every output, handle at least ${fmt((run.min_speedup - 1) * 100)}% more requests per second on every pass and keep p95 at or below ${time(baseline.metrics.p95_ms).replace(" ", "\u00a0")}. A second baseline run checks for drift.`,
+      );
+    if (budget)
+      add(
+        panel,
+        "p",
+        "Only identical starting tokens count. A change invalidates later blocks. The estimate excludes warmup, generated tokens and reuse across passes.",
+      );
+    add(panel, "p", "Workload SHA-256");
+    add(panel, "code", run.workload_sha256);
+    if (baseline?.quality.output_sha256) {
+      add(panel, "p", "Output SHA-256 by pass. Identical passes share one line.");
+      for (const t of run.trials) {
+        if (!t.quality?.output_sha256) continue;
+        const hashes = t.quality.output_sha256;
+        for (const hash of new Set(hashes)) {
+          const passes = hashes.flatMap((h, i) => (h === hash ? [i + 1] : []));
+          add(
+            panel,
+            "p",
+            t.name + " · " + (passes.length > 1 ? "Passes " : "Pass ") + passes.join(", "),
+          );
+          add(panel, "code", hash);
+        }
+      }
+    }
+  }
+
+  if (!baseline) {
+    title.textContent = budget.max_shared_tokens
+      ? `At most ${share(budget.blocks[0].tokens / budget.input_tokens)} of input repeats`
+      : "No shared prompt prefixes";
+    add(
+      intro,
+      "p",
+      budget.max_shared_tokens
+        ? "Select the block size reported by your engine to estimate how much of that overlap it can use."
+        : "Skip a prefix cache trial for this workload.",
+    );
+    prefixChart();
+    method();
+    return;
+  }
+  if (imported || run.trials.length === 1) {
+    const q = baseline.quality;
+    const other = run.trials[1];
+    const name = Object.hasOwn(engines, baseline.engine) ? engines[baseline.engine] : baseline.name;
+    if (
+      run.trials.length === 2 &&
+      q.repeatable === q.prompts &&
+      other.quality.repeatable === q.prompts
+    ) {
+      const subject = baseline.engine === other.engine ? "The settings" : "The engines";
+      title.textContent = `${subject} agreed on ${count(other.quality.stable_matches)} of ${count(q.prompts)} answers`;
+      add(
+        intro,
+        "p",
+        `Each repeated its own answers exactly across all ${count(run.repeats)} passes.`,
+      );
+    } else {
+      title.textContent = `${name} repeated ${count(q.repeatable)} of ${count(q.prompts)} answers`;
+      const rateText = `${baseline.name} averaged ${rate(baseline.metrics.requests_per_second)} over ${run.repeats} passes.`;
+      add(
+        intro,
+        "p",
+        q.repeatable === q.prompts
+          ? rateText
+          : `${count(q.prompts - q.repeatable)} answers changed over ${run.repeats} passes. Verify task accuracy before switching settings.`,
+      );
+    }
+  } else if (winner) {
     title.append(winner.name + " handled ");
     add(title, "em", fmt((winner.speedup - 1) * 100) + "% more");
     title.append(" requests per second");
@@ -46,6 +251,8 @@ function showServing(run) {
       reason = `No candidate exceeded ${rate(baseline.metrics.requests_per_second)}.`;
     else if (fastest.quality.matches < fastest.quality.total)
       reason = `${fastest.name} reached ${rate(fastest.metrics.requests_per_second)}, but ${ratio(fastest.quality.total - fastest.quality.matches, fastest.quality.total)} outputs changed.`;
+    else if (fastest.speedup < run.min_speedup)
+      reason = `${fastest.name} matched every output. The ${fmt((fastest.speedup - 1) * 100)}% gain fell short of the ${fmt((run.min_speedup - 1) * 100)}% target.`;
     else
       reason = `${fastest.name} reached ${rate(fastest.metrics.requests_per_second)}. ${fastest.reason.replace(/\.?$/, ".")}`;
     add(intro, "p", reason);
@@ -60,10 +267,15 @@ function showServing(run) {
   controls.setAttribute("aria-label", "Serving metric");
   const metrics = [
     ["Requests/s", "requests_per_second", "Throughput", rate],
-    ["Tokens/s", "tokens_per_second", "Output tokens", (v) => fmt(v) + " tok/s"],
+    ["Tokens/s", "tokens_per_second", "Output tokens", (v) => number(v) + "\u00a0tok/s"],
     ["First token", "ttft_p95_ms", "Time to first token · p95", time],
     ["Response", "p95_ms", "Full response · p95", time],
   ];
+  const cached = (m) => (m.cached_tokens == null ? null : m.cached_tokens / m.input_tokens);
+  if (budget) {
+    metrics.push(["Gap p99", "gap_p99_ms", "Time between tokens · p99", time]);
+    metrics.push(["Cache hits", "cached_tokens", "Observed share of cached input", share]);
+  }
   for (const [label] of metrics) add(controls, "button", label);
   const path = run.model.split("/").filter(Boolean);
   const model =
@@ -71,14 +283,27 @@ function showServing(run) {
       ? path.at(-3).slice(8).replaceAll("--", "/")
       : path.at(-1) || run.model;
   const meta = add(panel, "p", "", "srv-meta");
-  add(meta, "span", `${model} · BF16`);
+  add(meta, "span", `${model} · ${run.precision || "BF16"}`);
   add(
     meta,
     "span",
     `${count(run.requests)}\u00a0requests ×\u00a0${count(run.repeats)}\u00a0passes · Up\u00a0to\u00a0${count(run.concurrency)}\u00a0active`,
   );
+  const modes = new Map([
+    ["fixed", "Fixed groups"],
+    ["invariant", "Batch invariance"],
+    ["continuous", "Continuous"],
+  ]);
+  if (run.replay) add(meta, "span", modes.get(run.replay) ?? run.replay);
   const header = add(panel, "div", "", "srv-grid srv-header");
-  for (const label of ["Configuration", "", "Value", "vs. baseline", "Exact outputs", "Decision"])
+  for (const label of [
+    "Configuration",
+    "",
+    "Value",
+    "vs. baseline",
+    "Exact outputs",
+    imported ? "Repeatable" : "Decision",
+  ])
     add(header, "span", label);
 
   function breakdown(trial, row) {
@@ -88,18 +313,44 @@ function showServing(run) {
     if (trial.status !== "failed") {
       const passes = add(body, "div", "", "srv-passes");
       body.prepend(passes);
-      passes.innerHTML = table(
-        ["Metric", ...rounds.map((_, i) => "Pass " + count(i + 1))],
-        [
-          ["Requests/s", ...rounds.map((m) => fmt(m.requests_per_second, 2))],
-          ["Tokens/s", ...rounds.map((m) => fmt(m.tokens_per_second))],
-          ["First token p50", ...rounds.map((m) => time(m.ttft_p50_ms))],
-          ["First token p95", ...rounds.map((m) => time(m.ttft_p95_ms))],
-          ["Response p50", ...rounds.map((m) => time(m.p50_ms))],
-          ["Response p95", ...rounds.map((m) => time(m.p95_ms))],
-          ["At token limit", ...rounds.map((m) => ratio(m.limit_hits, m.total))],
-        ],
-      );
+      const columns = 3;
+      const display = add(passes, "div");
+      function showPasses(start) {
+        const page = rounds.slice(start, start + columns);
+        display.innerHTML = table(
+          ["Metric", ...page.map((_, i) => "Pass " + count(start + i + 1))],
+          [
+            ["Requests/s", ...page.map((m) => number(m.requests_per_second, 2))],
+            ["Tokens/s", ...page.map((m) => number(m.tokens_per_second))],
+            ["First token p50", ...page.map((m) => time(m.ttft_p50_ms))],
+            ["First token p95", ...page.map((m) => time(m.ttft_p95_ms))],
+            ["Response p50", ...page.map((m) => time(m.p50_ms))],
+            ["Response p95", ...page.map((m) => time(m.p95_ms))],
+            ["At token limit", ...page.map((m) => ratio(m.limit_hits, m.total))],
+            ...(budget
+              ? [
+                  ["Gap p99", ...page.map((m) => time(m.gap_p99_ms))],
+                  ["Cached input", ...page.map((m) => share(cached(m)))],
+                ]
+              : []),
+          ],
+        );
+      }
+      if (rounds.length > columns) {
+        const label = add(passes, "label", "Passes ");
+        passes.prepend(label);
+        const select = add(label, "select");
+        for (let i = 0; i < rounds.length; i += columns) {
+          const end = Math.min(i + columns, rounds.length);
+          add(
+            select,
+            "option",
+            i + 1 === end ? count(end) : count(i + 1) + "–" + count(end),
+          ).value = i;
+        }
+        select.onchange = () => showPasses(Number(select.value));
+      }
+      showPasses(0);
       add(
         info,
         "p",
@@ -127,7 +378,14 @@ function showServing(run) {
       for (const part of key.split(/(?<=[._])/)) label.append(part, document.createElement("wbr"));
       add(pair, "dd", Array.isArray(value) ? value.join(", ") : String(value));
     }
-    if (trial.version) setting(engines[trial.engine], trial.version);
+    if (trial.version)
+      setting(
+        Object.hasOwn(engines, trial.engine) ? engines[trial.engine] : trial.engine,
+        trial.version,
+      );
+    if (trial.runtime)
+      for (const [key, value] of Object.entries(trial.runtime))
+        if (value !== null) setting(key, value);
     if (trial.torch) setting("PyTorch", trial.torch);
     for (const [key, value] of Object.entries(settings)) setting(key, value);
   }
@@ -147,8 +405,8 @@ function showServing(run) {
       );
     const p95 = trial.metrics.p95_ms / baseline.metrics.p95_ms;
     if (p95 > 1) issues.push("Response p95 +" + fmt((p95 - 1) * 100) + "%");
-    if (!issues.length && trial.quality.matches < trial.quality.total)
-      issues.push("Output changed");
+    if (trial.quality.matches < trial.quality.total) issues.push("Output changed");
+    if (!issues.length) return trial.reason;
     return issues.join(" · ");
   }
 
@@ -179,8 +437,9 @@ function showServing(run) {
     add(
       line,
       "span",
-      labels[status],
-      "srv-status " + (chosen ? "positive" : status === "failed" ? "caution" : ""),
+      imported ? ratio(quality.repeatable, quality.prompts) : labels[status],
+      "srv-status " +
+        (imported ? "srv-stable" : chosen ? "positive" : status === "failed" ? "caution" : ""),
     );
     breakdown(trial, row);
     if (status === "failed") {
@@ -194,18 +453,30 @@ function showServing(run) {
     }
     return { bar, value, change, trial };
   });
+  const unavailable = add(panel, "p", "", "note");
   bindRows(controls, (index) => {
     const [, key, label, format] = metrics[index];
-    const base = baseline.metrics[key];
-    const maximum = Math.max(...bars.map((r) => r?.trial.metrics[key] ?? 0));
+    const measure = (trial) =>
+      key === "cached_tokens" ? cached(trial.metrics) : trial.metrics[key];
+    const base = measure(baseline);
+    const maximum =
+      key === "cached_tokens" ? 1 : Math.max(...bars.map((r) => (r ? (measure(r.trial) ?? 0) : 0)));
     heading.textContent = label;
+    unavailable.hidden = bars.some((entry) => entry && Number.isFinite(measure(entry.trial)));
+    if (!unavailable.hidden)
+      unavailable.textContent =
+        key === "gap_p99_ms"
+          ? "No complete sequence of single-token arrivals was recorded. Chunked streams hide the gaps within each chunk."
+          : "The runtime did not report cached input for every request.";
     for (const entry of bars) {
       if (!entry) continue;
       const { bar, value, change, trial } = entry;
-      const actual = trial.metrics[key];
+      const actual = measure(trial);
       value.textContent = format(actual);
+      value.title =
+        index < 2 && actual >= 10000 ? fmt(actual, 2) + (index ? " tok/s" : " req/s") : "";
       bar.style.width = maximum ? `${(actual / maximum) * 100}%` : "0";
-      const percent = base ? (actual / base - 1) * 100 : null;
+      const percent = base && Number.isFinite(actual) ? (actual / base - 1) * 100 : null;
       change.textContent =
         trial === baseline || percent === null
           ? "—"
@@ -223,11 +494,33 @@ function showServing(run) {
       "note",
     );
   }
-  const gain = Number(((run.min_speedup - 1) * 100).toFixed(6));
-  add(
-    panel,
-    "p",
-    `A candidate needs at least ${gain}% more requests per second in every pass, identical output tokens and a p95 response time of ${time(baseline.metrics.p95_ms).replace(" ", "\u00a0")} or less.`,
-    "note",
-  );
+  if (budget) {
+    const m = baseline.metrics;
+    const after = 1 - m.first_share;
+    const rates = baseline.rounds.map((r) => r.requests_per_second);
+    const range = `${number(Math.min(...rates), 2)}–${rate(Math.max(...rates))}`;
+    const split = add(panel, "div", "", "srv-split");
+    const line = add(split, "div", "", "srv-budget");
+    add(line, "strong", "Baseline request time");
+    add(line, "span", `Throughput range ${range}`);
+    const track = add(split, "div", "", "track");
+    add(track, "i", "", "base").style.width = 100 * m.first_share + "%";
+    const keys = add(split, "div", "", "srv-budget");
+    add(keys, "span", `First token\u00a0${share(m.first_share)}`);
+    add(keys, "span", `After first token\u00a0${share(after)}`);
+  }
+  if (imported && baseline.categories) categories();
+  if (!budget && !imported && run.trials.length > 1) {
+    const gain = Number(((run.min_speedup - 1) * 100).toFixed(6));
+    add(
+      panel,
+      "p",
+      `A candidate needs at least ${gain}% more requests per second in every pass, identical output tokens and a p95 response time of ${time(baseline.metrics.p95_ms).replace(" ", "\u00a0")} or less.`,
+      "note",
+    );
+  }
+  if (budget) {
+    prefixChart();
+    method();
+  }
 }

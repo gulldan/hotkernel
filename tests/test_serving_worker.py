@@ -7,7 +7,7 @@ import json
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -100,7 +100,7 @@ def test_vllm_uses_stream_timing_and_verifies_prompt(monkeypatch: pytest.MonkeyP
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(SamplingParams=dict))
     monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", SimpleNamespace(AsyncEngineArgs=args))
     monkeypatch.setitem(sys.modules, "vllm.v1.engine.async_llm", SimpleNamespace(AsyncLLM=factory))
-    clock = iter([10.0, 10.5, 11.0] * 2)
+    clock = iter([10.0, 10.5, 10.875, 11.0] * 2)
     monkeypatch.setattr(serving, "perf_counter", lambda: next(clock))
     final = SimpleNamespace(
         finished=True,
@@ -112,6 +112,7 @@ def test_vllm_uses_stream_timing_and_verifies_prompt(monkeypatch: pytest.MonkeyP
     async def generate(prompt: Record, params: Record, rid: str) -> AsyncIterator[SimpleNamespace]:
         assert rid == final.request_id
         assert prompt["prompt_token_ids"] == _PROMPT["prompt"]
+        assert params["seed"] == 91
         assert params["stop_token_ids"] == [7]
         assert params["max_tokens"] == _PROMPT["limit"]
         assert not params["detokenize"]
@@ -121,13 +122,16 @@ def test_vllm_uses_stream_timing_and_verifies_prompt(monkeypatch: pytest.MonkeyP
         yield final
 
     runtime.generate = generate
-    _, query = serving._vllm("/local", 7, {"max_num_seqs": 16})
+    _, query = serving._vllm("/local", 7, {"max_num_seqs": 16}, 91)
+    assert args.call_args.kwargs["seed"] == 91
     assert args.call_args.kwargs["max_num_seqs"] == 16
     assert not args.call_args.kwargs["trust_remote_code"]
     assert asyncio.run(query(_PROMPT, "hk1")) == {
         "id": "p",
         "ids": [9, 7],
         "elapsed": 1000,
+        "cached_tokens": None,
+        "gaps_ms": [375],
         "first": 500,
     }
     final.prompt_token_ids = [3, 2, 1]
@@ -143,6 +147,7 @@ def test_sglang_streams_both_protocols(monkeypatch: pytest.MonkeyPatch, last: li
         "id": "hk1",
         "prompt_tokens": 3,
         "completion_tokens": 2,
+        "cached_tokens": 2,
         "finish_reason": {"type": "stop"},
     }
 
@@ -167,6 +172,80 @@ def test_sglang_streams_both_protocols(monkeypatch: pytest.MonkeyPatch, last: li
     output = asyncio.run(query(_PROMPT, "hk1"))
     assert output["id"] == "p"
     assert output["ids"] == [5, 7]
+    assert output["cached_tokens"] == 2
+    assert len(output["gaps_ms"]) == 1
     info["id"] = "another request"
     with pytest.raises(ValueError, match="mismatched SGLang"):
         asyncio.run(query(_PROMPT, "hk1"))
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_fixed_schedule_clears_after_warmup_before_every_pass(engine: str) -> None:
+    events: list[str] = []
+    settings = (
+        {"enable_prefix_caching": True} if engine == "vllm" else {"disable_radix_cache": False}
+    )
+    plan = {
+        "concurrency": 2,
+        "repeats": 2,
+        "timeout_s": 5,
+        "engine": engine,
+        "settings": settings,
+        "replay": "fixed",
+    }
+    data = {"warm": [{"id": "w"}], "queries": [{"id": c} for c in "abc"]}
+
+    async def query(item: Record, _rid: str) -> Record:
+        label = item["id"]
+        events.append(label)
+        if label == "a":
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            events.append("A")
+        return item
+
+    async def clear() -> bool:
+        events.append("|")
+        return True
+
+    async def flush(*, timeout_s: int) -> SimpleNamespace:
+        assert timeout_s == 5
+        return SimpleNamespace(success=await clear())
+
+    runtime = SimpleNamespace(
+        reset_prefix_cache=clear, tokenizer_manager=SimpleNamespace(flush_cache=flush)
+    )
+    runs = asyncio.run(serving._replay(plan, data, query, runtime))
+    assert "".join(events) == "www|abAcww|cbaA"
+    assert [s["id"] for s in runs[0]["samples"]] == ["a", "b", "c"]
+
+
+def test_cache_reset_failure_cannot_be_mistaken_for_clean_start() -> None:
+    engine = Mock()
+    engine.tokenizer_manager.flush_cache = AsyncMock(return_value=SimpleNamespace(success=False))
+    engine.reset_prefix_cache = AsyncMock(return_value=None)
+    for backend in ("sglang", "vllm"):
+        with pytest.raises(RuntimeError, match="clean prefix"):
+            asyncio.run(serving._clear(engine, backend, 3))
+    engine.server_args.disable_radix_cache = True
+    with pytest.raises(RuntimeError, match="policy"):
+        serving._runtime({"engine": "sglang", "settings": {"disable_radix_cache": False}}, engine)
+
+
+def test_partial_stream_has_no_token_percentile(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = serving._Stream()
+    clock = iter([1.0, 1.5])
+    monkeypatch.setattr(serving, "perf_counter", lambda: next(clock))
+    stream.mark(2)
+    stream.mark(2)
+    stream.mark(3)
+    assert stream.result(_PROMPT, [4, 5, 7], 0.0, 2.0, 0)["gaps_ms"] is None
+    with pytest.raises(ValueError, match="Missing streamed"):
+        stream.result(_PROMPT, [5, 7], 0.0, 2.0, 0)
+
+
+def test_workload_change_rejected_before_loading_model(tmp_path: Path) -> None:
+    path = tmp_path / "changed.json"
+    path.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="changed"):
+        serving._run({"workload": str(path), "workload_sha256": "0" * 64})

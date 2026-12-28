@@ -63,9 +63,11 @@ def _model_summary(data: dict[str, Any]) -> dict[str, Any]:
 def _experiment(data: dict[str, Any]) -> dict[str, Any]:
     if data.get("kind") == "serving":
         from hotkernel.report.serving import validate_serving  # noqa: PLC0415
-        from hotkernel.serving import serving_summary  # noqa: PLC0415
+        from hotkernel.serving.summary import diagnosis, serving_summary  # noqa: PLC0415
 
         validate_serving(data)
+        if "prefix" in data:
+            data["diagnosis"] = diagnosis(data)
         return {**data, "summary": serving_summary(data)}
     # Import here because report also loads suggestions, which depends on explain_result.
     from hotkernel.report.optimization import validate_optimization  # noqa: PLC0415

@@ -68,7 +68,19 @@ def _worker(cmd: list[str], *, timeout: int, env: Record) -> Record:
         runs[0]["samples"].reverse()
     if index == 2:
         runs[1]["samples"][0]["ids"] = [15, 7]
-    raw = {"runs": runs, "engine": engine, "version": "test", "gpu": "RTX", "torch": "test"}
+    protocol = {k: plan[k] for k in ("model", "workload_sha256", "concurrency", "replay", "seed")}
+    protocol.update(precision="BF16", order="alternating")
+    assert env["PYTHONHASHSEED"] == str(plan["seed"])
+    assert env["VLLM_BATCH_INVARIANT"] == str(int(plan["replay"] == "invariant"))
+    raw = {
+        "runs": runs,
+        "engine": engine,
+        "name": plan["name"],
+        "protocol": protocol,
+        "version": "test",
+        "gpu": "RTX",
+        "torch": "test",
+    }
     Path(cmd[-1]).write_text(json.dumps(raw), encoding="utf-8")
     return {"returncode": 0, "stdout": "private output", "stderr": ""}
 
@@ -348,3 +360,159 @@ def test_reject_prompt_outside_checkpoint_vocabulary(options: Record, worker: Mo
     config.write_text('{"text_config":{"vocab_size":100}}', encoding="utf-8")
     assert "vocabulary" in optimize_serving(**options)["error"]
     worker.assert_not_called()
+
+
+def test_invariant_engine_options(options: Record, worker: Mock, tmp_path: Path) -> None:
+    folder = tmp_path / "evidence"
+    result = optimize_serving(
+        **options,
+        experiment="control",
+        replay="invariant",
+        seed=17,
+        evidence_dir=str(folder),
+        sglang_backend="flashinfer",
+    )
+    assert result["selected"] is None
+    assert "recheck" in result["trials"][1]["reason"]
+    assert worker.call_count == 3
+    plan = json.loads((folder / "01-sglang.plan.json").read_bytes())
+    assert plan["settings"]["enable_deterministic_inference"]
+    assert plan["settings"]["attention_backend"] == "flashinfer"
+    assert plan["seed"] == 17
+    assert plan["replay"] == "invariant"
+
+
+def test_prefix_search_skips_disjoint_inputs(options: Record, worker: Mock) -> None:
+    result = optimize_serving(**options, engines=["vllm"], experiment="prefix")
+    worker.assert_called_once()
+    assert len(result["trials"]) == 1
+    assert result["status"] == "keep_baseline"
+
+
+@pytest.mark.parametrize(
+    ("hits", "cleared", "expected"),
+    [
+        ([1, 1], True, "confirmed"),
+        ([0, 1], True, "rejected"),
+        ([1, None], True, "rejected"),
+        ([1, 1], False, "rejected"),
+    ],
+)
+def test_prefix_gate(
+    options: Record, worker: Mock, hits: list[int | None], *, cleared: bool, expected: str
+) -> None:
+    workload = Path(options["workload"])
+    data = json.loads(workload.read_bytes())
+    data["queries"][1]["prompt"] = [11, 10]
+    workload.write_text(json.dumps(data), encoding="utf-8")
+
+    def run(cmd: list[str], *, timeout: int, env: Record) -> Record:
+        result = _worker(cmd, timeout=timeout, env=env)
+        path = Path(cmd[-1])
+        raw = json.loads(path.read_bytes())
+        enabled = raw["name"] == "vLLM prefix"
+        raw["runtime"] = {
+            "cache_enabled": enabled,
+            "reset_per_pass": enabled and cleared,
+            "block_size": 1,
+        }
+        for i, r in enumerate(raw["runs"]):
+            if not enabled:
+                r["wall"] = 1.0
+            for sample in r["samples"]:
+                sample["cached_tokens"] = hits[i] if enabled and sample["id"] == "private-B" else 0
+                if sample["id"] == "private-A":
+                    sample["ids"] = [8, 7]
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        return result
+
+    worker.side_effect = run
+    result = optimize_serving(**options, engines=["vllm"], experiment="prefix")
+    assert result["trials"][1]["status"] == expected
+    assert (result["selected"] == "vLLM prefix") == (expected == "confirmed")
+
+
+def test_live_replay_separates_scopes(options: Record, worker: Mock) -> None:
+    workload = Path(options["workload"])
+    data = json.loads(workload.read_bytes())
+    data["queries"][1]["scope"] = "isolated"
+    workload.write_text(json.dumps(data), encoding="utf-8")
+    assert "scope" in optimize_serving(**options)["error"]
+    worker.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"experiment": "invalid"},
+        {"seed": True},
+        {"replay": "serial"},
+        {"sglang_backend": "unknown"},
+    ],
+)
+def test_bad_replay_options(options: Record, worker: Mock, change: Record) -> None:
+    assert "error" in optimize_serving(**options, **change)
+    worker.assert_not_called()
+
+
+def _alignment(size: int, chunk: int) -> Record:
+    return {
+        "stdout": "",
+        "stderr": (
+            f"ValueError: Chunked prefill is aligned to {size} tokens, "
+            f"but each rank's chunked prefill size is {chunk}; a prompt longer than "
+            f"{chunk} tokens could never be scheduled. Raise --chunked-prefill-size."
+        ),
+        "returncode": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"), [(4096, 4096), (832, 832), (8192, None), (256, None)]
+)
+def test_scheduler_alignment_is_bounded(
+    options: Record, worker: Mock, size: int, expected: int | None, tmp_path: Path
+) -> None:
+    def run(cmd: list[str], *, timeout: int, env: Record) -> Record:
+        plan = json.loads(Path(cmd[-2]).read_bytes())
+        if plan["settings"].get("chunked_prefill_size") == 512:
+            return _alignment(size, 512)
+        return _worker(cmd, timeout=timeout, env=env)
+
+    worker.side_effect = run
+    saved = tmp_path / "adjusted.json"
+    result = optimize_serving(**options, engines=["sglang"], replay="invariant", save=str(saved))
+    rows = result["trials"]
+    assert rows[1]["status"] == "failed"
+    assert rows[1]["prefill_minimum"] == size
+    if expected is not None:
+        assert [r["settings"]["chunked_prefill_size"] for r in rows[1:]] == [
+            512,
+            expected,
+            expected,
+        ]
+        assert not rows[2]["settings"]["disable_overlap_schedule"]
+        assert rows[3]["settings"]["disable_overlap_schedule"]
+        assert rows[3]["settings"]["enable_deterministic_inference"]
+        assert rows[2]["name"] != rows[3]["name"]
+    else:
+        assert len(rows) == 3
+    assert explain_result(str(saved)) == result
+
+
+@pytest.mark.parametrize("reported", [None, 512])
+def test_engine_feedback_never_creates_an_unbounded_retry(
+    options: Record, worker: Mock, reported: int | None
+) -> None:
+    def run(cmd: list[str], *, timeout: int, env: Record) -> Record:
+        settings = json.loads(Path(cmd[-2]).read_bytes())["settings"]
+        chunk = settings.get("chunked_prefill_size")
+        if chunk is not None:
+            return _alignment(chunk * 2, chunk if reported is None else reported + 1)
+        return _worker(cmd, timeout=timeout, env=env)
+
+    worker.side_effect = run
+    result = optimize_serving(**options, engines=["sglang"])
+    assert result["selected"] is None
+    assert worker.call_count == (4 if reported is None else 3)
+    assert all(r["status"] == "failed" for r in result["trials"][1:])

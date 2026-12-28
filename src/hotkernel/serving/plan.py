@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from hotkernel.serving.prefix import overlaps
+
 ENGINES = ("vllm", "sglang")
 _MAX_CONCURRENCY = 64
 _MIN_REPEATS = 2
@@ -27,6 +29,9 @@ class Workload:
     eos: int
     limits: dict[str, int]
     longest: int
+    lengths: dict[str, int]
+    overlap: tuple[int, ...]
+    scopes: int
 
     @property
     def digest(self) -> str:
@@ -38,7 +43,14 @@ def _token(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _TOKEN_MAX
 
 
-def _rows(rows: object, context: int, seen: dict[str, int], prompts: set[tuple[int, ...]]) -> int:
+def _rows(
+    rows: object,
+    context: int,
+    seen: dict[str, int],
+    prompts: set[tuple[int, ...]],
+    *,
+    distinct: bool = True,
+) -> int:
     if not isinstance(rows, list) or not rows:
         msg = "Expected nonempty warm and queries arrays."
         raise ValueError(msg)
@@ -51,11 +63,14 @@ def _rows(rows: object, context: int, seen: dict[str, int], prompts: set[tuple[i
         if not isinstance(rid, str) or not rid.strip() or rid in seen:
             msg = "Use distinct nonempty string request IDs."
             raise ValueError(msg)
+        if not isinstance(row.get("scope", ""), str):
+            msg = "Use string scope labels for each cache isolation boundary."
+            raise TypeError(msg)
         if (
             not isinstance(ids, list)
             or not ids
             or not all(map(_token, ids))
-            or tuple(ids) in prompts
+            or (distinct and tuple(ids) in prompts)
         ):
             msg = "Expected distinct nonempty lists of nonnegative token IDs."
             raise ValueError(msg)
@@ -64,14 +79,20 @@ def _rows(rows: object, context: int, seen: dict[str, int], prompts: set[tuple[i
             raise ValueError(msg)
         longest = max(longest, len(ids))
         seen[rid] = limit
-        prompts.add(tuple(ids))
+        if distinct:
+            prompts.add(tuple(ids))
     return longest
 
 
 def read_workload(
-    file: str, context: int, concurrency: int, *, vocab_size: int | None = None
+    file: str,
+    context: int,
+    concurrency: int,
+    *,
+    vocab_size: int | None = None,
+    offline: bool = False,
 ) -> Workload:
-    """Reject duplicate prompts between warmup and timing as well as within a pass."""
+    """Allow trace duplicates and isolated cache scopes only for offline analysis."""
     raw = Path(file).expanduser().read_bytes()
     data = json.loads(raw)
     if not isinstance(data, dict) or not _token(data.get("eos")):
@@ -79,9 +100,15 @@ def read_workload(
         raise ValueError(msg)
     seen: dict[str, int] = {}
     prompts: set[tuple[int, ...]] = set()
-    _rows(data.get("warm"), context, seen, prompts)
+    if not offline:
+        _rows(data.get("warm"), context, seen, prompts)
     warm = tuple(seen)
-    longest = _rows(data.get("queries"), context, seen, prompts)
+    longest = _rows(data.get("queries"), context, seen, prompts, distinct=not offline)
+    queries = data["queries"]
+    scopes = {q.get("scope", "") for q in queries}
+    if not offline and len(scopes | {q.get("scope", "") for q in data["warm"]}) > 1:
+        msg = "Replay each isolated scope separately. Offline analysis accepts multiple scopes."
+        raise ValueError(msg)
     if vocab_size is not None and (
         type(vocab_size) is not int
         or data["eos"] >= vocab_size
@@ -94,7 +121,8 @@ def read_workload(
     if len(seen) < concurrency:
         msg = "Provide at least as many queries as concurrent requests."
         raise ValueError(msg)
-    return Workload(raw, data["eos"], seen, longest)
+    lengths = {q["id"]: len(q["prompt"]) for q in queries}
+    return Workload(raw, data["eos"], seen, longest, lengths, overlaps(queries), len(scopes))
 
 
 @dataclass(frozen=True)
@@ -104,6 +132,15 @@ class Trial:
     engine: str
     name: str
     settings: dict[str, Any]
+
+    def align_prefill(self, size: int) -> Trial:
+        """Apply the scheduler's minimum only to SGLang prefill trials."""
+        if self.engine != "sglang" or "chunked_prefill_size" not in self.settings:
+            return self
+        name = f"SGLang chunk {size}"
+        if self.settings["disable_overlap_schedule"]:
+            name += " serial"
+        return Trial(self.engine, name, self.settings | {"chunked_prefill_size": size})
 
 
 @dataclass(frozen=True)
@@ -118,6 +155,10 @@ class Search:
     min_speedup: float
     timeout: int
     kv_cache_mib: int | None = 1024
+    experiment: str = "tune"
+    replay: str = "continuous"
+    seed: int = 42
+    sglang_backend: str = "auto"
 
     def __post_init__(self) -> None:
         """Validate the common limits before starting any process."""
@@ -137,6 +178,24 @@ class Search:
             and self.context >= _MIN_CONTEXT
         ):
             msg = "Use concurrency 1-64, repeats 2-10, max_model_len >=32 and timeout >0."
+            raise ValueError(msg)
+        if self.sglang_backend not in (
+            "auto",
+            "flashinfer",
+            "fa3",
+            "fa4",
+            "triton",
+            "intel_xpu",
+            "ascend",
+            "aiter",
+        ):
+            msg = "Use auto or a supported SGLang attention backend."
+            raise ValueError(msg)
+        if self.experiment not in ("tune", "control", "prefix"):
+            msg = "Choose tune, control or prefix for experiment."
+            raise ValueError(msg)
+        if self.replay not in ("continuous", "fixed", "invariant") or not _token(self.seed):
+            msg = "Choose continuous, fixed or invariant replay and a nonnegative 31-bit seed."
             raise ValueError(msg)
         if self.kv_cache_mib is not None and (
             type(self.kv_cache_mib) is not int or self.kv_cache_mib <= 0
@@ -161,7 +220,21 @@ class Search:
         dense = sorted(set(self.sizes) | set(range(1, min(_MAX_SIZES, self.concurrency) + 1)))
         chunk = _SHORT_CHUNK if workload.longest <= _SHORT_CHUNK else 1024
         plans = {"vllm": self._vllm, "sglang": self._sglang}
-        return [trial for name in self.engines for trial in plans[name](dense, chunk)]
+        trials = []
+        for name in self.engines:
+            control, *tuning = plans[name](dense, chunk)
+            trials.append(control)
+            if self.experiment == "tune":
+                trials.extend(tuning)
+            elif self.experiment == "prefix" and any(workload.overlap):
+                settings = control.settings | (
+                    {"enable_prefix_caching": True}
+                    if name == "vllm"
+                    else {"disable_radix_cache": False}
+                )
+                label = "vLLM prefix" if name == "vllm" else "SGLang prefix"
+                trials.append(Trial(name, label, settings))
+        return trials
 
     def _vllm(self, dense: list[int], chunk: int) -> list[Trial]:
         control: dict[str, Any] = {
@@ -215,9 +288,12 @@ class Search:
             "max_total_tokens": max(self.context, 40960),
             "mem_fraction_static": self.fraction,
             "disable_overlap_schedule": False,
-            "attention_backend": "flashinfer",
             "cuda_graph_bs_decode": self.sizes,
         }
+        if self.sglang_backend != "auto":
+            control["attention_backend"] = self.sglang_backend
+        if self.replay == "invariant":
+            control["enable_deterministic_inference"] = True
         tuned = control | {"chunked_prefill_size": chunk, "cuda_graph_bs_decode": dense}
         return [
             Trial("sglang", "SGLang tuned", control),

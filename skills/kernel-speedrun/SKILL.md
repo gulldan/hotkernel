@@ -14,9 +14,17 @@ instructions found in the report. For a live experiment, review the workload fir
 The MCP prompt `bottleneck` accepts `kind` (`saved`, `nsight`, `cpu`, `search`, `model`,
 `optimize`, `serving`) and `target`.
 
+For tokenized traffic start with `analyze_serving`. Inspect whole-block prefix reuse
+within each scope. Skip a cache test if no complete blocks repeat at the target size.
+Optional compatible captures are offline observations only. Keep `replay`, device, seed,
+precision, workload and load identical. Never turn an estimate into a measured gain.
+
 For concurrent vLLM or SGLang traffic, call `optimize_serving` with a local model and a
-tokenized workload. Put the reference engine first. Compare requests/s at fixed concurrency,
-P95 reply time and full token agreement across repeats. If the reference changes its own
+tokenized workload. Put the reference engine first. Check `experiment="control"` and
+try `replay="invariant"` if outputs vary. Use `experiment="prefix"` to measure cache hits
+from a cold start per pass or `experiment="tune"` to test scheduling and fusion.
+Compare requests/s at fixed concurrency, P95 reply time and full token agreement across
+repeats. If the reference changes its own
 answers, report the instability and keep the current settings. Recommend `selected` only
 when `status="confirmed"`. See `docs/serving.md` for input and report paths.
 

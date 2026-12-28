@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -11,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from hotkernel.results import INPUT_ERRORS, read_json
 from hotkernel.runtime import process
 from hotkernel.serving.measurement import measure, verdict
+from hotkernel.serving.prefix import prefix_budget
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -24,11 +27,27 @@ _WORKER = Path(__file__).resolve().parents[1] / "workers" / "serving.py"
 _FAILURES = {
     "illegal memory access": "CUDA reported an illegal memory access",
     "out of memory": "Insufficient memory",
+    "less than desired gpu memory utilization": "Insufficient free GPU memory at startup",
     "modulenotfounderror": "An engine dependency is missing",
+    "does not support triton attention": "Model does not support Triton attention",
+    "cannot verify a clean prefix cache": "Could not verify a prefix cache reset",
+    "engine did not apply requested prefix": "Engine changed the prefix cache policy",
     "unexpected keyword argument": "The engine rejected an option",
     "timeouterror": "A request timed out",
     "unexpected finish reason": "Generation stopped unexpectedly",
 }
+
+
+_ALIGNMENT = re.compile(
+    r"Chunked prefill is aligned to ([0-9]{1,9}) tokens, "
+    r"but each rank's chunked prefill size is ([0-9]{1,9});"
+)
+
+
+class _ChunkLimitError(ValueError):
+    def __init__(self, minimum: int) -> None:
+        self.minimum = minimum
+        super().__init__(f"SGLang requires a prefill chunk of at least {minimum} tokens.")
 
 
 def _failure(engine: str, result: Result, log: Path) -> str:
@@ -62,6 +81,10 @@ class Runner:
             "model": str(self.model),
             "workload": str(self.directory / "workload.json"),
             "engine": trial.engine,
+            "name": trial.name,
+            "replay": self.search.replay,
+            "seed": self.search.seed,
+            "workload_sha256": self.workload.digest,
             "settings": trial.settings,
             "concurrency": self.search.concurrency,
             "repeats": self.search.repeats,
@@ -73,6 +96,8 @@ class Runner:
         request.write_text(json.dumps(plan), encoding="utf-8")
         env = {
             **os.environ,
+            "PYTHONHASHSEED": str(self.search.seed),
+            "VLLM_BATCH_INVARIANT": "1" if self.search.replay == "invariant" else "0",
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
             "VLLM_NO_USAGE_STATS": "1",
@@ -89,10 +114,23 @@ class Runner:
         log = self.directory / f"{prefix}.log"
         log.write_text(result["stdout"] + "\n" + result["stderr"], encoding="utf-8")
         if result["returncode"]:
+            if trial.engine == "sglang" and "chunked_prefill_size" in trial.settings:
+                match = _ALIGNMENT.search(result["stdout"] + result["stderr"])
+                if match and int(match[2]) == trial.settings["chunked_prefill_size"]:
+                    raise _ChunkLimitError(int(match[1]))
             raise ValueError(_failure(trial.engine, result, log))
         raw = read_json(output)
-        if raw["engine"] != trial.engine or not all(
-            isinstance(raw.get(k), str) and raw[k].strip() for k in ("gpu", "version", "torch")
+        expected = {
+            k: plan[k] for k in ("model", "concurrency", "workload_sha256", "replay", "seed")
+        }
+        expected.update(precision="BF16", order="alternating")
+        if (
+            raw["engine"] != trial.engine
+            or raw.get("name") != trial.name
+            or raw.get("protocol") != expected
+            or not all(
+                isinstance(raw.get(k), str) and raw[k].strip() for k in ("gpu", "version", "torch")
+            )
         ):
             msg = "Missing or mismatched worker metadata."
             raise ValueError(msg)
@@ -110,14 +148,29 @@ class Runner:
         row = asdict(trial)
         try:
             raw = self._worker(trial, index)
-            stats, responses = measure(raw, self.workload, self.search, self.reference)
+            stats, responses = measure(
+                raw,
+                self.workload,
+                self.reference,
+                repeats=self.search.repeats,
+                concurrency=self.search.concurrency,
+            )
             row.update(stats, version=raw["version"], torch=raw["torch"])
+            if "runtime" in raw:
+                row["runtime"] = raw["runtime"]
             if baseline is None:
                 self.gpu = raw["gpu"]
                 self.reference = responses
                 row.update(status="baseline", speedup=1.0, reason="Reference configuration")
             else:
                 verdict(row, baseline, self.search.min_speedup)
+        except _ChunkLimitError as exc:
+            return {
+                **asdict(trial),
+                "status": "failed",
+                "reason": str(exc),
+                "prefill_minimum": exc.minimum,
+            }
         except INPUT_ERRORS as exc:
             return {**asdict(trial), "status": "failed", "reason": str(exc)}
         return row
@@ -126,7 +179,13 @@ class Runner:
         baseline = trials[0]
         try:
             raw = self._worker(config, len(trials))
-            stats, _ = measure(raw, self.workload, self.search, self.reference)
+            stats, _ = measure(
+                raw,
+                self.workload,
+                self.reference,
+                repeats=self.search.repeats,
+                concurrency=self.search.concurrency,
+            )
         except INPUT_ERRORS as exc:
             stats = {"error": str(exc)}
         baseline["recheck"] = stats
@@ -134,26 +193,46 @@ class Runner:
             if row["status"] == "confirmed":
                 verdict(row, baseline, self.search.min_speedup)
 
-    def run(self) -> Result:
-        """Evaluate a finite set of engine controls and shape-aware alternatives."""
-        trials = []
-        (self.directory / "workload.json").write_bytes(self.workload.raw)
-        configs = self.search.trials(self.workload)
-        for i, config in enumerate(configs):
+    def _trials(self, configs: list[Trial]) -> list[Result]:
+        pending = deque(configs)
+        adjusted = False
+        trials: list[Result] = []
+        while pending:
+            config = pending.popleft()
+            i = len(trials)
             if self.progress is not None:
-                self.progress(f"Testing {config.name} ({i + 1}/{len(configs)})")
-            row = self.trial(config, i, trials[0] if i else None)
+                self.progress(f"Testing {config.name} ({i + 1}/{i + 1 + len(pending)})")
+            row = self.trial(config, i, trials[0] if trials else None)
             trials.append(row)
             if self.progress is not None:
                 rate = row.get("metrics", {}).get("requests_per_second")
                 outcome = f"{rate:.2f} requests/s" if rate is not None else "failed"
                 self.progress(f"{config.name}  {outcome}")
-            if i == 0 and row["status"] == "failed":
-                return {"error": "Baseline failed. " + row["reason"], "trials": trials}
+            if not i and row["status"] == "failed":
+                break
+            minimum = row.get("prefill_minimum")
+            if (
+                minimum is not None
+                and not adjusted
+                and config.settings["chunked_prefill_size"] < minimum <= self.search.context
+            ):
+                adjusted = True
+                pending.appendleft(config)
+                pending = deque(t.align_prefill(minimum) for t in pending)
+        return trials
+
+    def run(self) -> Result:
+        """Evaluate a finite set of engine controls and shape-aware alternatives."""
+        (self.directory / "workload.json").write_bytes(self.workload.raw)
+        configs = self.search.trials(self.workload)
+        trials = self._trials(configs)
+        if trials[0]["status"] == "failed":
+            return {"error": "Baseline failed. " + trials[0]["reason"], "trials": trials}
         if any(row["status"] == "confirmed" for row in trials):
+            reference = configs[0]
             if self.progress is not None:
-                self.progress(f"Rechecking {configs[0].name} after search")
-            self._recheck(configs[0], trials)
+                self.progress(f"Rechecking {reference.name} after search")
+            self._recheck(reference, trials)
         passed = [r for r in trials if r["status"] == "confirmed"]
         best = max(passed, key=lambda row: row["speedup"], default=None)
         return {
@@ -161,11 +240,22 @@ class Runner:
             "status": "confirmed" if best is not None else "keep_baseline",
             "selected": best["name"] if best is not None else None,
             "model": str(self.model),
+            "precision": "BF16",
+            "order": "alternating",
+            "experiment": self.search.experiment,
+            "replay": self.search.replay,
+            "seed": self.search.seed,
             "gpu": self.gpu,
             "concurrency": self.search.concurrency,
             "requests": len(self.workload.limits),
             "repeats": self.search.repeats,
             "min_speedup": self.search.min_speedup,
             "workload_sha256": self.workload.digest,
+            "prefix": prefix_budget(
+                self.workload,
+                reported=tuple(
+                    b for t in trials if (b := t.get("runtime", {}).get("block_size")) is not None
+                ),
+            ),
             "trials": trials,
         }

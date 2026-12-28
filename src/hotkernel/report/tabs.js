@@ -2,6 +2,18 @@ const kinds = __HOTKERNEL_KINDS__;
 const titles = runs.map((r, i) => {
   switch (kinds[i]) {
     case "serving":
+      if (r.experiment === "analysis") {
+        if (!r.trials.length) return "Prefix estimate";
+        if (r.trials.length === 1 && r.gpu.length <= 22) return r.gpu;
+        if (r.replay === "invariant") return "Batch invariance";
+        if (r.replay === "fixed") return "Fixed groups";
+        if (r.replay === "continuous") return "Continuous";
+        return "Trace comparison";
+      }
+      if (r.experiment === "prefix") return "Prefix test · " + r.requests;
+      if (r.experiment === "control") return "Repeatability · " + r.trials[0].engine;
+      if (r.replay === "invariant")
+        return (r.trials[0].engine === "sglang" ? "SGLang" : "vLLM") + " tuning";
       return "LLM serving";
     case "optimization":
       if (typeof r.workload === "string" && r.workload) return r.workload;
@@ -52,7 +64,7 @@ function show(index) {
       : kinds[index] === "benchmark"
         ? r.device
         : kinds[index] === "serving"
-          ? r.gpu
+          ? r.gpu || "Offline analysis"
           : r.device?.name || r.cpu?.model || (r.core != null ? "CPU " + r.core : "");
   byId("active-title").textContent = uniqueTitles[index];
   document.title = uniqueTitles[index] + " | HotKernel";
@@ -98,9 +110,11 @@ if (runs.length > 1) {
   document.body.classList.add("multi");
   uniqueTitles.forEach((title, index) => {
     const group = (i) =>
-      ["model", "optimization", "serving", "nsight", "benchmark"].includes(kinds[i])
-        ? "GPU"
-        : "CPU";
+      kinds[i] === "serving"
+        ? "LLM"
+        : ["model", "optimization", "nsight", "benchmark"].includes(kinds[i])
+          ? "GPU"
+          : "CPU";
     if (index === 0 || group(index) !== group(index - 1)) {
       const label = document.createElement("div");
       label.textContent = group(index) + " measurements";

@@ -1,5 +1,13 @@
 # Can a different serving configuration handle more requests?
 
+1. Run `analyze_serving` on the exact input tokens. This costs no GPU time.
+2. Check whether the reference repeats its own answers. If it varies, try batch
+   invariance on the same model and compare both engines under that policy.
+3. Use a cache trial for shared input or a tuning trial for scheduling and decode.
+   Check the complete response, including time after the first token.
+4. Keep the reference unless the improvement survives a second baseline run.
+   Score correctness on a separate task with known answers before deployment.
+
 `optimize_serving` compares local vLLM and SGLang configurations on one GPU.
 The first engine's tuned configuration sets the baseline. HotKernel varies CUDA
 graph sizes, scheduling and the number of prompt tokens processed per batch.
@@ -32,6 +40,41 @@ within `max_model_len` (default 4,096). Include at least one warmup request.
 For a 120-request test at concurrency 16, put all 120 in `queries` and use separate
 warmups. The two-query illustration only supports concurrency 1 or 2.
 
+## Estimate cache reuse offline
+
+`analyze_serving` accepts the same workload without `warm`. It also accepts repeated
+prompts with different IDs. Set an optional string `scope` on each request to mark
+isolation boundaries such as tenants or adapters. Omission places requests in the
+same group. Never merge tenants to improve a hit rate. Replay one scope at a time
+on a live engine, including warmup.
+
+```sh
+hotkernel --offline analyze-serving /data/requests.json \
+  --block-sizes 16 32 64 832 --summary --html results/prefix.html
+```
+
+The report shows the largest possible saving in prompt tokens during **one cold
+pass**. It always includes the token-level ceiling and any block sizes reported by
+the engines. The block selector changes the estimate only. For example, if the
+longest shared start is 49 tokens, a 64-token cache cannot reuse a block.
+
+HotKernel sorts token sequences within each scope and counts the common starting
+tokens in adjacent pairs. A shared start present in five prompts appears in four
+adjacent pairs. With a block size of `B`, a match of length `n` contributes
+`B * floor(n / B)` reusable tokens. Later matching text after a difference adds
+nothing. The result is independent of arrival order. This assumes unlimited cache
+space and sequential availability. Concurrency, eviction, partial blocks, model
+state alignment and reprocessing the final token can reduce actual reuse. Generated
+tokens, warmup and previous passes are outside this estimate.
+
+If a shared system prompt or tool schema is part of the workload, keep its
+serialization stable. Move volatile fields later only if the prompt still has the
+same meaning. Treat a template change as a separate workload and rescore quality.
+See the [KV Handbook](https://kvhandbook.tech/llms.txt) and its
+[measurements](https://kvhandbook.tech/en/reference/benchmarks.md) for examples
+of cache alignment, long-context reuse, FP8 cache trade-offs and stream pauses.
+A warm, identical prompt is a different workload from mixed traffic.
+
 ## Run on the GPU host
 
 Use a local checkpoint, a GPU with BF16 support and an environment for each engine.
@@ -47,11 +90,13 @@ hotkernel --offline optimize-serving /models/LFM2.5-350M /data/requests.json \
 ```
 
 For MCP guidance, request `bottleneck(kind="serving", target="/data/requests.json")`.
-The agent can then run the same experiment and render the saved result offline.
+The agent can inspect the workload, then run the same experiment and render the result offline.
 
 ```python
+analyze_serving(workload="/data/requests.json", block_sizes=[16, 32, 64])
 optimize_serving(model="/models/LFM2.5-350M", workload="/data/requests.json",
-                 engines=["vllm", "sglang"], concurrency=16, repeats=2,
+                 engines=["vllm", "sglang"], concurrency=16, repeats=3,
+                 experiment="control", replay="invariant", seed=42,
                  save="results/agent.json")
 report_results(results=["results/agent.json"], output="results/agent.html")
 ```
@@ -68,6 +113,108 @@ By default, vLLM reserves 1,024 MiB for its key/value cache. Change this with
 `memory_fraction` defaults to 0.23 for SGLang and vLLM automatic sizing. A fixed
 cache takes precedence in vLLM. Neither setting caps total process memory.
 SGLang uses at least 40,960 token slots. Check free GPU memory before running.
+
+## Choose an experiment and a replay policy
+
+| `experiment` | What changes |
+| --- | --- |
+| `control` | Only the tuned reference of each requested engine runs. Start here to check repeatability. |
+| `prefix` | Compare each reference with prefix caching enabled. Skip the cache variant if no prompts share a start. |
+| `tune` (default) | Test queue scheduling, CUDA graphs, prefill chunk sizes and layer fusion. Prefix reuse is off. |
+
+For an isolated cache comparison, run one engine at a time. The first trial is
+always the reference for all ratios. Cache trials require a successful reset after
+warmup before **each** timed pass, an enabled cache and positive measured hits
+every pass. A high hit rate alone cannot qualify a candidate.
+
+| `replay` | How requests enter the engine |
+| --- | --- |
+| `continuous` (default) | Start another request as soon as one completes, up to the concurrency limit. |
+| `fixed` | Wait for a whole group to finish before starting the next. This fixes group membership, not internal scheduling. |
+| `invariant` | Refill continuously with the engine's batch-independent inference option requested. |
+
+Always compare like policies. The first pass uses file order, the second reverses
+it, then the order alternates. The seed defaults to 42. Greedy sampling, fixed
+groups and a seed alone cannot guarantee identical results. The invariant mode
+requests [vLLM batch invariance](https://docs.vllm.ai/en/stable/features/batch_invariance/)
+or [SGLang deterministic inference](https://docs.sglang.io/docs/advanced_features/deterministic_inference).
+Support depends on the engine release, hardware, model and attention backend.
+Leave `sglang_backend="auto"` or specify a known compatible implementation such
+as `flashinfer`. Unsupported options can fail or conflict with caching. Inspect
+each trial's runtime settings and measured repeatability.
+
+Some SGLang schedulers require a larger prefill chunk for a particular backend and
+model. If the engine reports an alignment error matching the requested chunk,
+HotKernel retains the failure and adapts the remaining SGLang trials once. It uses
+the reported minimum only when it fits the configured context. The prefill chunk
+limits work per scheduling step. The cache block determines reusable prompt
+boundaries. They can differ by orders of magnitude.
+
+## Read measurements from other systems
+
+`analyze_serving` reads up to 32 local JSON captures on any host with HotKernel.
+This path needs no accelerator, model, tokenizer, engine package or network access.
+Use `NN-engine.json` from a private evidence directory or export the same format
+from another text generation runtime. A minimal single-query capture looks like this
+for a workload with `eos=7`, request ID `a`, a multi-token prompt and `limit=2`.
+
+```json
+{
+  "name": "CPU reference", "engine": "my-runtime", "version": "1.2", "gpu": "Arm CPU",
+  "protocol": {
+    "workload_sha256": "<sha256 of the original workload file bytes>",
+    "model": "model@revision", "precision": "FP32", "seed": 42,
+    "concurrency": 1, "order": "alternating", "replay": "continuous"
+  },
+  "runtime": {"block_size": 16, "cache_enabled": false},
+  "runs": [
+    {"wall": 0.030, "samples": [
+      {"id": "a", "ids": [14, 7], "first": 10, "elapsed": 29, "gaps_ms": [18], "cached_tokens": 0}
+    ]},
+    {"wall": 0.032, "samples": [
+      {"id": "a", "ids": [14, 7], "first": 11, "elapsed": 31, "gaps_ms": [19], "cached_tokens": 0}
+    ]}
+  ]
+}
+```
+
+```sh
+hotkernel --offline analyze-serving /data/requests.json \
+  --captures /data/reference.json /data/candidate.json \
+  --summary --save results/comparison.json --html results/comparison.html
+```
+
+* To spot differences hidden by the overall score, add a public `category` label
+  to each query **before capturing**. Pass `by_category=True` to `analyze_serving`
+  or `--by-category` on the CLI. This explicitly includes those labels in the report.
+  Use up to 32 groups. The chart counts prompts matching every pass when the
+  reference is stable. With a variable reference it counts individual matching
+  responses instead. Neither measure scores correctness.
+* Use a distinct `name` for each configuration. The `gpu` field is the device label
+  including on CPU. Keep the device, protocol fields and number of passes (at least
+  two) identical. Freeze the checkpoint revision, tokenizer, stopping rules and
+  decoding settings. HotKernel checks declared metadata and cannot verify external
+  instrumentation. Only the first capture serves as reference. Imports always
+  return `status="observed"` and no deployment selection.
+* Measure `wall` in **seconds** from the first submission to the final completion.
+  Record `first` and `elapsed` in **milliseconds** from each submission. Include
+  queue time. Record each query once per pass. Completion order can differ. Keep
+  all output token IDs including EOS, or generate exactly `limit` tokens.
+* `runtime`, `cached_tokens` and `gaps_ms` are optional. Use null for missing values.
+  Record one gap per token after the first, including the terminal token. A stream
+  that groups tokens hides their arrival times. Incomplete coverage leaves the
+  pooled gap p99 unknown. Missing cache counters likewise give an unknown hit rate.
+* Rates divide completed requests or non-EOS output tokens by total wall seconds.
+  Percentiles use inclusive linear interpolation on pooled observations. The time
+  share before the first token divides the sum of first-token times by the sum of
+  request durations. Overlapping requests count separately. This share measures
+  user wait time, not GPU utilization.
+* Compare `quality.output_sha256` across independent runs with the same workload.
+  Each pass hashes the map of request IDs to output token IDs using SHA-256 over
+  ASCII JSON with sorted keys, escaped non-ASCII characters and compact separators.
+  Completion order and elapsed time do not enter the hash. Hashes help compare
+  results without moving raw tokens. They do not provide confidentiality.
+  Keep reports and traces private.
 
 ## Decide whether to switch
 

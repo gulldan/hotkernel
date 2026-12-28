@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import statistics
 from typing import TYPE_CHECKING, Any
@@ -9,7 +11,9 @@ from typing import TYPE_CHECKING, Any
 from hotkernel.results import nonnegative
 
 if TYPE_CHECKING:
-    from hotkernel.serving.plan import Search, Workload
+    from collections.abc import Collection
+
+    from hotkernel.serving.plan import Workload
 
 Result = dict[str, Any]
 Tokens = dict[str, list[int]]
@@ -38,6 +42,22 @@ def _check_response(row: Result, limit: int, eos: int, wall: float) -> None:
         raise ValueError(msg)
 
 
+def _check_stream(row: Result, length: int) -> None:
+    cached = row.get("cached_tokens")
+    if cached is not None and (type(cached) is not int or not 0 <= cached <= length):
+        msg = "Cached tokens must be an integer within the prompt length or null."
+        raise ValueError(msg)
+    gaps = row.get("gaps_ms")
+    if gaps is not None and (
+        not isinstance(gaps, list)
+        or len(gaps) != len(row["ids"]) - 1
+        or not all(map(nonnegative, gaps))
+        or math.fsum(gaps) > row["elapsed"] - row["first"] + 1e-6
+    ):
+        msg = "Expected one measured gap per subsequent token, or null for chunked streams."
+        raise ValueError(msg)
+
+
 def _check_run(run: Result, workload: Workload, concurrency: int) -> Tokens:
     wall, samples = run["wall"], run["samples"]
     if not _positive(wall) or not isinstance(samples, list) or len(samples) != len(workload.limits):
@@ -50,6 +70,7 @@ def _check_run(run: Result, workload: Workload, concurrency: int) -> Tokens:
             msg = "Unknown or duplicate response ID."
             raise ValueError(msg)
         _check_response(row, workload.limits[rid], workload.eos, wall)
+        _check_stream(row, workload.lengths[rid])
         answers[rid] = row["ids"]
     if math.fsum(s["elapsed"] for s in samples) > wall * _MS * concurrency + 1e-6:
         msg = "Response times exceed the available worker time."
@@ -63,12 +84,34 @@ def _p95(values: list[float]) -> float:
     return statistics.quantiles(values, n=20, method="inclusive")[-1]
 
 
-def _metrics(runs: list[Result], eos: int) -> Result:
+def _stream_metrics(rows: list[Result], workload: Workload) -> Result:
+    total = sum(workload.lengths[row["id"]] for row in rows)
+    cached = [row["cached_tokens"] for row in rows if row.get("cached_tokens") is not None]
+    gaps = [gap for row in rows for gap in row.get("gaps_ms") or ()]
+    intervals = sum(len(row["ids"]) - 1 for row in rows)
+    # An aggregate millisecond average cannot recover the tail of coalesced chunks.
+    p99 = None
+    if len(gaps) == intervals and intervals:
+        p99 = (
+            statistics.quantiles(gaps, n=100, method="inclusive")[-1] if len(gaps) > 1 else gaps[0]
+        )
+    return {
+        "input_tokens": total,
+        "cached_tokens": sum(cached) if len(cached) == len(rows) else None,
+        "first_share": math.fsum(row["first"] for row in rows)
+        / math.fsum(row["elapsed"] for row in rows),
+        "gap_p99_ms": p99,
+        "intervals": intervals,
+        "measured_gaps": len(gaps),
+    }
+
+
+def _metrics(runs: list[Result], workload: Workload) -> Result:
     rows = [s for r in runs for s in r["samples"]]
     wall = math.fsum(r["wall"] for r in runs)
     first = [r["first"] for r in rows]
     times = [r["elapsed"] for r in rows]
-    stops = sum(r["ids"][-1] == eos for r in rows)
+    stops = sum(r["ids"][-1] == workload.eos for r in rows)
     useful = sum(len(r["ids"]) for r in rows) - stops
     return {
         "requests_per_second": len(rows) / wall,
@@ -81,37 +124,55 @@ def _metrics(runs: list[Result], eos: int) -> Result:
         "limit_hits": len(rows) - stops,
         "total": len(rows),
         "wall_s": wall,
+        **_stream_metrics(rows, workload),
+    }
+
+
+def _fingerprint(responses: Tokens) -> str:
+    canonical = json.dumps(responses, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def agreement(ids: Collection[str], responses: list[Tokens], reference: list[Tokens]) -> Result:
+    """Compare corresponding passes and count prompts stable within a configuration."""
+    matches = sum(
+        trial[k] == baseline[k]
+        for trial, baseline in zip(responses, reference, strict=True)
+        for k in ids
+    )
+    repeatable = sum(all(r[k] == responses[0][k] for r in responses[1:]) for k in ids)
+    stable = [k for k in ids if all(r[k] == reference[0][k] for r in reference[1:])]
+    unchanged = sum(all(r[k] == reference[0][k] for r in responses) for k in stable)
+    return {
+        "matches": matches,
+        "total": len(ids) * len(responses),
+        "repeatable": repeatable,
+        "stable_matches": unchanged,
+        "stable_prompts": len(stable),
+        "prompts": len(ids),
     }
 
 
 def measure(
-    raw: Result, workload: Workload, search: Search, reference: list[Tokens] | None
+    raw: Result,
+    workload: Workload,
+    reference: list[Tokens] | None,
+    *,
+    repeats: int,
+    concurrency: int,
 ) -> tuple[Result, list[Tokens]]:
     """Match by request ID within each round, independent of the completion order."""
     runs = raw["runs"]
-    if not isinstance(runs, list) or len(runs) != search.repeats:
+    if not isinstance(runs, list) or len(runs) != repeats:
         msg = "Worker did not complete every repeat."
         raise ValueError(msg)
-    responses = [_check_run(r, workload, search.concurrency) for r in runs]
-    matches = sum(
-        trial[k] == baseline[k]
-        for trial, baseline in zip(responses, reference or responses, strict=True)
-        for k in workload.limits
-    )
-    repeatable = sum(all(r[k] == responses[0][k] for r in responses[1:]) for k in workload.limits)
-    target = reference or responses
-    stable = [k for k in workload.limits if all(r[k] == target[0][k] for r in target[1:])]
-    unchanged = sum(all(r[k] == target[0][k] for r in responses) for k in stable)
+    responses = [_check_run(r, workload, concurrency) for r in runs]
     return {
-        "metrics": _metrics(runs, workload.eos),
-        "rounds": [_metrics([r], workload.eos) for r in runs],
+        "metrics": _metrics(runs, workload),
+        "rounds": [_metrics([r], workload) for r in runs],
         "quality": {
-            "matches": matches,
-            "total": len(workload.limits) * len(runs),
-            "repeatable": repeatable,
-            "stable_matches": unchanged,
-            "stable_prompts": len(stable),
-            "prompts": len(workload.limits),
+            **agreement(workload.limits, responses, reference or responses),
+            "output_sha256": [_fingerprint(r) for r in responses],
         },
     }, responses
 
@@ -151,6 +212,13 @@ def verdict(candidate: Result, baseline: Result, minimum: float) -> None:
         gate.append(f"Below {minimum:g}\N{MULTIPLICATION SIGN} in at least one pass")
     if metrics["p95_ms"] > base["p95_ms"]:
         gate.append("P95 latency increased")
+    settings = candidate["settings"]
+    if (settings.get("enable_prefix_caching") or settings.get("disable_radix_cache") is False) and (
+        candidate.get("runtime", {}).get("cache_enabled") is not True
+        or candidate.get("runtime", {}).get("reset_per_pass") is not True
+        or not all(r.get("cached_tokens") for r in candidate["rounds"])
+    ):
+        gate.append("Cold-start prefix hits were not verified in every pass")
     if not gate and "recheck" in baseline:
         issue = _recheck(candidate, baseline["recheck"], minimum)
         if issue is not None:

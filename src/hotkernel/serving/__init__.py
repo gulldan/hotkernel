@@ -10,8 +10,10 @@ from typing import TYPE_CHECKING, Any
 
 from hotkernel.results import INPUT_ERRORS, read_json
 from hotkernel.runtime import process
+from hotkernel.serving.analysis import analyze
 from hotkernel.serving.plan import ENGINES, Search, read_workload
 from hotkernel.serving.runner import Runner
+from hotkernel.serving.summary import diagnosis, serving_summary
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -19,52 +21,41 @@ if TYPE_CHECKING:
 Result = dict[str, Any]
 
 
-def serving_summary(result: Result) -> str:
-    """Render a recommendation from checked metrics, ignoring saved display text."""
-    selected = result["selected"]
-    headline = f"Use {selected}" if selected else f"Keep {result['trials'][0]['name']}"
-    lines = [
-        headline,
-        (
-            f"{result['requests']} requests \N{MULTIPLICATION SIGN} {result['repeats']} passes · "
-            f"Up to {result['concurrency']} in flight · BF16 · {result['gpu']}"
-        ),
-    ]
-    for row in result["trials"]:
-        if row["status"] == "failed":
-            lines.append(f"{row['name']}  failed  {row['reason']}")
-            continue
-        m = row["metrics"]
-        q = row["quality"]
-        agreement = f"{q['matches']}/{q['total']} exact  " if row["status"] != "baseline" else ""
-        lines.append(
-            f"{row['name']}  {row['status']}  {m['requests_per_second']:.2f} requests/s  "
-            f"{m['tokens_per_second']:.1f} tokens/s  {row['speedup']:.3f}\N{MULTIPLICATION SIGN}\n"
-            f"  p95 {m['p95_ms']:.1f} ms  {agreement}"
-            f"{q['repeatable']}/{q['prompts']} repeatable  "
-            f"{m['limit_hits']}/{m['total']} at token limit"
-        )
-        if row["status"] != "baseline" and 0 < q.get("stable_prompts", 0) < q["prompts"]:
-            lines.append(
-                f"  {q['stable_matches']}/{q['stable_prompts']} stable prompts matched every pass"
-            )
-        if row["status"] == "rejected":
-            lines.append(row["reason"])
-    control = result["trials"][0]
-    if control["quality"]["repeatable"] < result["requests"]:
-        lines.append("Baseline outputs varied. Check task accuracy before switching.")
-    if "recheck" in control:
-        replay = control["recheck"]
-        if "error" in replay:
-            lines.append(f"Baseline recheck failed. {replay['error']}")
-        else:
-            m = replay["metrics"]
-            lines.append(
-                f"Baseline recheck  {m['requests_per_second']:.2f} requests/s  "
-                f"p95 {m['p95_ms']:.1f} ms"
-            )
-    lines.append("Exact matches cover generated tokens up to the limit. No deployment changes.")
-    return "\n".join(lines)
+def _finish(result: Result, output: Path | None) -> Result:
+    if "error" in result:
+        return result
+    result["diagnosis"] = diagnosis(result)
+    result["summary"] = serving_summary(result)
+    if output is not None:
+        with output.open("x", encoding="utf-8") as f:
+            json.dump(result, f, allow_nan=False, indent=2)
+            f.write("\n")
+    return result
+
+
+def analyze_serving(
+    workload: str,
+    *,
+    captures: list[str] | None = None,
+    block_sizes: list[int] | None = None,
+    by_category: bool = False,
+    save: str | None = None,
+) -> Result:
+    """Estimate prefix reuse or compare saved token-level traces from any backend offline.
+
+    Use tokenized JSON with eos and queries (id, prompt, limit, optional scope).
+    Each scope is isolated. Supply optional block_sizes in tokens. Estimates exclude
+    warmup and other passes. Optional captures are paths to compatible local traces
+    with protocol, engine, version, gpu, name and repeated runs. Only compare like
+    workloads and conditions. Set by_category to include public query category labels
+    and group agreement counts. Never launches an engine or approves deployment.
+    """
+    try:
+        workload_data = read_workload(workload, 2**31 - 1, 1, offline=True)
+        result = analyze(workload_data, captures, block_sizes, by_category=by_category)
+        return _finish(result, _target(save))
+    except INPUT_ERRORS as exc:
+        return {"error": f"Serving analysis failed. {exc}"}
 
 
 def _target(save: str | None) -> Path | None:
@@ -83,6 +74,10 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     workload: str,
     *,
     engines: list[str] | None = None,
+    experiment: str = "tune",
+    replay: str = "continuous",
+    seed: int = 42,
+    sglang_backend: str = "auto",
     concurrency: int = 16,
     repeats: int = 2,
     max_model_len: int = 4096,
@@ -102,8 +97,12 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     vLLM uses a fixed KV cache in MiB. Use kv_cache_mib=null for automatic sizing
     with memory_fraction. The fraction is not a hard cap on process memory.
     Try scheduling, chunking, fusion and CUDA Graph settings at fixed concurrency.
-    Each trial runs greedy BF16 with alternate order, a timeout in seconds and no shared
-    prefix cache. Require stable reference outputs, identical full responses, min_speedup
+    Use experiment=control to check repeatability, prefix for off vs reset-per-pass
+    cache, or tune for scheduling trials. Replay continuous refills slots, fixed waits
+    for whole waves, invariant requests batch-independent engine kernels. All use
+    greedy BF16 and alternate order. Use sglang_backend=auto or a compatible backend.
+    Verify actual repeatability regardless of mode.
+    Require stable reference outputs, identical full responses, min_speedup
     in requests/s on every pass and no P95 regression. Recheck the baseline after a
     provisional win. Use only status=confirmed.
     Save compact local JSON for report_results. A fresh optional evidence_dir retains
@@ -119,6 +118,10 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
             min_speedup,
             timeout,
             kv_cache_mib,
+            experiment,
+            replay,
+            seed,
+            sglang_backend,
         )
         path = Path(model).expanduser().resolve(strict=True)
         if not path.is_dir() or not (path / "config.json").is_file():
@@ -137,14 +140,6 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
             process.gpu_lock(),
         ):
             result = Runner(path, data, search, Path(directory), progress).run()
-        if "error" in result:
-            return result
-        result["summary"] = serving_summary(result)
-        if output is not None:
-            with output.open("x", encoding="utf-8") as f:
-                json.dump(result, f, allow_nan=False, indent=2)
-                f.write("\n")
+        return _finish(result, output)
     except INPUT_ERRORS as exc:
         return {"error": f"Serving search failed. {exc}"}
-    else:
-        return result

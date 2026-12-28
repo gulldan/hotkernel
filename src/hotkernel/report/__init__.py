@@ -260,7 +260,7 @@ def report_results(  # noqa: PLR0913 -- keyword arguments are exposed as individ
 ) -> Result:
     """Turn saved results into an offline interactive HTML report without running workloads.
 
-    Supply CPU, model, optimize_model, optimize_serving, CUDA Graph or profile JSON,
+    Use CPU, model, optimize_model, analyze_serving, optimize_serving, CUDA Graph or profile JSON,
     Nsight CSV or SQLite exports,
     or native reports via local nsys/ncu, in tab order. Use device and time bounds
     only for Systems SQLite or .nsys-rep files. Times start at the device's first

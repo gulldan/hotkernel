@@ -1,0 +1,313 @@
+"""Exercise the offline contract independently of the two bundled GPU engines."""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import sys
+from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
+
+import anyio
+import pytest
+from mcp import types
+
+from hotkernel import cli, server
+from hotkernel.explain import explain_result
+from hotkernel.runtime import process
+from hotkernel.serving import analyze_serving
+from hotkernel.serving.prefix import overlaps
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+Record = dict[str, Any]
+
+
+def _write(path: Path, data: Record) -> str:
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
+@pytest.fixture
+def workload(tmp_path: Path) -> Path:
+    """Two token sequences diverge and later meet again."""
+    file = tmp_path / "workload.json"
+    _write(
+        file,
+        {
+            "eos": 7,
+            "queries": [
+                {"id": "private-A", "prompt": [1, 2, 3, 4, 5], "limit": 2},
+                {"id": "private-B", "prompt": [1, 2, 3, 6, 5], "limit": 2},
+            ],
+        },
+    )
+    return file
+
+
+def _capture(workload: Path, name: str) -> Record:
+    return {
+        "name": name,
+        "engine": "cpu-backend",
+        "version": "3.1",
+        "gpu": "ARM CPU",
+        "runtime": {"block_size": 3, "cache_enabled": True, "private": "omit"},
+        "protocol": {
+            "model": "local@rev",
+            "precision": "int4",
+            "order": "recorded",
+            "replay": "fifo",
+            "seed": 1,
+            "concurrency": 2,
+            "workload_sha256": hashlib.sha256(workload.read_bytes()).hexdigest(),
+        },
+        "runs": [
+            {
+                "wall": 0.1,
+                "samples": [
+                    {
+                        "id": "private-A",
+                        "ids": [1, 7],
+                        "first": 10,
+                        "elapsed": 50,
+                        "gaps_ms": [40],
+                        "cached_tokens": 0,
+                    },
+                    {
+                        "id": "private-B",
+                        "ids": [2, 3],
+                        "first": 20,
+                        "elapsed": 100,
+                        "gaps_ms": [80],
+                        "cached_tokens": 3,
+                    },
+                ],
+            }
+            for _ in range(2)
+        ],
+    }
+
+
+def test_matches_distinct_prefix_counts_in_every_order() -> None:
+    rows = [
+        {"prompt": [1, 2, 3, 4]},
+        {"prompt": [1, 2]},
+        {"prompt": [1, 2, 3, 4]},
+        {"prompt": [1, 2, 3, 4], "scope": "B"},
+        {"prompt": [1, 2, 9, 4]},
+    ]
+    for order in itertools.permutations(rows):
+        lengths = overlaps(list(order))
+        for block in range(1, 6):
+            keys = [
+                (q.get("scope", ""), tuple(q["prompt"][:i]))
+                for q in order
+                for i in range(block, len(q["prompt"]) + 1, block)
+            ]
+            assert sum(n // block for n in lengths) == len(keys) - len(set(keys))
+
+
+def test_preflight_is_private_and_never_launches_engine(
+    workload: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(process, "run", worker)
+    data = json.loads(workload.read_bytes())
+    data["queries"].append(data["queries"][0] | {"id": "private-C", "scope": "secret"})
+    data["queries"].append(data["queries"][0] | {"id": "private-D"})
+    data["warm"] = [data["queries"][0]]
+    _write(workload, data)
+    args = {"workload": str(workload), "block_sizes": [4, 3, 4, 6]}
+    response = anyio.run(server._mcp_server(offline=True).call_tool, "analyze_serving", args)
+    assert isinstance(response, types.CallToolResult)
+    assert not response.is_error
+    result = response.structured_content
+    assert result is not None
+    assert result["selected"] is None
+    assert result["trials"] == []
+    assert result["prefix"] == {
+        "input_tokens": 20,
+        "max_shared_tokens": 5,
+        "scopes": 2,
+        "blocks": [
+            {"size": 1, "tokens": 8},
+            {"size": 3, "tokens": 6},
+            {"size": 4, "tokens": 4},
+            {"size": 6, "tokens": 0},
+        ],
+    }
+    assert result["diagnosis"]["prompt_reuse_upper_bound"] == 0.4
+    assert "private" not in json.dumps(result)
+    assert "secret" not in json.dumps(result)
+    worker.assert_not_called()
+
+
+@pytest.mark.parametrize("sizes", [[], [True], [1.2], [0], [-1], list(range(1, 34))])
+def test_bad_granularity(workload: Path, sizes: list[int]) -> None:
+    assert "error" in analyze_serving(str(workload), block_sizes=sizes)
+
+
+def test_empty_cache_opportunity(workload: Path) -> None:
+    data = json.loads(workload.read_bytes())
+    data["queries"][1]["scope"] = "another"
+    result = analyze_serving(_write(workload, data))
+    assert not result["prefix"]["max_shared_tokens"]
+    assert "Skip" in result["diagnosis"]["next_step"]
+
+
+def test_portable_cli_trace_comparison(
+    workload: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    a = _capture(workload, "control")
+    b = _capture(workload, "other")
+    b["runs"][0]["samples"].reverse()
+    for run in b["runs"]:
+        sample = next(q for q in run["samples"] if q["id"] == "private-A")
+        sample["ids"] = [3, 7]
+    b["runs"][1]["samples"][1].update(gaps_ms=None, cached_tokens=None)
+    inputs = [_write(tmp_path / (d["name"] + ".json"), d) for d in (a, b)]
+    html = tmp_path / "report.html"
+    file = tmp_path / "result.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hotkernel",
+            "--offline",
+            "analyze-serving",
+            str(workload),
+            "--captures",
+            *inputs,
+            "--summary",
+            "--save",
+            str(file),
+            "--html",
+            str(html),
+        ],
+    )
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 0
+    assert "Offline trace comparison" in capsys.readouterr().out
+    assert "private-A" not in html.read_text(encoding="utf-8")
+    result = json.loads(file.read_bytes())
+    assert result["status"] == "observed"
+    assert result["selected"] is None
+    assert {"size": 3, "tokens": 3} in result["prefix"]["blocks"]
+    first, second = result["trials"]
+    assert "private" not in first["runtime"]
+    assert first["metrics"]["tokens_per_second"] == 30
+    assert first["metrics"]["gap_p99_ms"] == 80
+    assert first["metrics"]["cached_tokens"] == 6
+    assert first["metrics"]["first_share"] == 0.2
+    assert second["metrics"]["gap_p99_ms"] is None
+    assert second["metrics"]["cached_tokens"] is None
+    assert second["quality"]["repeatable"] == 2
+    assert second["quality"]["stable_matches"] == 1
+    assert second["quality"]["matches"] == 2
+    assert second["status"] == "observed"
+    reference = first["quality"]["output_sha256"]
+    alternate = second["quality"]["output_sha256"]
+    assert len(set(reference)) == len(set(alternate)) == 1
+    assert reference != alternate
+    assert reference[0] == hashlib.sha256(b'{"private-A":[1,7],"private-B":[2,3]}').hexdigest()
+    recovered = explain_result(_write(file, result | {"summary": "unsafe", "diagnosis": {}}))
+    assert recovered == result
+    for key, value in (
+        ("cached_tokens", 0),
+        ("first_share", 0.5),
+        ("wall_s", 10),
+        ("tokens_per_second", 1),
+    ):
+        before = first["metrics"][key]
+        first["metrics"][key] = value
+        assert "error" in explain_result(_write(file, result))
+        first["metrics"][key] = before
+    alternate[0] = reference[0]
+    assert "error" in explain_result(_write(file, result))
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("seed", 2),
+        ("concurrency", 1),
+        ("model", "different"),
+        ("order", "shuffle"),
+        ("precision", "fp16"),
+        ("temperature", 1.0),
+        ("replay", "closed"),
+        ("workload_sha256", "0" * 64),
+    ],
+)
+def test_mismatched_protocol(workload: Path, tmp_path: Path, key: str, value: object) -> None:
+    a = _capture(workload, "control")
+    b = _capture(workload, "candidate")
+    b["protocol"][key] = value
+    paths = [_write(tmp_path / (d["name"] + ".json"), d) for d in (a, b)]
+    assert "error" in analyze_serving(str(workload), captures=paths)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"cached_tokens": True},
+        {"cached_tokens": 6},
+        {"gaps_ms": [41]},
+        {"gaps_ms": []},
+        {"gaps_ms": [-1]},
+        {"ids": [2]},
+        {"id": "private-B"},
+    ],
+)
+def test_invalid_trace_fields(workload: Path, tmp_path: Path, change: Record) -> None:
+    raw = _capture(workload, "control")
+    raw["runs"][0]["samples"][0].update(change)
+    assert "error" in analyze_serving(str(workload), captures=[_write(tmp_path / "raw.json", raw)])
+
+
+def test_capture_set_rejects_drift(workload: Path, tmp_path: Path) -> None:
+    a = _capture(workload, "control")
+    first = _write(tmp_path / "a.json", a)
+    b = _capture(workload, "candidate")
+    for change in (
+        {"gpu": "other"},
+        {"runs": b["runs"] * 2},
+        {"name": "control"},
+        {"runtime": {"block_size": 0}},
+    ):
+        second = _write(tmp_path / "b.json", b | change)
+        assert "error" in analyze_serving(str(workload), captures=[first, second])
+    workload.write_bytes(workload.read_bytes() + b"\n")
+    assert "error" in analyze_serving(str(workload), captures=[first])
+
+
+def test_category_breakdown_requires_opt_in(workload: Path, tmp_path: Path) -> None:
+    raw = _capture(workload, "base")
+    file = _write(tmp_path / "raw.json", raw)
+    assert "error" in analyze_serving(str(workload), captures=[file], by_category=True)
+    inputs = json.loads(workload.read_bytes())
+    for q, label in zip(inputs["queries"], ["code", "private-name"], strict=True):
+        q["category"] = label
+    _write(workload, inputs)
+    a = _capture(workload, "base")
+    b = _capture(workload, "alternative")
+    b["runs"][1]["samples"][0]["ids"] = [4, 7]
+    traces = [_write(tmp_path / (r["name"] + ".json"), r) for r in (a, b)]
+    assert "private-name" not in json.dumps(analyze_serving(str(workload), captures=traces))
+    assert "error" in analyze_serving(str(workload), by_category=True)
+    result = analyze_serving(str(workload), captures=traces, by_category=True)
+    code, other = result["trials"][1]["categories"]
+    assert code["matches"] == 1
+    assert code["stable_matches"] == 0
+    assert other["label"] == "private-name"
+    assert other["stable_matches"] == 1
+    assert "private-A" not in json.dumps(result)
+    assert explain_result(_write(tmp_path / "check.json", result)) == result
+    code["matches"] = 0
+    assert "error" in explain_result(_write(tmp_path / "check.json", result))

@@ -1,14 +1,19 @@
-.srv-meta span:first-child::after {
-  content: " · ";
+.srv-meta span:not(:last-child)::after {
+  content: "\00a0·\00a0";
 }
 .srv-passes {
   container-type: inline-size;
 }
-@container (max-width: 660px) {
+.srv-meta span {
+  display: inline-block;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+@container (max-width: 780px) {
   .srv-meta span {
     display: block;
   }
-  .srv-meta span:first-child::after {
+  .srv-meta span:not(:last-child)::after {
     content: none;
   }
 }
@@ -146,6 +151,9 @@
     grid-column: 2 / -1;
     grid-row: 3;
   }
+  .srv-stable::before {
+    content: "Stable ";
+  }
   .srv-matches::after {
     content: " exact";
   }
@@ -200,5 +208,95 @@
   .srv-breakdown td:last-child,
   .srv-breakdown th:last-child {
     padding-right: 0;
+  }
+}
+
+.srv-split {
+  border-top: 1px solid var(--rule);
+  margin-top: 0.5rem;
+  padding-top: 1rem;
+}
+.srv-split .track {
+  margin: 6px 0;
+  height: 9px;
+  background: var(--blue);
+}
+.srv-split .srv-budget {
+  font-size: 0.84rem;
+}
+.srv-split .srv-budget:last-child span:last-child {
+  color: var(--blue);
+}
+.srv-passes label {
+  display: block;
+  font-size: 0.85rem;
+  margin-bottom: 6px;
+  color: var(--muted);
+}
+.srv-groups-chart {
+  display: grid;
+  margin-top: 12px;
+  grid-template-columns: minmax(78px, 0.24fr) 1fr auto;
+  align-items: center;
+  gap: 9px 14px;
+  font-size: 0.86rem;
+  overflow-wrap: anywhere;
+}
+.srv-groups-chart .track {
+  grid-column: 2;
+  height: 10px;
+}
+.srv-groups-chart span:nth-child(3n) {
+  text-align: right;
+  white-space: nowrap;
+}
+.srv-groups select {
+  max-width: calc(100% - 4px);
+}
+.srv-passes select,
+.srv-groups .section-head select,
+.srv-prefix select {
+  color-scheme: dark;
+  margin-left: 4px;
+  padding: 4px 8px;
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+}
+.srv-prefix label,
+.srv-budget,
+.srv-method {
+  font-size: 0.9rem;
+}
+.srv-prefix .track {
+  margin-top: 8px;
+  height: 12px;
+}
+.srv-budget {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  justify-content: space-between;
+  color: var(--muted);
+}
+.srv-budget strong {
+  color: var(--ink);
+}
+.srv-method code {
+  overflow-wrap: anywhere;
+}
+.srv-method p {
+  margin: 10px 0 0;
+  color: var(--muted);
+}
+@container (max-width: 740px) {
+  .serving .switch:has(:nth-child(6)) {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .serving .switch:has(:nth-child(6)) button {
+    padding: 2px 3px;
+    min-height: 32px;
   }
 }

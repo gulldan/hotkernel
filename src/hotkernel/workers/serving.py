@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import itertools
 import json
 import os
+import platform
 import sys
 from collections.abc import Callable, Coroutine, Iterator
+from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
@@ -27,19 +30,43 @@ def _validate_stop(ids: list[int], reason: str, limit: int, eos: int) -> None:
     raise ValueError(msg)
 
 
-def _sample(q: Record, ids: list[int], start: float, first: float | None, end: float) -> Record:
-    if first is None:
-        msg = "No streamed tokens"
-        raise ValueError(msg)
-    return {
-        "id": q["id"],
-        "ids": ids,
-        "first": (first - start) * 1000,
-        "elapsed": (end - start) * 1000,
-    }
+@dataclass
+class _Stream:
+    """Collect arrival gaps only when the engine streams one token at a time."""
+
+    first: float | None = None
+    last: float | None = None
+    count: int = 0
+    gaps: list[float] = field(default_factory=list)
+
+    def mark(self, length: int) -> None:
+        if length <= self.count:
+            return
+        now = perf_counter()
+        if self.last is None:
+            self.first = now
+        else:
+            self.gaps.append((now - self.last) * 1000)
+        self.last = now
+        self.count = length
+
+    def result(
+        self, q: Record, ids: list[int], start: float, end: float, cached: int | None
+    ) -> Record:
+        if self.first is None or self.count != len(ids):
+            msg = "Missing streamed tokens"
+            raise ValueError(msg)
+        return {
+            "id": q["id"],
+            "ids": ids,
+            "first": (self.first - start) * 1000,
+            "elapsed": (end - start) * 1000,
+            "cached_tokens": cached,
+            "gaps_ms": self.gaps if len(self.gaps) == len(ids) - 1 else None,
+        }
 
 
-def _vllm(model: str, eos: int, settings: Record) -> tuple[Any, Query]:
+def _vllm(model: str, eos: int, settings: Record, seed: int = 42) -> tuple[Any, Query]:
     from vllm import SamplingParams  # noqa: PLC0415
     from vllm.engine.arg_utils import AsyncEngineArgs  # noqa: PLC0415
     from vllm.v1.engine.async_llm import AsyncLLM  # noqa: PLC0415
@@ -49,7 +76,7 @@ def _vllm(model: str, eos: int, settings: Record) -> tuple[Any, Query]:
         tokenizer=model,
         dtype="bfloat16",
         skip_tokenizer_init=True,
-        seed=42,
+        seed=seed,
         generation_config="vllm",
         disable_log_stats=True,
         trust_remote_code=False,
@@ -61,16 +88,18 @@ def _vllm(model: str, eos: int, settings: Record) -> tuple[Any, Query]:
         start = perf_counter()
         params = SamplingParams(
             temperature=0,
+            seed=seed,
             max_tokens=q["limit"],
             stop_token_ids=[eos],
             ignore_eos=False,
             detokenize=False,
             repetition_penalty=1.0,
         )
-        first = final = None
+        timings = _Stream()
+        final = None
         async for chunk in runtime.generate({"prompt_token_ids": q["prompt"]}, params, rid):
-            if first is None and chunk.outputs and chunk.outputs[0].token_ids:
-                first = perf_counter()
+            if chunk.outputs:
+                timings.mark(len(chunk.outputs[0].token_ids))
             final = chunk
         end = perf_counter()
         if (
@@ -85,19 +114,19 @@ def _vllm(model: str, eos: int, settings: Record) -> tuple[Any, Query]:
         item = final.outputs[0]
         ids = list(item.token_ids)
         _validate_stop(ids, item.finish_reason, q["limit"], eos)
-        return _sample(q, ids, start, first, end)
+        return timings.result(q, ids, start, end, getattr(final, "num_cached_tokens", None))
 
     return runtime, query
 
 
-def _sglang(model: str, eos: int, settings: Record) -> tuple[Any, Query]:
+def _sglang(model: str, eos: int, settings: Record, seed: int = 42) -> tuple[Any, Query]:
     import sglang  # noqa: PLC0415
 
     runtime = sglang.Engine(
         model_path=model,
         dtype="bfloat16",
         skip_tokenizer_init=True,
-        random_seed=42,
+        random_seed=seed,
         trust_remote_code=False,
         log_level="warning",
         **settings,
@@ -119,14 +148,13 @@ def _sglang(model: str, eos: int, settings: Record) -> tuple[Any, Query]:
             rid=rid,
             stream=True,
         )
-        first = None
+        timings = _Stream()
         ids: list[int] = []
         info: Record = {}
         async for chunk in stream:
             tokens = chunk["output_ids"]
-            if first is None and tokens:
-                first = perf_counter()
             info = chunk["meta_info"]
+            timings.mark(info["completion_tokens"])
             # SGLang supports both cumulative chunks and incremental token deltas.
             if len(tokens) == info["completion_tokens"]:
                 ids = list(tokens)
@@ -141,12 +169,32 @@ def _sglang(model: str, eos: int, settings: Record) -> tuple[Any, Query]:
             msg = "Missing or mismatched SGLang response"
             raise ValueError(msg)
         _validate_stop(ids, info["finish_reason"]["type"], q["limit"], eos)
-        return _sample(q, ids, start, first, end)
+        return timings.result(q, ids, start, end, info.get("cached_tokens"))
 
     return runtime, query
 
 
-async def _replay(plan: Record, data: Record, query: Query) -> list[Record]:
+async def _clear(runtime: Any, engine: str, flush_timeout: int) -> None:  # noqa: ANN401
+    if engine == "vllm":
+        cleared = await runtime.reset_prefix_cache()
+    else:
+        response = await runtime.tokenizer_manager.flush_cache(timeout_s=flush_timeout)
+        cleared = getattr(response, "success", response)
+    if cleared is not True:
+        msg = "Cannot verify a clean prefix cache"
+        raise RuntimeError(msg)
+
+
+def _prefix(plan: Record) -> bool:
+    settings = plan.get("settings", {})
+    return bool(
+        settings.get("enable_prefix_caching") or settings.get("disable_radix_cache") is False
+    )
+
+
+async def _replay(
+    plan: Record, data: Record, query: Query, runtime: object | None = None
+) -> list[Record]:
     warm, queries = data["warm"], data["queries"]
     concurrency = plan["concurrency"]
     serial = itertools.count()
@@ -165,19 +213,55 @@ async def _replay(plan: Record, data: Record, query: Query) -> list[Record]:
     runs: list[Record] = []
     for repeat in range(plan["repeats"]):
         await asyncio.gather(*(one(warm[i % len(warm)]) for i in range(concurrency)))
+        if _prefix(plan):
+            await _clear(runtime, plan["engine"], plan["timeout_s"])
         pending = iter(queries if repeat % 2 == 0 else queries[::-1])
         samples: list[Record] = []
 
         start = perf_counter()
-        async with asyncio.TaskGroup() as group:
-            for _ in range(concurrency):
-                group.create_task(worker(pending, samples))
+        if plan.get("replay") == "fixed":
+            while wave := list(itertools.islice(pending, concurrency)):
+                async with asyncio.TaskGroup() as group:
+                    tasks = [group.create_task(one(q)) for q in wave]
+                samples.extend(task.result() for task in tasks)
+        else:
+            async with asyncio.TaskGroup() as group:
+                for _ in range(concurrency):
+                    group.create_task(worker(pending, samples))
         runs.append({"wall": perf_counter() - start, "samples": samples})
     return runs
 
 
+def _runtime(plan: Record, runtime: Any) -> Record:  # noqa: ANN401 -- engine-specific API
+    if plan["engine"] == "vllm":
+        config = runtime.vllm_config.cache_config
+        block = getattr(config, "block_size", None)
+        enabled = getattr(config, "enable_prefix_caching", None)
+    else:
+        config = runtime.server_args
+        block = getattr(config, "page_size", None)
+        disabled = getattr(config, "disable_radix_cache", None)
+        enabled = None if disabled is None else not disabled
+    if isinstance(enabled, bool) and enabled != _prefix(plan):
+        msg = "Engine did not apply requested prefix cache policy"
+        raise RuntimeError(msg)
+    return {
+        "attention_backend": getattr(config, "attention_backend", None),
+        "block_size": block if type(block) is int and block > 0 else None,
+        "cache_enabled": enabled if isinstance(enabled, bool) else None,
+        "reset_per_pass": _prefix(plan),
+        "python": platform.python_version(),
+        "platform": platform.system(),
+        "machine": platform.machine(),
+    }
+
+
 def _run(plan: Record) -> Record:
-    data = json.loads(Path(plan["workload"]).read_bytes())
+    raw = Path(plan["workload"]).read_bytes()
+    if "workload_sha256" in plan and hashlib.sha256(raw).hexdigest() != plan["workload_sha256"]:
+        msg = "Workload changed after validation"
+        raise ValueError(msg)
+    data = json.loads(raw)
     prompts = [*data["warm"], *data["queries"]]
     if (
         not data["warm"]
@@ -189,16 +273,27 @@ def _run(plan: Record) -> Record:
         raise ValueError(msg)
     engine = plan["engine"]
     factory = {"vllm": _vllm, "sglang": _sglang}[engine]
-    runtime, query = factory(plan["model"], data["eos"], plan["settings"])
+    runtime, query = factory(plan["model"], data["eos"], plan["settings"], plan.get("seed", 42))
     try:
         import torch  # noqa: PLC0415
 
-        replay = _replay(plan, data, query)
+        replay = _replay(plan, data, query, runtime)
         runs = (
             runtime.loop.run_until_complete(replay) if engine == "sglang" else asyncio.run(replay)
         )
         return {
             "engine": engine,
+            "name": plan["name"],
+            "protocol": {
+                "workload_sha256": plan["workload_sha256"],
+                "model": plan["model"],
+                "concurrency": plan["concurrency"],
+                "replay": plan["replay"],
+                "seed": plan["seed"],
+                "precision": "BF16",
+                "order": "alternating",
+            },
+            "runtime": _runtime(plan, runtime),
             "version": version(engine),
             "torch": str(torch.__version__),
             "gpu": torch.cuda.get_device_name(0),
