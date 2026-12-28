@@ -8,7 +8,7 @@ import statistics
 from typing import Any
 
 from hotkernel.results import nonnegative
-from hotkernel.serving.measurement import verdict
+from hotkernel.serving.measurement import valid_projections, verdict
 from hotkernel.serving.plan import EXPERIMENTS
 
 Record = dict[str, Any]
@@ -136,8 +136,11 @@ def _measurements(trial: Record, data: Record) -> bool:
 
 def _trial(trial: Record, data: Record) -> bool:
     observed = data.get("experiment") == "analysis"
+    runtime = trial.get("runtime", {})
     if not (
-        isinstance(trial["engine"], str)
+        isinstance(runtime, dict)
+        and ("projections" not in runtime or valid_projections(runtime["projections"]))
+        and isinstance(trial["engine"], str)
         and trial["engine"]
         and (observed or trial["engine"] in {"vllm", "sglang"})
         and isinstance(trial["name"], str)

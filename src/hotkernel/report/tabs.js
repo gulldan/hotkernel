@@ -7,14 +7,14 @@ const titles = runs.map((r, i) => {
     case "serving":
       if (r.experiment === "analysis") {
         if (!r.trials.length) return "Prefix estimate";
-        if (r.trials.length === 1 && r.gpu.length <= 22) return r.gpu;
         if (r.replay === "invariant") return "Batch invariance";
         if (r.replay === "fixed") return "Fixed groups";
         if (r.replay === "continuous") return "Continuous";
         return "Trace comparison";
       }
       if (r.experiment === "prefix") return "Prefix test · " + r.requests;
-      if (r.experiment === "control") return "Repeatability · " + r.trials[0].engine;
+      if (r.experiment === "control")
+        return "Repeatability · " + (r.trials[0].engine === "sglang" ? "SGLang" : "vLLM");
       if (r.replay === "invariant")
         return (r.trials[0].engine === "sglang" ? "SGLang" : "vLLM") + " tuning";
       return "LLM serving";

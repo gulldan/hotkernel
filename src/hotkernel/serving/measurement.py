@@ -216,51 +216,68 @@ def measure(
     return stats, responses
 
 
-def _faster(candidate: Result, baseline: Result, minimum: float) -> bool:
-    return all(
-        after["requests_per_second"] >= minimum * before["requests_per_second"]
-        for after, before in zip(candidate["rounds"], baseline["rounds"], strict=True)
-    )
+def valid_projections(counts: object) -> bool:
+    """Require a positive number of executed shapes within the eligible layer count."""
+    if not isinstance(counts, dict):
+        return False
+    layers, shapes = counts.get("eligible_layers"), counts.get("launched_shapes")
+    return type(layers) is int and type(shapes) is int and 0 < shapes <= layers
 
 
-def _recheck(candidate: Result, replay: Result, minimum: float) -> str | None:
+def below_target_passes(candidate: Result, baseline: Result, minimum: float) -> list[int]:
+    """Return one-based indices for the paired passes that miss the throughput target."""
+    pairs = zip(candidate["rounds"], baseline["rounds"], strict=True)
+    return [
+        index
+        for index, (after, before) in enumerate(pairs, 1)
+        if after["requests_per_second"] < minimum * before["requests_per_second"]
+    ]
+
+
+def _recheck(candidate: Result, replay: Result, minimum: float) -> dict[str, str]:
     if "error" in replay:
-        return "Baseline recheck failed"
+        return {"recheck_failed": "Baseline recheck failed"}
     q = replay["quality"]
     if q["matches"] != q["total"] or q["repeatable"] != q["prompts"]:
-        return "Baseline outputs changed on recheck"
-    if not _faster(candidate, replay, minimum):
-        return "Below target against the repeated baseline"
+        return {"recheck_changed": "Baseline outputs changed on recheck"}
+    if below_target_passes(candidate, replay, minimum):
+        return {"recheck_throughput": "Below target against the repeated baseline"}
     if candidate["metrics"]["p95_ms"] > replay["metrics"]["p95_ms"]:
-        return "P95 latency exceeded the repeated baseline"
-    return None
+        return {"recheck_latency": "P95 latency exceeded the repeated baseline"}
+    return {}
 
 
-def verdict(candidate: Result, baseline: Result, minimum: float) -> None:
-    """Check that throughput gains meet response and tail-latency requirements."""
-    base, metrics = baseline["metrics"], candidate["metrics"]
-    candidate["speedup"] = metrics["requests_per_second"] / base["requests_per_second"]
-    gate = []
+def failed_checks(candidate: Result, baseline: Result, minimum: float) -> dict[str, str]:
+    """Use the same criteria and failure codes for ranking, summaries and reports."""
+    checks = {}
     observed = baseline["quality"]
     quality = candidate["quality"]
     if observed["repeatable"] != observed["prompts"]:
-        gate.append("Baseline outputs varied between runs")
+        checks["unstable_baseline"] = "Baseline outputs varied between runs"
     if quality["matches"] != quality["total"]:
-        gate.append(f"{quality['total'] - quality['matches']} responses differed")
-    if not _faster(candidate, baseline, minimum):
-        gate.append(f"Below {minimum:g}\N{MULTIPLICATION SIGN} in at least one pass")
-    if metrics["p95_ms"] > base["p95_ms"]:
-        gate.append("P95 latency increased")
+        checks["outputs"] = f"{quality['total'] - quality['matches']} responses differed"
+    if below_target_passes(candidate, baseline, minimum):
+        checks["throughput"] = f"Below {minimum:g}\N{MULTIPLICATION SIGN} in at least one pass"
+    if candidate["metrics"]["p95_ms"] > baseline["metrics"]["p95_ms"]:
+        checks["latency"] = "P95 latency increased"
     settings = candidate["settings"]
     if (settings.get("enable_prefix_caching") or settings.get("disable_radix_cache") is False) and (
         candidate.get("runtime", {}).get("cache_enabled") is not True
         or candidate.get("runtime", {}).get("reset_per_pass") is not True
         or not all(r.get("cached_tokens") for r in candidate["rounds"])
     ):
-        gate.append("Cold-start prefix hits were not verified in every pass")
-    if not gate and "recheck" in baseline:
-        issue = _recheck(candidate, baseline["recheck"], minimum)
-        if issue is not None:
-            gate.append(issue)
-    candidate["status"] = "rejected" if gate else "confirmed"
-    candidate["reason"] = ". ".join(gate) if gate else "Exact responses and faster in every pass"
+        checks["cache_hits"] = "Cold-start prefix hits were not verified in every pass"
+    if not checks and "recheck" in baseline:
+        return _recheck(candidate, baseline["recheck"], minimum)
+    return checks
+
+
+def verdict(candidate: Result, baseline: Result, minimum: float) -> None:
+    """Check that throughput gains meet response and tail-latency requirements."""
+    base, metrics = baseline["metrics"], candidate["metrics"]
+    candidate["speedup"] = metrics["requests_per_second"] / base["requests_per_second"]
+    checks = failed_checks(candidate, baseline, minimum)
+    candidate["status"] = "rejected" if checks else "confirmed"
+    candidate["reason"] = (
+        ". ".join(checks.values()) if checks else "Exact responses and faster in every pass"
+    )

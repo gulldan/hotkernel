@@ -111,6 +111,15 @@ def test_mcp_replay_and_private_evidence(options: Record, worker: Mock, tmp_path
     assert data["kind"] == "serving"
     assert data["status"] == "confirmed"
     assert data["selected"] == "SGLang chunk 512"
+    facts = data["diagnosis"]
+    assert facts["action"] == "validate_candidate"
+    assert facts["model_label"] == "local model"
+    assert facts["comparison"]["name"] == data["selected"]
+    assert facts["comparison"]["failed_checks"] == []
+    assert facts["rejected_fastest"]["name"] == facts["fastest"] == data["trials"][2]["name"]
+    assert facts["rejected_fastest"]["failed_checks"] == ["outputs"]
+    assert facts["task_accuracy"] == "not_measured"
+    assert "Faster but rejected" in data["summary"]
     assert data["trials"][5]["speedup"] == 2.5
     assert data["trials"][0]["metrics"]["tokens_per_second"] == 3
     assert data["trials"][0]["metrics"]["limit_hits"] == 2
@@ -173,6 +182,24 @@ def test_cli_summary_and_html(
     assert html.is_file()
 
 
+def _check_decision(data: Record, case: str, expected: str) -> None:
+    facts = data["diagnosis"]
+    if expected == "failed":
+        assert facts["action"] == "inspect_failures"
+        assert "comparison" not in facts
+    elif case == "varies":
+        assert facts["action"] == "repeat_baseline"
+        assert facts["baseline_variable_prompts"] == 1
+        assert "unstable_baseline" in facts["comparison"]["failed_checks"]
+    else:
+        assert facts["action"] == "keep_baseline"
+        comparison = facts["comparison"]
+        assert ("throughput" if case == "one_slow_pass" else "latency") in comparison[
+            "failed_checks"
+        ]
+        assert comparison["below_target_passes"] == ([2] if case == "one_slow_pass" else [])
+
+
 @pytest.mark.parametrize("case", ["varies", "tail", "one_slow_pass", "crash", "different_gpu"])
 def test_retain_reference(options: Record, worker: Mock, case: str) -> None:
     def changed(cmd: list[str], *, timeout: int, env: Record) -> Record:
@@ -201,6 +228,7 @@ def test_retain_reference(options: Record, worker: Mock, case: str) -> None:
     assert "private error" not in json.dumps(data)
     expected = "failed" if case in ("crash", "different_gpu") else "rejected"
     assert {row["status"] for row in data["trials"][1:]} == {expected}
+    _check_decision(data, case, expected)
     if case == "crash":
         assert "Insufficient memory" in data["summary"]
     if case == "varies":
@@ -291,6 +319,17 @@ def test_final_reference_check(options: Record, worker: Mock, failure: str) -> N
     assert result["status"] == "keep_baseline"
     assert result["selected"] is None
     assert "recheck" in result["trials"][0]
+    facts = result["diagnosis"]
+    assert facts["action"] == "keep_baseline"
+    expected = {
+        "drift": "recheck_throughput",
+        "quality": "recheck_changed",
+        "timeout": "recheck_failed",
+    }
+    assert facts["comparison"]["failed_checks"] == [expected[failure]]
+    if failure == "drift":
+        assert facts["comparison"]["below_target_passes"] == []
+        assert facts["comparison"]["below_recheck_passes"] == [1]
 
 
 def test_engine_settings_and_workload_shape(options: Record, worker: Mock) -> None:
@@ -554,6 +593,7 @@ def test_serving_tasks_are_opt_in_and_independent_of_order(options: Record, work
         assert b["output_tokens"] == 4
         assert b["p95_ms"] == 200
     assert "Review" in result["summary"]
+    assert result["diagnosis"]["slowest_task"] == {"label": "Review", "p95_ms": 200}
     path.write_text(json.dumps(result), encoding="utf-8")
     assert explain_result(str(path)) == result
 

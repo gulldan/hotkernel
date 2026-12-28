@@ -9,6 +9,7 @@ function showServing(run) {
     return node;
   }
 
+  const facts = run.diagnosis;
   const engines = { vllm: "vLLM", sglang: "SGLang" };
   const baseline = run.trials[0];
   const winner = run.trials.find((t) => t.name === run.selected);
@@ -28,10 +29,10 @@ function showServing(run) {
         ? "<0.01%"
         : fmt(fraction * 100, fraction === 0 ? 0 : 2) + "%";
   const budget = run.prefix;
-  function prefixChart() {
-    const section = add(root, "section", "", "srv-prefix");
+  function prefixChart(parent = root) {
+    const section = add(parent, "section", "", "srv-prefix");
     const head = add(section, "div", "", "section-head");
-    add(head, "h2", "How many input tokens could be reused?");
+    add(head, "h2", "Reusable input tokens");
     const label = add(head, "label", "Block size ");
     const select = add(label, "select");
     for (const b of budget.blocks)
@@ -73,22 +74,24 @@ function showServing(run) {
     const section = add(root, "section", "", "srv-groups");
     const head = add(section, "div", "", "section-head");
     add(head, "h2", "By task");
-    const choices = run.trials.filter((t) => t.categories);
-    const measured = run.context && "p95_ms" in baseline.categories[0];
+    const choices = complete;
+    const measured = !!run.context;
     const form = add(head, "div", "", "srv-pickers");
     function picker(label, items) {
       if (items.length < 2) return null;
       const control = add(form, "select");
       control.setAttribute("aria-label", label);
       for (const item of items) add(control, "option", item);
-      control.addEventListener("change", update);
       return control;
     }
     const config = picker(
       "Task configuration",
       choices.map((t) => t.name),
     );
-    if (!measured && config) config.selectedIndex = 1;
+    if (config) {
+      config.selectedIndex = complete.indexOf(focus);
+      config.onchange = () => inspect(config.selectedIndex);
+    }
     const options = [
       ["Response p95", "p95_ms", time, "Time to finish 95% of responses, including queueing."],
       [
@@ -119,44 +122,56 @@ function showServing(run) {
         null,
         "Responses that started with the end token.",
       ]);
-    if (choices.length > 1) options.push(["Agreement", "matches", null, ""]);
+    if (config) options.push(["Exact matches", "matches", null, ""]);
     const select =
       measured &&
       picker(
         "Task metric",
         options.map(([label]) => label),
       );
+    if (select) {
+      if (!facts.baseline_repeatable)
+        select.selectedIndex = options.findIndex(([, key]) => key === "repeatable");
+      select.onchange = update;
+    }
     const context = add(section, "p");
     context.setAttribute("aria-live", "polite");
+    const keyLabel = add(section, "div", "", "srv-task-key");
     const chart = add(section, "dl", "", "srv-groups-chart");
     function tokens(n) {
       return fmt(n, Number.isInteger(n) ? 0 : 1) + "\u00a0tokens";
     }
     function update() {
-      const trial = choices[config?.selectedIndex ?? (measured ? 0 : choices.length - 1)];
-      const stable = baseline.quality.repeatable === run.requests;
+      const trial = choices[config?.selectedIndex ?? 0];
+      if (select && config) {
+        const matches = select.lastElementChild;
+        matches.disabled = trial === baseline;
+        if (matches.disabled && matches.selected) select.selectedIndex = 0;
+      }
       const fallback = trial === baseline ? "repeatable" : "matches";
-      let [, key, format, note] = select
+      const [, key, format, explanation] = select
         ? options[select.selectedIndex]
         : options.find((o) => o[1] === fallback);
-      let denominator = key === "repeatable" ? "prompts" : "total";
+      let note = explanation;
+      const denominator = key === "repeatable" ? "prompts" : "total";
       if (key === "matches") {
-        if (stable) {
-          key = "stable_matches";
-          denominator = "prompts";
-        }
-        note =
-          (stable ? "Prompts matching in every pass" : "Exact outputs across all passes") +
-          " vs. " +
-          baseline.name +
-          ".";
+        note = "Responses identical to " + baseline.name + " for the same prompt and pass.";
       }
       const value = (g) => (format ? g[key] : g[key] / g[denominator]);
       const descending = format || key === "limit_hits" || key === "empty_outputs";
       const groups = [...trial.categories].sort(
         (a, b) => (value(b) - value(a)) * (descending ? 1 : -1),
       );
-      const maximum = format ? value(groups[0]) || 1 : 1;
+      const paired = trial !== baseline && key !== "matches";
+      const maximum = format
+        ? Math.max(...groups.map(value), ...(paired ? baseline.categories.map(value) : [])) || 1
+        : 1;
+      const text = (g) => (format ? format(g[key]) : ratio(g[key], g[denominator]));
+      keyLabel.replaceChildren();
+      if (paired) {
+        add(keyLabel, "span", baseline.name, "srv-ref-label");
+        add(keyLabel, "span", trial.name, "srv-focus-label");
+      }
       const equal = groups.every((g) => g.prompts === groups[0].prompts);
       const size = (g) => count(g.prompts) + (g.prompts === 1 ? " prompt" : " prompts");
       context.textContent = format && equal ? note + " " + size(groups[0]) + " per task." : note;
@@ -168,10 +183,25 @@ function showServing(run) {
         const track = add(row, "div", "", "track");
         track.setAttribute("aria-hidden", "true");
         add(track, "i").style.width = (100 * value(g)) / maximum + "%";
-        add(row, "span", format ? format(g[key]) : ratio(g[key], g[denominator]));
+        if (paired) {
+          const original = baseline.categories.find((item) => item.label === g.label);
+          const tick = add(track, "b");
+          tick.style.left = (100 * value(original)) / maximum + "%";
+          const pair = add(row, "div", "", "srv-task-pair");
+          add(pair, "span", text(original));
+          add(pair, "span", text(g));
+          pair.setAttribute(
+            "aria-label",
+            baseline.name + " " + text(original) + ", " + trial.name + " " + text(g),
+          );
+        } else add(row, "span", text(g));
       }
     }
     update();
+    return (i) => {
+      if (config) config.selectedIndex = i;
+      update();
+    };
   }
 
   function lengths(parent) {
@@ -203,8 +233,11 @@ function showServing(run) {
       const order =
         run.order === "alternating"
           ? "Forward and reverse order alternated."
-          : "Order: " + run.order + ".";
-      add(panel, "p", `${modes.get(run.replay) ?? run.replay} ${order} Seed ${run.seed}.`);
+          : "Request order was " + (run.order ?? "unspecified") + ".";
+      if (run.replay) {
+        const seed = run.seed == null ? "" : " Seed " + run.seed + ".";
+        add(panel, "p", `${modes.get(run.replay) ?? run.replay} ${order}${seed}`);
+      }
       add(
         panel,
         "p",
@@ -218,8 +251,14 @@ function showServing(run) {
       add(
         panel,
         "p",
-        "The time split adds up request durations, including overlapping requests. It shows where users waited.",
+        "The time split measures average user wait, including overlapping requests. Use a GPU profile to identify the underlying kernel.",
       );
+      if (baseline.metrics.gap_p99_ms === null && baseline.metrics.intervals > 0)
+        add(
+          panel,
+          "p",
+          "Some tokens arrived in groups. A complete p99 gap between individual tokens is unavailable.",
+        );
       if (run.experiment === "prefix")
         add(
           panel,
@@ -239,6 +278,7 @@ function showServing(run) {
         "p",
         "Only identical starting tokens count. A change invalidates later blocks. The estimate excludes warmup, generated tokens and reuse across passes.",
       );
+    lengths(panel);
     add(panel, "p", "Workload SHA-256");
     add(panel, "code", run.workload_sha256);
     if (baseline?.quality.output_sha256) {
@@ -275,79 +315,87 @@ function showServing(run) {
     method();
     return;
   }
-  if (imported || run.trials.length === 1) {
-    const q = baseline.quality;
-    const other = run.trials[1];
-    const name = Object.hasOwn(engines, baseline.engine) ? engines[baseline.engine] : baseline.name;
+  const complete = run.trials.filter((t) => t.status !== "failed");
+  let focus = complete.find((t) => t.name === facts.comparison?.name) ?? baseline;
+  const comparing = complete.length > 1;
+  const multiple = run.trials.length > 1;
+  const modes = new Map([
+    ["fixed", "Fixed groups"],
+    ["invariant", "Batch invariance"],
+    ["continuous", "Continuous"],
+  ]);
+  title.textContent = facts.headline;
+  const narrative = add(intro, "p", "", "srv-narrative");
+  if (comparing && facts.baseline_repeatable) {
+    narrative.append(focus.name + " delivered ");
+    add(narrative, "strong", fmt(focus.speedup, 2) + "×");
+    narrative.append(
+      " the throughput of " +
+        baseline.name +
+        " (" +
+        rate(baseline.metrics.requests_per_second) +
+        ").",
+    );
     if (
-      run.trials.length === 2 &&
-      q.repeatable === q.prompts &&
-      other.quality.repeatable === q.prompts
-    ) {
-      const subject = baseline.engine === other.engine ? "The settings" : "The engines";
-      title.textContent = `${subject} agreed on ${count(other.quality.stable_matches)} of ${count(q.prompts)} answers`;
-      add(
-        intro,
-        "p",
-        `Each repeated its own answers exactly across all ${count(run.repeats)} passes.`,
-      );
-    } else {
-      title.textContent = `${name} repeated ${count(q.repeatable)} of ${count(q.prompts)} answers`;
-      const rateText = `${baseline.name} averaged ${rate(baseline.metrics.requests_per_second)} over ${run.repeats} passes.`;
-      add(
-        intro,
-        "p",
-        q.repeatable === q.prompts
-          ? rateText
-          : `${count(q.prompts - q.repeatable)} answers changed over ${run.repeats} passes. Verify task accuracy before switching settings.`,
-      );
-    }
-  } else if (winner) {
-    title.append(winner.name + " handled ");
-    add(title, "em", fmt((winner.speedup - 1) * 100) + "% more");
-    title.append(" requests per second");
-    add(
-      intro,
-      "p",
-      `${rate(baseline.metrics.requests_per_second)} → ${rate(winner.metrics.requests_per_second)} with ${count(winner.quality.matches)} exact output matches.`,
-    );
+      imported &&
+      runs.some((other) => other.kind === "serving" && other.replay && other.replay !== run.replay)
+    )
+      narrative.append(" Compare rates only within this replay mode.");
+    if (focus.status === "rejected") narrative.append(" " + focus.reason.replace(/\.?$/, "."));
+    if (focus.status === "confirmed")
+      narrative.append(" All " + count(focus.quality.total) + " outputs matched.");
   } else {
-    title.textContent = "Keep the " + engines[baseline.engine] + " baseline";
-    const q = baseline.quality;
-    const fastest = run.trials
-      .slice(1)
-      .filter((t) => t.status !== "failed")
-      .sort((a, b) => b.speedup - a.speedup)[0];
-    let reason;
-    if (q.repeatable < q.prompts) {
-      const gain =
-        fastest?.speedup > 1
-          ? `${fastest.name} handled ${fmt((fastest.speedup - 1) * 100)}% more requests per second. `
-          : "";
-      reason =
-        gain +
-        `The baseline changed its answer on ${count(q.prompts - q.repeatable)} of ${count(q.prompts)} prompts.`;
-    } else if (!fastest) reason = "No candidate completed the test.";
-    else if (fastest.speedup <= 1)
-      reason = `No candidate exceeded ${rate(baseline.metrics.requests_per_second)}.`;
-    else if (fastest.quality.matches < fastest.quality.total)
-      reason = `${fastest.name} reached ${rate(fastest.metrics.requests_per_second)}, but ${ratio(fastest.quality.total - fastest.quality.matches, fastest.quality.total)} outputs changed.`;
-    else if (fastest.speedup < run.min_speedup)
-      reason = `${fastest.name} matched every output. The ${fmt((fastest.speedup - 1) * 100)}% gain fell short of the ${fmt((run.min_speedup - 1) * 100)}% target.`;
-    else
-      reason = `${fastest.name} reached ${rate(fastest.metrics.requests_per_second)}. ${fastest.reason.replace(/\.?$/, ".")}`;
-    add(intro, "p", reason);
-  }
-
-  if (baseline.metrics.empty_outputs) {
-    const m = baseline.metrics;
-    add(
-      intro,
-      "p",
-      ratio(m.empty_outputs, m.total) +
-        " baseline replies ended before producing text. These replies count toward throughput.",
-      "srv-empty",
+    narrative.append(baseline.name + " averaged ");
+    add(narrative, "strong", rate(baseline.metrics.requests_per_second));
+    narrative.append(
+      facts.variation
+        ? ". " + facts.variation
+        : " with 95% of responses completed within " +
+            time(baseline.metrics.p95_ms).replace(" ", "\u00a0") +
+            ".",
     );
+  }
+  const meta = add(intro, "div", "", "srv-meta");
+  const environment = add(meta, "div");
+  add(environment, "span", facts.model_label);
+  if (run.precision) add(environment, "span", run.precision);
+  const device = add(meta, "div");
+  if (!run.replay) device.className = "srv-device-only";
+  add(device, "span", run.gpu, "srv-host");
+  if (run.replay) add(device, "span", modes.get(run.replay) ?? run.replay);
+  const load = add(meta, "div");
+  add(load, "span", count(run.requests) + "\u00a0prompts × " + count(run.repeats) + "\u00a0passes");
+  add(load, "span", "Up to " + count(run.concurrency) + "\u00a0active");
+  if (imported) add(environment, "span", comparing ? "Saved traces" : "Saved trace");
+  const note = add(intro, "div", "", "srv-next");
+  const next = add(note, "span");
+  add(next, "strong", "Next");
+  next.append(facts.next_step);
+  const copy = add(note, "button", "Copy summary", "srv-copy");
+  copy.setAttribute("aria-live", "polite");
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(run.summary);
+      copy.textContent = "Copied";
+      setTimeout(() => {
+        copy.textContent = "Copy summary";
+      }, 1800);
+    } catch {
+      const output =
+        intro.querySelector("textarea") ?? add(intro, "textarea", run.summary, "srv-copy-text");
+      output.readOnly = true;
+      output.setAttribute("aria-label", "Report summary");
+      output.select();
+      copy.textContent = "Select summary";
+    }
+  };
+
+  function options(label, parent) {
+    const select = add(parent, "select");
+    select.setAttribute("aria-label", label);
+    for (const item of complete) add(select, "option", item.name);
+    select.selectedIndex = complete.indexOf(focus);
+    return select;
   }
   const panel = add(root, "section", "", "serving");
   const head = add(panel, "div", "", "section-head");
@@ -356,46 +404,52 @@ function showServing(run) {
   const controls = add(head, "div", "", "switch");
   controls.setAttribute("role", "group");
   controls.setAttribute("aria-label", "Serving metric");
-  const metrics = [
-    ["Requests/s", "requests_per_second", "Throughput", rate],
-    ["Tokens/s", "tokens_per_second", "Output tokens", (v) => number(v) + "\u00a0tok/s"],
-    ["First token", "ttft_p95_ms", "Time to first token · p95", time],
-    ["Response", "p95_ms", "Full response · p95", time],
-  ];
   const cached = (m) => (m.cached_tokens == null ? null : m.cached_tokens / m.input_tokens);
-  if (budget) {
-    metrics.push(["Gap p99", "gap_p99_ms", "Time between tokens · p99", time]);
-    metrics.push(["Cache hits", "cached_tokens", "Observed share of cached input", share]);
+  const metrics = [
+    ["Requests/s", "Throughput", (m) => m.requests_per_second, rate, 0.02],
+    [
+      "Tokens/s",
+      "Output tokens",
+      (m) => m.tokens_per_second,
+      (v) => number(v) + "\u00a0tok/s",
+      0.2,
+    ],
+    ["First token", "First token · p95", (m) => m.ttft_p95_ms, time, 0.02],
+    ["Response", "Full response · p95", (m) => m.p95_ms, time, 0.2],
+    ["Gap p99", "Time between tokens · p99", (m) => m.gap_p99_ms, time, 0.02],
+    ["Cache hits", "Cached input", cached, share, 0.05, 1],
+  ]
+    .filter(([, , read]) =>
+      complete.some(
+        (t) =>
+          Number.isFinite(read(t.metrics)) &&
+          (read !== cached ||
+            t.runtime?.cache_enabled ||
+            t.metrics.cached_tokens ||
+            run.experiment === "prefix"),
+      ),
+    )
+    .map(([label, title, read, format, floor, ceiling]) => ({
+      label,
+      title,
+      read,
+      format,
+      floor,
+      ceiling,
+    }));
+  for (const { label } of metrics) add(controls, "button", label);
+  if (multiple) {
+    const header = add(panel, "div", "", "srv-grid srv-header");
+    for (const label of [
+      "Configuration",
+      "",
+      "Value",
+      "Change",
+      "Exact outputs",
+      imported ? "Repeatable" : "Decision",
+    ])
+      add(header, "span", label);
   }
-  for (const [label] of metrics) add(controls, "button", label);
-  const path = run.model.split("/").filter(Boolean);
-  const model =
-    path.at(-2) === "snapshots" && path.at(-3)?.startsWith("models--")
-      ? path.at(-3).slice(8).replaceAll("--", "/")
-      : path.at(-1) || run.model;
-  const meta = add(panel, "p", "", "srv-meta");
-  add(meta, "span", `${model} · ${run.precision || "BF16"}`);
-  add(
-    meta,
-    "span",
-    `${count(run.requests)}\u00a0requests ×\u00a0${count(run.repeats)}\u00a0passes · Up\u00a0to\u00a0${count(run.concurrency)}\u00a0active`,
-  );
-  const modes = new Map([
-    ["fixed", "Fixed groups"],
-    ["invariant", "Batch invariance"],
-    ["continuous", "Continuous"],
-  ]);
-  if (run.replay) add(meta, "span", modes.get(run.replay) ?? run.replay);
-  const header = add(panel, "div", "", "srv-grid srv-header");
-  for (const label of [
-    "Configuration",
-    "",
-    "Value",
-    "vs. baseline",
-    "Exact outputs",
-    imported ? "Repeatable" : "Decision",
-  ])
-    add(header, "span", label);
 
   function breakdown(trial, row) {
     const { quality: q, settings, rounds } = trial;
@@ -456,7 +510,6 @@ function showServing(run) {
           "p",
           `Of the prompts with a consistent baseline, ${ratio(q.stable_matches, q.stable_prompts)} matched in every pass.`,
         );
-      if (trial.status === "rejected") add(info, "p", trial.reason, "note");
     }
     const flags = add(info, "details", "", "srv-flags");
     if (trial.status === "failed") flags.open = true;
@@ -484,27 +537,8 @@ function showServing(run) {
     for (const [key, value] of Object.entries(settings)) setting(key, value);
   }
 
-  function explain(trial) {
-    const issues = [];
-    const slow = trial.rounds.flatMap((round, i) =>
-      round.requests_per_second < baseline.rounds[i].requests_per_second * run.min_speedup
-        ? [i + 1]
-        : [],
-    );
-    if (slow.length)
-      issues.push(
-        slow.length === trial.rounds.length
-          ? "Below target in every pass"
-          : "Below target in " + (slow.length === 1 ? "pass " : "passes ") + slow.join(", "),
-      );
-    const p95 = trial.metrics.p95_ms / baseline.metrics.p95_ms;
-    if (p95 > 1) issues.push("Response p95 +" + fmt((p95 - 1) * 100) + "%");
-    if (trial.quality.matches < trial.quality.total) issues.push("Output changed");
-    if (!issues.length) return trial.reason;
-    return issues.join(" · ");
-  }
-
-  const bars = run.trials.map((trial) => {
+  const bars = [];
+  function configRow(trial) {
     const { name, status, quality } = trial;
     const chosen = trial === winner;
     const labels = {
@@ -516,67 +550,41 @@ function showServing(run) {
     const row = add(panel, "details", "", "srv-row");
     const line = add(row, "summary", "", "srv-grid");
     add(line, "span", name, "srv-name");
+    breakdown(trial, row);
+    if (status === "failed") {
+      line.classList.add("srv-failed");
+      add(line, "span", "Failed", "srv-status caution");
+      add(line, "span", trial.reason, "srv-reason");
+      return;
+    }
     const track = add(line, "span", "", "track");
+    track.setAttribute("aria-hidden", "true");
     const bar = add(track, "i", "", chosen ? "srv-win" : trial === baseline ? "base" : "");
     const value = add(line, "span", "", "srv-value");
     const change = add(line, "span", "", "srv-delta");
     const exact = add(line, "span", "", "srv-matches");
-    if (trial !== baseline && status !== "failed") {
+    if (trial !== baseline) {
       exact.textContent = ratio(quality.matches, quality.total);
       if (quality.matches !== quality.total) exact.classList.add("caution");
     } else {
       exact.textContent = "—";
       exact.classList.add("srv-blank");
     }
-    add(
+    const decision = add(
       line,
       "span",
       imported ? ratio(quality.repeatable, quality.prompts) : labels[status],
-      "srv-status " +
-        (imported ? "srv-stable" : chosen ? "positive" : status === "failed" ? "caution" : ""),
+      "srv-status " + (imported ? "srv-stable" : chosen ? "positive" : ""),
     );
-    breakdown(trial, row);
-    if (status === "failed") {
-      line.classList.add("srv-failed");
-      add(line, "span", trial.reason, "srv-reason");
-      return null;
-    }
-    if (status === "rejected") {
-      const reason = explain(trial);
-      if (reason) add(line, "span", reason, "srv-reason");
-    }
-    return { bar, value, change, trial };
-  });
-  const unavailable = add(panel, "p", "", "note");
-  bindRows(controls, (index) => {
-    const [, key, label, format] = metrics[index];
-    const measure = (trial) =>
-      key === "cached_tokens" ? cached(trial.metrics) : trial.metrics[key];
-    const base = measure(baseline);
-    const maximum =
-      key === "cached_tokens" ? 1 : Math.max(...bars.map((r) => (r ? (measure(r.trial) ?? 0) : 0)));
-    heading.textContent = label;
-    unavailable.hidden = bars.some((entry) => entry && Number.isFinite(measure(entry.trial)));
-    if (!unavailable.hidden)
-      unavailable.textContent =
-        key === "gap_p99_ms"
-          ? "No complete sequence of single-token arrivals was recorded. Chunked streams hide the gaps within each chunk."
-          : "The runtime did not report cached input for every request.";
-    for (const entry of bars) {
-      if (!entry) continue;
-      const { bar, value, change, trial } = entry;
-      const actual = measure(trial);
-      value.textContent = format(actual);
-      value.title =
-        index < 2 && actual >= 10000 ? fmt(actual, 2) + (index ? " tok/s" : " req/s") : "";
-      bar.style.width = maximum ? `${(actual / maximum) * 100}%` : "0";
-      const percent = base && Number.isFinite(actual) ? (actual / base - 1) * 100 : null;
-      change.textContent =
-        trial === baseline || percent === null
-          ? "—"
-          : (percent > 0 ? "+" : "") + fmt(percent) + "%";
-    }
-  });
+    if (imported && quality.repeatable !== quality.prompts) decision.classList.add("caution");
+    if (status === "rejected") add(line, "span", trial.reason, "srv-reason");
+    bars.push({ bar, value, change, trial });
+  }
+  if (multiple) {
+    configRow(baseline);
+    for (const t of complete.slice(1).sort((a, b) => b.speedup - a.speedup)) configRow(t);
+    for (const t of run.trials.filter((entry) => entry.status === "failed")) configRow(t);
+  }
   if (baseline.recheck) {
     const replay = baseline.recheck;
     add(
@@ -588,34 +596,131 @@ function showServing(run) {
       "note",
     );
   }
-  if (budget) {
-    const m = baseline.metrics;
-    const after = 1 - m.first_share;
-    const rates = baseline.rounds.map((r) => r.requests_per_second);
-    const range = `${number(Math.min(...rates), 2)}–${rate(Math.max(...rates))}`;
-    const split = add(panel, "div", "", "srv-split");
-    const line = add(split, "div", "", "srv-budget");
-    add(line, "strong", "Baseline request time");
-    add(line, "span", `Throughput range ${range}`);
-    const track = add(split, "div", "", "track");
-    add(track, "i", "", "base").style.width = 100 * m.first_share + "%";
-    const keys = add(split, "div", "", "srv-budget");
-    add(keys, "span", `First token\u00a0${share(m.first_share)}`);
-    add(keys, "span", `After first token\u00a0${share(after)}`);
+
+  const evidence = add(panel, "div", "", "srv-evidence" + (multiple ? " srv-separated" : ""));
+  const left = add(evidence, "div", "", "srv-trend");
+  const tools = add(left, "div", "", "section-head");
+  const chartTitle = add(tools, "h3");
+  const compare = comparing ? options("Inspect configuration", tools) : null;
+  const graph = add(left, "div", "", "srv-graph");
+  const right = add(evidence, "div", "", "srv-review");
+  right.setAttribute("role", "group");
+  function detailLine(parent, name, value, width, warn) {
+    const item = add(parent, "div", "", "srv-line");
+    add(item, "span", name);
+    const track = add(item, "div", "", "track");
+    add(track, "i", "", warn ? "loss" : "").style.width = 100 * width + "%";
+    add(item, "strong", value, warn ? "caution" : "");
   }
-  lengths(panel);
-  if (baseline.categories) categories();
-  if (!budget && !imported && run.trials.length > 1) {
-    const gain = Number(((run.min_speedup - 1) * 100).toFixed(6));
-    add(
-      panel,
-      "p",
-      `A candidate needs at least ${gain}% more requests per second in every pass, identical output tokens and a p95 response time of ${time(baseline.metrics.p95_ms).replace(" ", "\u00a0")} or less.`,
-      "note",
+  function review() {
+    right.replaceChildren();
+    right.setAttribute("aria-label", focus.name + " timing and output checks");
+    const m = focus.metrics;
+    const q = focus.quality;
+    if (Number.isFinite(m.first_share)) {
+      const row = add(right, "div", "", "srv-budget");
+      add(row, "h3", "Mean request time");
+      add(row, "strong", time(m.mean_ms));
+      const split = add(right, "div", "", "srv-wait track");
+      add(split, "i").style.width = 100 * m.first_share + "%";
+      const key = add(right, "div", "", "srv-stage");
+      for (const [name, portion] of [
+        ["To first token", m.first_share],
+        ["After first token", 1 - m.first_share],
+      ]) {
+        const part = add(key, "div");
+        add(part, "span", name);
+        add(part, "strong", time(m.mean_ms * portion));
+        add(part, "small", fmt(portion * 100, 1) + "%");
+      }
+    }
+    const stats = add(right, "div", "", "srv-quality");
+    add(stats, "h3", "Output checks");
+    detailLine(
+      stats,
+      "Repeatable prompts",
+      ratio(q.repeatable, q.prompts),
+      q.repeatable / q.prompts,
+      q.repeatable < q.prompts,
     );
+    if (focus !== baseline)
+      detailLine(
+        stats,
+        "Exact outputs",
+        ratio(q.matches, q.total),
+        q.matches / q.total,
+        q.matches < q.total,
+      );
+    detailLine(
+      stats,
+      "At output limit",
+      ratio(m.limit_hits, m.total),
+      m.limit_hits / m.total,
+      m.limit_hits > 0,
+    );
+    if (m.empty_outputs)
+      detailLine(
+        stats,
+        "Empty replies",
+        ratio(m.empty_outputs, m.total),
+        m.empty_outputs / m.total,
+        true,
+      );
+    add(stats, "p", "Task accuracy was not measured.", "note");
+  }
+  let metric;
+  function plot() {
+    chartTitle.textContent = multiple ? metric.title + " by pass" : "Individual passes";
+    graph.replaceChildren();
+    servingPasses(graph, add, baseline, focus, metric);
+    if (!Number.isFinite(metric.read(focus.metrics)))
+      add(
+        graph,
+        "p",
+        "This configuration lacks complete measurements for the selected metric.",
+        "note",
+      );
+  }
+  const taskConfig = baseline.categories ? categories() : null;
+  function inspect(i) {
+    focus = complete[i];
+    if (compare) compare.selectedIndex = i;
+    taskConfig?.(i);
+    plot();
+    review();
+  }
+  if (compare) compare.onchange = () => inspect(compare.selectedIndex);
+  review();
+  bindRows(controls, (index) => {
+    metric = metrics[index];
+    const { read, format } = metric;
+    const base = read(baseline.metrics);
+    const maximum = metric.ceiling ?? Math.max(...complete.map((t) => read(t.metrics) ?? 0));
+    heading.textContent = metric.title;
+    for (const { bar, value, change, trial } of bars) {
+      const actual = read(trial.metrics);
+      value.textContent = Number.isFinite(actual) ? format(actual) : "—";
+      value.title =
+        index < 2 && actual >= 10000 ? fmt(actual, 2) + (index ? " tok/s" : " req/s") : "";
+      bar.style.width = maximum && Number.isFinite(actual) ? (100 * actual) / maximum + "%" : "0";
+      const percent = base && Number.isFinite(actual) ? (actual / base - 1) * 100 : null;
+      change.textContent =
+        trial === baseline || percent === null
+          ? "—"
+          : (percent > 0 ? "+" : "") + fmt(percent) + "%";
+    }
+    plot();
+  });
+  if (!multiple) {
+    const extra = add(panel, "details", "", "srv-details");
+    add(extra, "summary", "Pass data and engine settings");
+    breakdown(baseline, extra);
   }
   if (budget) {
-    prefixChart();
-    method();
+    const details = add(root, "details", "", "srv-cache");
+    add(details, "summary", "Prefix cache estimate");
+    if (run.experiment === "prefix") details.open = true;
+    prefixChart(details);
   }
+  method();
 }

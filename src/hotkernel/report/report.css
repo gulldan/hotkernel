@@ -642,10 +642,12 @@ tbody tr:hover {
     display: none;
   }
   #active-title,
-  #host {
+  #host,
+  .multi #active-title,
+  .multi #host {
     display: block;
   }
-  header,
+  .multi header,
   body:not(.multi) header {
     min-height: 42px;
     margin-top: 0;

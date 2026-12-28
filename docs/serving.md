@@ -380,6 +380,49 @@ hotkernel --offline analyze-serving /data/requests.json \
   results without moving raw tokens. They do not provide confidentiality.
   Keep reports and traces private.
 
+## Read the report
+
+Open the HTML offline. The headline describes the original decision. Choose a
+metric to compare configurations, then select a configuration to inspect its
+passes, time to first token and results by task. Click a pass to pin its values.
+Use the arrow keys to move and Escape to return to the overall measurement.
+Expand a row for timings and engine settings.
+
+| Check | What it counts |
+| --- | --- |
+| Repeatable prompts | Prompts with identical token sequences on every pass |
+| Exact outputs | Responses matching the baseline for the same prompt and pass |
+| At output limit | Responses that used the entire allowance without an end token |
+
+For example, 120 prompts run eight times produce 960 responses. All 120 prompts
+can be repeatable while only some of the 960 outputs match the baseline.
+Task accuracy requires labeled answers. The time split describes how long a
+client waited. A GPU profile is needed to attribute that time to kernels.
+
+### MCP decisions
+
+`explain_result(result_file=...)` rebuilds the serving summary from validated
+measurements. Read the text for a quick review and `structuredContent` for the
+full result. Use `diagnosis.action` and `diagnosis.next_step` to plan the next call.
+
+| Action | Interpretation |
+| --- | --- |
+| `estimate_only` | Only input overlap was estimated |
+| `observe_only` | Imported measurements cannot select a configuration |
+| `baseline_only` | One repeatable baseline is available |
+| `repeat_baseline` | Baseline outputs varied across passes |
+| `inspect_failures` | All candidates failed to finish |
+| `keep_baseline` | No candidate passed the checks |
+| `validate_candidate` | Test the confirmed choice on fresh traffic with known answers |
+
+`diagnosis.comparison` describes the selected candidate or the fastest candidate
+that reached the final check. If none qualified, it describes the fastest
+completed alternative. For live trials, inspect `failed_checks` and the one-based
+pass numbers in `below_target_passes` and, when applicable, `below_recheck_passes`.
+`diagnosis.rejected_fastest` explains a faster disqualified run. Check `selected`
+and `status` before recommending a change. `diagnosis.task_accuracy` stays
+`not_measured` for serving replays.
+
 ## Decide whether to switch
 
 Recommend `selected` only when `status="confirmed"`. All three conditions must hold.

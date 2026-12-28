@@ -139,6 +139,8 @@ def test_preflight_is_private_and_never_launches_engine(
         ],
     }
     assert result["diagnosis"]["prompt_reuse_upper_bound"] == 0.4
+    assert result["diagnosis"]["action"] == "estimate_only"
+    assert "baseline" not in result["diagnosis"]
     assert "private" not in json.dumps(result)
     assert "secret" not in json.dumps(result)
     worker.assert_not_called()
@@ -155,6 +157,21 @@ def test_empty_cache_opportunity(workload: Path) -> None:
     result = analyze_serving(_write(workload, data))
     assert not result["prefix"]["max_shared_tokens"]
     assert "Skip" in result["diagnosis"]["next_step"]
+
+
+def _check_observation(result: Record) -> None:
+    first = result["trials"][0]
+    facts = result["diagnosis"]
+    assert facts["action"] == "observe_only"
+    assert facts["mean_to_first_ms"] + facts["mean_after_first_ms"] == pytest.approx(
+        first["metrics"]["mean_ms"]
+    )
+    comparison = facts["comparison"]
+    assert comparison["repeatable"] == 2
+    assert comparison["matches"] == 2
+    assert comparison["total"] == 4
+    assert "failed_checks" not in comparison
+    assert "below_target_passes" not in comparison
 
 
 def test_portable_cli_trace_comparison(
@@ -211,6 +228,7 @@ def test_portable_cli_trace_comparison(
     assert second["quality"]["stable_matches"] == 1
     assert second["quality"]["matches"] == 2
     assert second["status"] == "observed"
+    _check_observation(result)
     reference = first["quality"]["output_sha256"]
     alternate = second["quality"]["output_sha256"]
     assert len(set(reference)) == len(set(alternate)) == 1
@@ -307,10 +325,51 @@ def test_category_breakdown_requires_opt_in(workload: Path, tmp_path: Path) -> N
     assert code["stable_matches"] == 0
     assert other["label"] == "private-name"
     assert other["stable_matches"] == 1
+    assert result["diagnosis"]["comparison"]["most_limited_task"] == {
+        "label": "private-name",
+        "limit_hits": 2,
+        "total": 2,
+    }
     assert "private-A" not in json.dumps(result)
     assert explain_result(_write(tmp_path / "check.json", result)) == result
     code["matches"] = 0
     assert "error" in explain_result(_write(tmp_path / "check.json", result))
+
+
+def test_observed_summary_surfaces_disagreement_outside_focus(
+    workload: Path, tmp_path: Path
+) -> None:
+    traces = [_capture(workload, name) for name in ("base", "fast", "different")]
+    for row in traces[2]["runs"]:
+        row["samples"][0]["ids"] = [4, 7]
+        row["wall"] = 0.2
+    paths = [_write(tmp_path / (r["name"] + ".json"), r) for r in traces]
+    result = analyze_serving(str(workload), captures=paths)
+    assert result["diagnosis"]["comparison"]["name"] == "fast"
+    assert result["diagnosis"]["lowest_agreement"]["matches"] == 2
+    assert "Lowest agreement · different" in result["summary"]
+
+
+def test_baseline_variation_by_task(workload: Path, tmp_path: Path) -> None:
+    data = json.loads(workload.read_bytes())
+    data["queries"][0]["category"] = "Discussion"
+    data["queries"][1]["category"] = "Tools"
+    _write(workload, data)
+    raw = _capture(workload, "base")
+    raw["runs"][1]["samples"][0]["ids"] = [4, 7]
+    path = _write(tmp_path / "raw.json", raw)
+    result = analyze_serving(str(workload), captures=[path], by_category=True)
+    facts = result["diagnosis"]
+    assert facts["action"] == "repeat_baseline"
+    assert facts["repeatability_range"] == [
+        {"label": "Discussion", "repeatable": 0, "prompts": 1},
+        {"label": "Tools", "repeatable": 1, "prompts": 1},
+    ]
+    assert "0/1 (Discussion) to 1/1 (Tools)" in result["summary"]
+    assert "comparison" not in facts
+    ungrouped = analyze_serving(str(workload), captures=[path])
+    assert "repeatability_range" not in ungrouped["diagnosis"]
+    assert "Discussion" not in ungrouped["summary"]
 
 
 def test_context_budget_excludes_warmup_and_distinguishes_input_from_limit(workload: Path) -> None:

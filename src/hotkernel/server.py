@@ -131,7 +131,9 @@ _WORKFLOWS = {
         "BF16 CUDA projections and workload-based scheduling on local checkpoints. "
         "Use experiment='prefix' only for reusable input. Verify observed cache hits separately "
         "from estimated reuse and first-token latency. Compare throughput, P95 and exact "
-        "agreement at fixed concurrency. Only recommend a confirmed selection. Render saved "
+        "agreement at fixed concurrency. Read diagnosis.action and diagnosis.next_step. "
+        "The fastest trace may have failed checks. Only recommend a confirmed selection. "
+        "Token agreement does not establish task accuracy. Render saved "
         "results with report_results. Never deploy automatically."
     ),
     "nsight": (
@@ -253,7 +255,7 @@ def _mcp_server(*, offline: bool) -> MCPServer:
     server = MCPServer("hotkernel", version=__version__, instructions=_INSTRUCTIONS + mode)
     server.prompt()(bottleneck)
     read_only = ToolAnnotations(read_only_hint=True, open_world_hint=False, idempotent_hint=True)
-    profile_queries = (inspect_nsight, suggest_optimizations)
+    report_queries = (explain_result, inspect_nsight, suggest_optimizations)
     searches = {
         search_cpu.__name__: run_search,
         optimize_serving.__name__: run_serving,
@@ -263,12 +265,12 @@ def _mcp_server(*, offline: bool) -> MCPServer:
         if offline and func is compare_hub:
             continue
         if func in (
-            *profile_queries,
+            *report_queries,
             analyze_model,
             optimize_model,
             analyze_serving,
         ):
-            annotations = read_only if func in profile_queries else None
+            annotations = read_only if func in report_queries else None
             server.tool(structured_output=True, annotations=annotations)(text_response(func))
             continue
         if func.__name__ in searches:
@@ -276,8 +278,7 @@ def _mcp_server(*, offline: bool) -> MCPServer:
                 searches[func.__name__]
             )
             continue
-        annotations = read_only if func is explain_result else None
-        server.tool(structured_output=True, annotations=annotations)(func)
+        server.tool(structured_output=True)(func)
     return server
 
 

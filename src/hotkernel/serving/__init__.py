@@ -13,7 +13,7 @@ from hotkernel.runtime import process
 from hotkernel.serving.analysis import analyze
 from hotkernel.serving.plan import ENGINES, Search, read_workload
 from hotkernel.serving.runner import Runner
-from hotkernel.serving.summary import diagnosis, serving_summary
+from hotkernel.serving.summary import describe_serving
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -24,8 +24,7 @@ Result = dict[str, Any]
 def _finish(result: Result, output: Path | None) -> Result:
     if "error" in result:
         return result
-    result["diagnosis"] = diagnosis(result)
-    result["summary"] = serving_summary(result)
+    result = describe_serving(result)
     if output is not None:
         with output.open("x", encoding="utf-8") as f:
             json.dump(result, f, allow_nan=False, indent=2)
@@ -49,6 +48,7 @@ def analyze_serving(
     with protocol, engine, version, gpu, name and repeated runs. Only compare like
     workloads and conditions. Set by_category to include public query category labels
     and per-task latency, token counts, output limits and agreement.
+    Read diagnosis.action and diagnosis.next_step. Imported traces are observational.
     Never launches an engine or approves deployment.
     """
     try:
@@ -113,7 +113,8 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     Set max_model_len for the tested window including the response budget.
     Require stable reference outputs, identical full responses, min_speedup
     in requests/s on every pass and no P95 regression. Recheck the baseline after a
-    provisional win. Use only status=confirmed.
+    provisional win. Read diagnosis.comparison for failed checks and pass numbers.
+    Use selected only with status=confirmed. Score task accuracy separately.
     Save compact local JSON for report_results. A fresh optional evidence_dir retains
     private token IDs, plans and logs. Nothing is deployed.
     """

@@ -42,7 +42,10 @@ Keep each checkpoint and engine in its own process.
 Compare requests/s at fixed concurrency, P95 reply time and full token agreement across
 repeats. If the reference changes its own
 answers, report the instability and keep the current settings. Recommend `selected` only
-when `status="confirmed"`. See `docs/serving.md` for input and report paths.
+when `status="confirmed"`. For saved results, call `explain_result` and read
+`diagnosis.action`, `diagnosis.comparison.failed_checks` and `diagnosis.next_step`.
+Distinguish repeatable prompts, matching responses and task accuracy.
+See `docs/serving.md` for input and report paths.
 
 For a trusted `prepare_optimization()` adapter use `optimize_model`. Check disjoint sample IDs,
 fixed reference weights, the meaning of each score, and whether output order matters. Keep

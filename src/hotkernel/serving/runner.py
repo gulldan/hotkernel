@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from hotkernel.results import INPUT_ERRORS, read_json
 from hotkernel.runtime import process
-from hotkernel.serving.measurement import measure, verdict
+from hotkernel.serving.measurement import measure, valid_projections, verdict
 from hotkernel.serving.plan import DENSE_WORKER
 from hotkernel.serving.prefix import prefix_budget
 
@@ -69,9 +69,7 @@ def _check_execution(trial: Trial, raw: Result) -> None:
         raise ValueError(msg)
     if trial.settings.get("worker_cls") != DENSE_WORKER:
         return
-    counts = raw.get("runtime", {}).get("projections", {})
-    layers, shapes = counts.get("eligible_layers"), counts.get("launched_shapes")
-    if type(layers) is not int or type(shapes) is not int or not 0 < shapes <= layers:
+    if not valid_projections(raw.get("runtime", {}).get("projections")):
         msg = "Missing or invalid CUDA projection counts."
         raise ValueError(msg)
 

@@ -87,7 +87,7 @@ async def _offline_session(path: str) -> None:
         assert value["diagnosis"]["next_tool"] == "explain_result"
         message = result.content[0]
         assert isinstance(message, types.TextContent)
-        assert json.loads(message.text) == value
+        assert message.text == value["summary"]
         output = Path(path).with_suffix(".html")
         assert not output.exists()
         report = await client.call_tool(

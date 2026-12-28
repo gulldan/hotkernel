@@ -1,180 +1,325 @@
-"""Describe what was observed without treating a cache estimate as a timing result."""
+"""Build the serving decision once for MCP, the terminal and offline reports."""
 
 from __future__ import annotations
 
 from typing import Any
 
+from hotkernel.serving.measurement import below_target_passes, failed_checks
+
 Result = dict[str, Any]
 _HALF = 0.5
 
 
-def diagnosis(result: Result) -> Result:
-    """Choose an experiment from the measured bottleneck and prefix opportunities."""
-    budget = result["prefix"]
-    shared = budget["blocks"][0]["tokens"]
-    findings: Result = {
-        "prompt_reuse_upper_bound": shared / budget["input_tokens"],
-        "scope": "Within one pass, cold at entry, same scope, unlimited capacity.",
-        "next_step": (
-            "Check the engine block size. Only test caching if whole blocks repeat."
-            if shared
-            else "No shared prompt prefix. Skip the cache trial."
-        ),
+def _rate(row: Result) -> str:
+    return f"{row['metrics']['requests_per_second']:,.2f} req/s"
+
+
+def _model_label(model: str) -> str:
+    parts = model.replace("\\", "/").rstrip("/").split("/")
+    match parts:
+        case [*_, repo, "snapshots", _] if repo.startswith("models--"):
+            return repo.removeprefix("models--").replace("--", "/")
+        case _:
+            return parts[-1]
+
+
+def _comparison(result: Result, trial: Result) -> Result:
+    base = result["trials"][0]
+    q = trial["quality"]
+    comparison = {
+        "name": trial["name"],
+        "status": trial["status"],
+        "requests_per_second": trial["metrics"]["requests_per_second"],
+        "speedup": trial["speedup"],
+        "p95_delta_ms": trial["metrics"]["p95_ms"] - base["metrics"]["p95_ms"],
+        "matches": q["matches"],
+        "total": q["total"],
+        "repeatable": q["repeatable"],
+        "limit_hits": trial["metrics"]["limit_hits"],
     }
-    if not result["trials"]:
-        return findings
+    groups = trial.get("categories")
+    if groups and "context" in result and comparison["limit_hits"]:
+        group = max(groups, key=lambda g: g["limit_hits"] / g["total"])
+        comparison["most_limited_task"] = {k: group[k] for k in ("label", "limit_hits", "total")}
+    if result["status"] == "observed":
+        return comparison
+    minimum = result["min_speedup"]
+    checks = failed_checks(trial, base, minimum)
+    comparison["failed_checks"] = list(checks)
+    comparison["below_target_passes"] = below_target_passes(trial, base, minimum)
+    if "recheck_throughput" in checks:
+        comparison["below_recheck_passes"] = below_target_passes(trial, base["recheck"], minimum)
+    return comparison
+
+
+def _observed(base: Result, trial: Result, comparison: Result) -> tuple[str, str]:
+    if trial["speedup"] <= 1:
+        title = f"No trace exceeded {_rate(base)}"
+    else:
+        q = trial["quality"]
+        changed = q["total"] - q["matches"]
+        title = (
+            f"{_rate(trial)} with {changed:,} of {q['total']:,} outputs changed"
+            if changed
+            else f"{_rate(trial)} with {q['total']:,} exact matches"
+        )
+    if task := comparison.get("most_limited_task"):
+        return title, (
+            f"Review the {task['limit_hits']:,} of {task['total']:,} replies "
+            f"in {task['label']} that reached the output limit."
+        )
+    return title, "Compare task accuracy on labeled examples before choosing a configuration."
+
+
+def _decision(result: Result, facts: Result, focus: Result | None) -> tuple[str, str, str]:
     base = result["trials"][0]
     q = base["quality"]
-    first = base["metrics"]["first_share"]
+    if not facts["baseline_repeatable"]:
+        count = q["prompts"] - q["repeatable"]
+        title = f"Replies varied for {count:,} of {q['prompts']:,} prompts"
+        step = (
+            "Repeat the baseline with batch invariance before comparing speed."
+            if result.get("replay") == "continuous"
+            else "Replay one request at a time to isolate the source of variation."
+        )
+        return "repeat_baseline", title, step
+    if result.get("selected"):
+        return (
+            "validate_candidate",
+            f"Use {result['selected']} for validation",
+            "Check task accuracy on a separate workload before deployment.",
+        )
+    if focus is not None and result["status"] == "observed":
+        return "observe_only", *_observed(base, focus, facts["comparison"])
+    if focus is not None:
+        checks = facts["comparison"]["failed_checks"]
+        step = _retry(checks, facts["comparison"])
+        return "keep_baseline", f"Keep {base['name']}", step
+    if len(result["trials"]) > 1:
+        return "inspect_failures", "No candidate finished", "Check the failed runs before retrying."
+    title = f"All {q['prompts']:,} prompts produced consistent replies"
+    action = "observe_only" if result["status"] == "observed" else "baseline_only"
+    return action, title, "Test a second configuration with the same prompts and limits."
+
+
+def _retry(checks: list[str], comparison: Result) -> str:
+    if "recheck_throughput" in checks:
+        passes = ", ".join(map(str, comparison["below_recheck_passes"]))
+        return f"Check the passes below target against the repeated baseline ({passes})."
+    if "throughput" in checks and "outputs" not in checks:
+        passes = ", ".join(map(str, comparison["below_target_passes"]))
+        return f"Check the passes below the throughput target ({passes})."
+    steps = {
+        "recheck_failed": "Resolve the failed baseline run before repeating the comparison.",
+        "recheck_changed": "Check why the baseline outputs changed on the final run.",
+        "recheck_latency": "Inspect slow requests against the repeated baseline.",
+        "outputs": "Inspect the changed replies before testing further speed improvements.",
+        "latency": "Inspect slow requests before increasing throughput.",
+        "cache_hits": "Verify cache resets and observed prefix hits on every pass.",
+    }
+    return next((steps[k] for k in checks if k in steps), "Repeat the baseline check.")
+
+
+def _baseline_details(facts: Result, result: Result) -> None:
+    base = result["trials"][0]
+    m = base["metrics"]
+    first = m.get("first_share") if "prefix" in result else None
+    if first is not None:
+        facts.update(
+            first_share=first,
+            longer_stage="first_token" if first >= _HALF else "after_first_token",
+            mean_to_first_ms=m["mean_ms"] * first,
+            mean_after_first_ms=m["mean_ms"] * (1 - first),
+        )
+    categories = base.get("categories")
+    if categories and "context" in result:
+        group = max(categories, key=lambda g: g["p95_ms"])
+        facts["slowest_task"] = {"label": group["label"], "p95_ms": group["p95_ms"]}
+    if categories and not facts["baseline_repeatable"]:
+        ordered = sorted(categories, key=lambda g: g["repeatable"] / g["prompts"])
+        low, high = ordered[0], ordered[-1]
+        if low["repeatable"] * high["prompts"] < high["repeatable"] * low["prompts"]:
+            facts["repeatability_range"] = [
+                {k: g[k] for k in ("label", "repeatable", "prompts")} for g in (low, high)
+            ]
+            facts["variation"] = (
+                f"Repeatability ranged from {low['repeatable']}/{low['prompts']} "
+                f"({low['label']}) to {high['repeatable']}/{high['prompts']} ({high['label']})."
+            )
+
+
+def _focus(result: Result, measured: list[Result]) -> Result | None:
+    """Prefer a finalist over a faster run that failed the initial checks."""
+    base = measured[0]
+    chosen = next((t for t in measured if t["name"] == result.get("selected")), None)
+    if chosen is not None:
+        return chosen
+    candidates = measured[1:]
+    if "recheck" in base and result["status"] != "observed":
+        initial = {k: v for k, v in base.items() if k != "recheck"}
+        qualified = [t for t in candidates if not failed_checks(t, initial, result["min_speedup"])]
+        candidates = qualified or candidates
+    return max(candidates, key=lambda t: t["speedup"], default=None)
+
+
+def diagnosis(result: Result) -> Result:
+    """Report a descriptive comparison separately from a confirmed selection."""
+    facts: Result = {}
+    trials = result["trials"]
+    if budget := result.get("prefix"):
+        shared = budget["blocks"][0]["tokens"]
+        facts.update(
+            prompt_reuse_upper_bound=shared / budget["input_tokens"],
+            scope="Within one pass, cold at entry, same scope, unlimited capacity.",
+        )
+        if not trials:
+            step = (
+                "Check the engine block size before testing prefix caching."
+                if shared
+                else "No shared prompt prefix. Skip the cache trial."
+            )
+            return {**facts, "action": "estimate_only", "next_step": step}
+        block = trials[0].get("runtime", {}).get("block_size")
+        facts["baseline_block_size"] = block
+        facts["baseline_reusable_tokens_upper_bound"] = next(
+            (b["tokens"] for b in budget["blocks"] if b["size"] == block), None
+        )
+    base = trials[0]
+    q = base["quality"]
     rates = [r["requests_per_second"] for r in base["rounds"]]
-    block = base.get("runtime", {}).get("block_size")
-    available = next((b["tokens"] for b in budget["blocks"] if b["size"] == block), None)
-    findings.update(
-        baseline_block_size=block,
-        baseline_reusable_tokens_upper_bound=available,
+    measured = [t for t in trials if t["status"] != "failed"]
+    fastest = max(measured, key=lambda t: t["metrics"]["requests_per_second"])
+    focus = _focus(result, measured)
+    facts.update(
+        model_label=_model_label(result["model"]),
+        baseline=base["name"],
+        fastest=fastest["name"],
+        baseline_requests_per_second=base["metrics"]["requests_per_second"],
+        baseline_p95_ms=base["metrics"]["p95_ms"],
+        baseline_limit_hits=base["metrics"]["limit_hits"],
         baseline_repeatable=q["repeatable"] == q["prompts"],
+        baseline_variable_prompts=q["prompts"] - q["repeatable"],
         min_requests_per_second=min(rates),
         max_requests_per_second=max(rates),
-        first_share=first,
-        longer_stage="first_token" if first >= _HALF else "after_first_token",
+        task_accuracy="not_measured",
     )
-    if result.get("selected"):
-        findings["next_step"] = "Validate on a fresh workload before deployment."
-    elif not findings["baseline_repeatable"]:
-        findings["next_step"] = (
-            "Recheck with fixed groups or batch-invariant kernels before accepting a speedup."
-            if result.get("replay") == "continuous"
-            else "Outputs still vary. Compare one request at a time and score task accuracy."
-        )
-    elif result["experiment"] == "analysis" and any(
-        r["quality"]["matches"] != r["quality"]["total"] for r in result["trials"][1:]
-    ):
-        findings["next_step"] = "Outputs differ. Score task accuracy before comparing utility."
-    elif first < _HALF:
-        findings["next_step"] = "Focus on token generation. Check output limits and streaming gaps."
-    elif result["experiment"] == "prefix":
-        findings["next_step"] = (
-            "Check observed hits and first-token latency against each uncached control."
-        )
-    elif not shared or available == 0:
-        findings["next_step"] = (
-            "Inspect queueing and prompt processing. No whole prefix blocks repeat."
-        )
-    return findings
+    _baseline_details(facts, result)
+    if focus is not None:
+        facts["comparison"] = _comparison(result, focus)
+    if result["status"] == "observed":
+        lowest = min(measured, key=lambda t: t["quality"]["matches"])
+        if lowest is not focus and lowest["quality"]["matches"] < q["total"]:
+            facts["lowest_agreement"] = _comparison(result, lowest)
+    if fastest is not focus and fastest["status"] == "rejected":
+        facts["rejected_fastest"] = _comparison(result, fastest)
+    facts["action"], facts["headline"], facts["next_step"] = _decision(result, facts, focus)
+    return facts
 
 
-def _headline(result: Result) -> str:
-    if result.get("experiment") == "analysis":
-        return "Offline trace comparison" if result["trials"] else "Prompt reuse estimate"
-    selected = result["selected"]
-    return f"Use {selected}" if selected else f"Keep {result['trials'][0]['name']}"
+def _trial(row: Result) -> str:
+    m, q = row["metrics"], row["quality"]
+    exact = f" · {q['matches']}/{q['total']} exact" if row["status"] != "baseline" else ""
+    return (
+        f"{row['name']} · {_rate(row)} · p95 {m['p95_ms']:.1f} ms"
+        f" · {q['repeatable']}/{q['prompts']} repeatable{exact}"
+        f" · {m['limit_hits']}/{m['total']} at output limit"
+    )
 
 
-def _trial(row: Result) -> list[str]:
-    if row["status"] == "failed":
-        return [f"{row['name']}  failed  {row['reason']}"]
-    m = row["metrics"]
-    q = row["quality"]
-    agreement = f"{q['matches']}/{q['total']} exact  " if row["status"] != "baseline" else ""
-    lines: list[str] = [
-        (
-            f"{row['name']}  {row['status']}  {m['requests_per_second']:.2f} requests/s  "
-            f"{m['tokens_per_second']:.1f} tokens/s  {row['speedup']:.3f}\N{MULTIPLICATION SIGN}"
-        ),
-        (
-            f"  p95 {m['p95_ms']:.1f} ms  {agreement}"
-            f"{q['repeatable']}/{q['prompts']} repeatable  "
-            f"{m['limit_hits']}/{m['total']} at token limit"
-        ),
-    ]
-    projections = row.get("runtime", {}).get("projections")
-    if projections:
-        lines.append(
-            f"  CUDA projections  {projections['eligible_layers']} eligible layers  "
-            f"{projections['launched_shapes']} weight shapes executed"
-        )
-    if m.get("empty_outputs"):
-        lines.append(
-            f"  {m['empty_outputs']}/{m['total']} empty responses counted in the timing. "
-            "Check task accuracy."
-        )
-    if "cached_tokens" in m:
-        gap = m["gap_p99_ms"]
-        hits = m["cached_tokens"]
-        gap_label = f"{gap:.2f} ms" if gap is not None else "unknown"
-        cache = f"{hits}/{m['input_tokens']}" if hits is not None else "unknown"
-        lines.append(
-            f"  First token p95 {m['ttft_p95_ms']:.1f} ms  gap p99 {gap_label}  cached {cache}"
-        )
-    if row["status"] != "baseline" and q.get("stable_prompts") and q["matches"] != q["total"]:
-        lines.append(
-            f"  {q['stable_matches']}/{q['stable_prompts']} stable prompts matched every pass"
-        )
+def _evidence(row: Result) -> list[str]:
+    lines: list[str] = [_trial(row)]
     if row["status"] == "rejected":
         lines.append(row["reason"])
+    m = row["metrics"]
+    if m.get("empty_outputs"):
+        lines.append(f"{m['empty_outputs']}/{m['total']} empty responses counted in the timing.")
     return lines
 
 
-def _context_summary(control: Result) -> list[str]:
-    lines = []
-    if "max_used" in control["metrics"]:
-        metrics = control["metrics"]
-        lines.append(f"Longest observed sequence  {metrics['max_used']} tokens including any EOS")
-    if control.get("categories") and "p95_ms" in control["categories"][0]:
-        longest = max(control["categories"], key=lambda g: g["p95_ms"])
-        first = max(control["categories"], key=lambda g: g["ttft_p95_ms"])
+def _context(result: Result, facts: Result) -> str:
+    context = [
+        facts["model_label"],
+        result.get("precision"),
+        result["gpu"],
+        f"{result['requests']} prompts \N{MULTIPLICATION SIGN} {result['repeats']} passes",
+        f"up to {result['concurrency']} active",
+        result.get("replay"),
+    ]
+    return " · ".join(str(item) for item in context if item is not None)
+
+
+def _comparisons(trials: list[Result], facts: Result) -> list[str]:
+    lines: list[str] = []
+    if comparison := facts.get("comparison"):
+        focus = next(t for t in trials if t["name"] == comparison["name"])
+        lines.extend(_evidence(focus))
         lines.append(
-            f"Highest baseline p95  first token {first['label']} {first['ttft_p95_ms']:.1f} ms  "
-            f"response {longest['label']} {longest['p95_ms']:.1f} ms"
+            f"{focus['speedup']:.3f}\N{MULTIPLICATION SIGN} baseline throughput · "
+            f"p95 change {comparison['p95_delta_ms']:+.1f} ms · {focus['status']}"
         )
+    if fastest := facts.get("rejected_fastest"):
+        row = next(t for t in trials if t["name"] == fastest["name"])
+        lines.append(f"Faster but rejected · {row['name']} · {_rate(row)} · {row['reason']}")
+    if lowest := facts.get("lowest_agreement"):
+        row = next(t for t in trials if t["name"] == lowest["name"])
+        lines.append(f"Lowest agreement · {_trial(row)}")
     return lines
 
 
-def serving_summary(result: Result) -> str:
-    """Render a local decision from the measurements, ignoring saved display text."""
-    lines = [_headline(result)]
-    if context := result.get("context"):
+def _execution(trials: list[Result]) -> list[str]:
+    lines: list[str] = []
+    projections = {
+        (stats["eligible_layers"], stats["launched_shapes"])
+        for row in trials
+        if (stats := row.get("runtime", {}).get("projections"))
+    }
+    for layers, shapes in sorted(projections):
         lines.append(
-            f"Input tokens  median {context['input_p50']:g}  p95 {context['input_p95']:g}  "
-            f"max {context['input_max']}  largest input + output budget {context['max_requested']}"
+            f"CUDA projections · {layers} eligible layers · {shapes} weight shapes executed"
         )
-    if "prefix" in result:
+    if failed := [r for r in trials if r["status"] == "failed"]:
+        lines.append(f"{len(failed)} failed · {failed[0]['name']} · {failed[0]['reason']}")
+    return lines
+
+
+def _summary(result: Result, facts: Result) -> str:
+    trials = result["trials"]
+    if not trials:
         budget = result["prefix"]
-        lines.append(
-            f"{result['requests']} prompts  {budget['input_tokens']} input tokens  "
-            f"{budget['max_shared_tokens']} longest shared prefix"
+        return (
+            f"Prompt reuse estimate · {result['requests']} prompts · "
+            f"{budget['input_tokens']} input tokens\n"
+            f"Up to {facts['prompt_reuse_upper_bound']:.2%} shared before block alignment.\n"
+            f"{facts['next_step']}"
         )
-        grid = ", ".join(f"{b['size']} → {b['tokens']}" for b in budget["blocks"])
-        lines.append(f"Estimated upper bounds (block size → reusable tokens)  {grid}")
-        facts = diagnosis(result)
-        if result["trials"]:
-            lines.append(
-                f"Baseline request time  {facts['first_share']:.2%} to first token  "
-                f"{1 - facts['first_share']:.2%} after first token"
-            )
-        lines.append(facts["next_step"])
-    if not result["trials"]:
-        return "\n".join(lines)
-    lines.append(
-        f"{result['repeats']} passes · up to {result['concurrency']} in flight · "
-        f"{result.get('replay', 'continuous')} · "
-        f"{result.get('precision', 'BF16')} · {result['gpu']}"
-    )
-    for row in result["trials"]:
-        lines.extend(_trial(row))
-    control = result["trials"][0]
-    lines.extend(_context_summary(control))
-    if control["quality"]["repeatable"] < result["requests"]:
-        lines.append("Baseline outputs varied. Check task accuracy before switching.")
-    if "recheck" in control:
-        replay = control["recheck"]
-        if "error" in replay:
-            lines.append(f"Baseline recheck failed. {replay['error']}")
-        else:
-            m = replay["metrics"]
-            lines.append(
-                f"Baseline recheck  {m['requests_per_second']:.2f} requests/s  "
-                f"p95 {m['p95_ms']:.1f} ms"
-            )
-    lines.append("Exact matches cover generated tokens up to the limit. No deployment changes.")
+    base = trials[0]
+    lines = [facts["headline"], _context(result, facts), *_evidence(base)]
+    if result["status"] == "observed":
+        scope = "Offline trace comparison" if len(trials) > 1 else "Offline trace"
+        lines.insert(0, f"{scope} · No selection")
+    if "variation" in facts:
+        lines.append(facts["variation"])
+    lines.extend(_comparisons(trials, facts))
+    lines.extend(_execution(trials))
+    if "first_share" in facts:
+        lines.append(
+            f"Baseline wait · {facts['first_share']:.1%} to first token · "
+            f"{1 - facts['first_share']:.1%} after first token"
+        )
+    if task := facts.get("slowest_task"):
+        lines.append(f"Highest baseline p95 · {task['label']} · {task['p95_ms']:.1f} ms")
+    if replay := base.get("recheck"):
+        lines.append(
+            "Baseline recheck failed."
+            if "error" in replay
+            else f"Baseline recheck · {_rate(replay)} · "
+            f"{replay['quality']['matches']}/{replay['quality']['total']} exact"
+        )
+    lines.extend(["Token agreement only. Task accuracy was not measured.", facts["next_step"]])
     return "\n".join(lines)
+
+
+def describe_serving(result: Result) -> Result:
+    """Rebuild all presentation fields from the same trusted measurements."""
+    facts = diagnosis(result)
+    return {**result, "diagnosis": facts, "summary": _summary(result, facts)}

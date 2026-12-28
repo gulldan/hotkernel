@@ -26,6 +26,7 @@ from hotkernel.results import (
     normalize,
     read_json,
 )
+from hotkernel.serving.summary import describe_serving
 from hotkernel.suggestions import rank_optimizations
 
 Result = dict[str, Any]
@@ -127,9 +128,11 @@ def _model_view(run: Result) -> Result:
     return {**review, "labels": labels, "briefs": briefs}
 
 
-def _page(runs: list[Result], kinds: list[str]) -> str:
+def _assets(kinds: list[str]) -> tuple[list[Path], list[Path]]:
     styles = [_ASSETS / "report.css"]
     scripts = [_ASSETS / "format.js"]
+    if "serving" in kinds:
+        scripts.append(_ASSETS / "serving-passes.js")
     for view in ("retrieval", "serving", "optimization", "benchmark"):
         if view in kinds:
             scripts.append(_ASSETS / f"{view}.js")
@@ -153,6 +156,11 @@ def _page(runs: list[Result], kinds: list[str]) -> str:
         scripts.append(_ASSETS.parent / "cpu/comparison.js")
         styles.append(_ASSETS.parent / "cpu/comparison.css")
     scripts.append(_ASSETS / "tabs.js")
+    return styles, scripts
+
+
+def _page(runs: list[Result], kinds: list[str]) -> str:
+    styles, scripts = _assets(kinds)
     template = (_ASSETS / "report.html").read_text(encoding="utf-8")
     template = template.replace("__HOTKERNEL_FONTS__", _font_css())
     for token, paths in (("STYLE", styles), ("SCRIPT", scripts)):
@@ -189,10 +197,13 @@ def check_output(output: str) -> str | None:
     return "choose an unused .html output path"
 
 
-def _nsight_views(runs: list[Result], kinds: list[str]) -> list[Result]:
+def _report_views(runs: list[Result], kinds: list[str]) -> list[Result]:
     views = []
     first: dict[tuple[str, str, str], Result] = {}
     for data, kind in zip(runs, kinds, strict=True):
+        if kind == "serving":
+            views.append(describe_serving(data))
+            continue
         if kind == "benchmark":
             views.append({**summarize_graph(data), "pairs": data["pairs"]})
             continue
@@ -221,7 +232,7 @@ def render_report(runs: list[Result], output: str, *, searches_only: bool = Fals
         kinds = [_kind(run) for run in runs]
         if searches_only and set(kinds) != {"search"}:
             return {"error": "expected one or more hotkernel search.json files"}
-        html = _page(_nsight_views(runs, kinds), kinds)
+        html = _page(_report_views(runs, kinds), kinds)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x", encoding="utf-8") as file:
             file.write(html)
