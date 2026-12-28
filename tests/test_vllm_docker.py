@@ -1,0 +1,101 @@
+"""Check the opt-in image launcher without requiring a Docker daemon."""
+
+from __future__ import annotations
+
+import json
+import runpy
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "vllm_docker.py"
+
+
+@pytest.fixture
+def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], list[str]]:
+    """Create a local snapshot layout and a sandboxed trial plan."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    cache = tmp_path / "test model"
+    model = cache / "snapshots" / "revision"
+    model.mkdir(parents=True)
+    (cache / "blobs").mkdir()
+    weights = tmp_path / "blobs" / "ab" / "weights"
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"weights")
+    (cache / "blobs" / "shard").symlink_to("../../blobs/ab/weights")
+    (model / "model.safetensors").symlink_to("../../blobs/shard")
+    request = tmp_path / "trial.json"
+    request.write_text(
+        json.dumps(
+            {
+                "model": str(model),
+                "workload": str(tmp_path / "workload.json"),
+                "engine": "vllm",
+                "timeout_s": 600,
+            }
+        ),
+        encoding="utf-8",
+    )
+    command = runpy.run_path(str(_SCRIPT))["command"]
+    return lambda: list(command(_SCRIPT, request, tmp_path / "response.json"))
+
+
+def test_image_is_pinned_offline_and_restricts_writes(
+    launch: Callable[[], list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("HF_TOKEN", "must-stay-on-host")
+    argv = launch()
+    assert "--network=none" in argv
+    assert "--pull=never" in argv
+    assert "--rm" in argv
+    assert "--env=VLLM_BATCH_INVARIANT" in argv
+    assert "HF_TOKEN" not in " ".join(argv)
+    assert "must-stay-on-host" not in " ".join(argv)
+    assert argv[argv.index("--gpus") + 1] == "device=2"
+    assert argv[argv.index("--entrypoint=timeout") + 1].startswith("vllm/vllm-openai@sha256:")
+    mounts = [argv[i + 1] for i, item in enumerate(argv) if item == "--mount"]
+    assert len(mounts) == 6
+    assert (
+        f"type=bind,src={tmp_path}/blobs/ab/weights,dst={tmp_path}/test model/blobs/shard,readonly"
+        in mounts
+    )
+    assert [m for m in mounts if not m.endswith(",readonly")] == [
+        f"type=bind,src={tmp_path}/response.json,dst=/response.json"
+    ]
+    assert argv[-5:] == ["600", "python3", "/worker.py", "/request.json", "/response.json"]
+
+
+@pytest.mark.parametrize("device", ["", "-1"])
+def test_no_implicit_gpu_when_disabled(
+    launch: Callable[[], list[str]], monkeypatch: pytest.MonkeyPatch, device: str
+) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", device)
+    with pytest.raises(ValueError, match="visible GPU"):
+        launch()
+
+
+def test_docker_mount_spec_rejects_path_separator(
+    launch: Callable[[], list[str]], tmp_path: Path
+) -> None:
+    request = tmp_path / "trial.json"
+    data = json.loads(request.read_bytes())
+    data["workload"] = str(tmp_path / "workload,other.json")
+    request.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="commas"):
+        launch()
+
+
+def test_worker_refuses_snapshot_links_outside_cache(
+    launch: Callable[[], list[str]], tmp_path: Path
+) -> None:
+    blob = tmp_path / "test model" / "blobs" / "shard"
+    blob.unlink()
+    blob.symlink_to(tmp_path / "trial.json")
+    with pytest.raises(ValueError, match="model cache"):
+        launch()

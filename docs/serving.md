@@ -114,6 +114,48 @@ By default, vLLM reserves 1,024 MiB for its key/value cache. Change this with
 cache takes precedence in vLLM. Neither setting caps total process memory.
 SGLang uses at least 40,960 token slots. Check free GPU memory before running.
 
+### Use the official vLLM image
+
+From a checkout on the Linux GPU host, pull the image once while online. The
+launcher uses the pinned manifest digest of `vllm/vllm-openai:v0.36.0`. The host
+needs `uv`, Docker and the NVIDIA Container Toolkit. Use a local Docker daemon.
+
+```sh
+docker pull vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+export HOTKERNEL_VLLM_PYTHON="$PWD/scripts/vllm_docker.py"
+.venv/bin/hotkernel --offline optimize-serving /models/LFM2.5-350M /data/requests.json \
+  --engines vllm --experiment control --replay invariant --concurrency 16 \
+  --repeats 3 --summary --save results/image.json --html results/image.html
+```
+
+Set the same absolute launcher path in the MCP server environment to use the
+image from `optimize_serving`. The container runs one worker with networking
+disabled and no published ports. It uses the first GPU in `CUDA_VISIBLE_DEVICES`
+(default 0) and the caller's numeric user and group. Give it a readable, trusted
+local model. The launcher mounts the model and inputs read-only, including only
+the blobs referenced by the selected Hugging Face snapshot. Only the trial output file
+is writable on the host. Each container starts with a fresh compilation cache.
+Allow extra startup time in `timeout`. Startup and warmup are outside the timed passes.
+
+For Python workers use separate environments. These two releases require different
+PyTorch versions. Let each engine resolve its own compatible packages.
+
+```sh
+uv venv --python 3.12 venvs/vllm
+uv pip install --python venvs/vllm/bin/python --upgrade vllm==0.36.0
+uv pip check --python venvs/vllm/bin/python
+uv venv --python 3.12 venvs/sglang
+uv pip install --python venvs/sglang/bin/python --upgrade sglang==1.0.1
+uv pip check --python venvs/sglang/bin/python
+export HOTKERNEL_VLLM_PYTHON="$PWD/venvs/vllm/bin/python"
+export HOTKERNEL_SGLANG_PYTHON="$PWD/venvs/sglang/bin/python"
+```
+
+Keep the image digest or `uv pip freeze --python <engine-python>` with each set
+of measurements. The image and PyPI package can ship different CUDA, PyTorch
+or Transformers builds even at the same engine version. Recheck token equality
+and throughput separately after upgrades.
+
 ## Choose an experiment and a replay policy
 
 | `experiment` | What changes |
