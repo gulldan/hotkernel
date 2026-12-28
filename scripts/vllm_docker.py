@@ -13,7 +13,6 @@ from pathlib import Path
 IMAGE = "vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2"
 _ENV = (
     "PYTHONHASHSEED",
-    "VLLM_BATCH_INVARIANT",
     "HF_HUB_OFFLINE",
     "TRANSFORMERS_OFFLINE",
     "VLLM_NO_USAGE_STATS",
@@ -75,6 +74,9 @@ def command(worker: Path, request: Path, output: Path) -> list[str]:
     if not device or device == "-1":
         msg = "Select a visible GPU before starting the Docker worker."
         raise ValueError(msg)
+    batch_mode = "--env=VLLM_BATCH_INVARIANT"
+    if "replay" in plan:
+        batch_mode += "=1" if plan["replay"] == "invariant" else "=0"
     args = [
         "run",
         "--rm",
@@ -95,6 +97,7 @@ def command(worker: Path, request: Path, output: Path) -> list[str]:
         "--env=VLLM_CACHE_ROOT=/tmp/vllm-cache",
         "--env=GLOO_SOCKET_IFNAME=lo",
         "--env=NCCL_SOCKET_IFNAME=lo",
+        batch_mode,
         *(f"--env={key}" for key in _ENV if key in os.environ),
         *_mount(worker.resolve(strict=True), "/worker.py"),
         *_mount(request.absolute(), "/request.json"),

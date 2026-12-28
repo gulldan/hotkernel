@@ -71,6 +71,28 @@ def test_image_is_pinned_offline_and_restricts_writes(
     assert argv[-5:] == ["600", "python3", "/worker.py", "/request.json", "/response.json"]
 
 
+@pytest.mark.parametrize("replay", ["invariant", "fixed", "continuous"])
+@pytest.mark.parametrize("inherited", [None, "0", "1"])
+def test_replay_plan_controls_invariance_inside_container(
+    launch: Callable[[], list[str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replay: str,
+    inherited: str | None,
+) -> None:
+    if inherited is None:
+        monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", inherited)
+    request = tmp_path / "trial.json"
+    plan = json.loads(request.read_bytes())
+    plan["replay"] = replay
+    request.write_text(json.dumps(plan), encoding="utf-8")
+    flags = [arg for arg in launch() if arg.startswith("--env=VLLM_BATCH_INVARIANT")]
+    value = "1" if replay == "invariant" else "0"
+    assert flags == [f"--env=VLLM_BATCH_INVARIANT={value}"]
+
+
 @pytest.mark.parametrize("device", ["", "-1"])
 def test_no_implicit_gpu_when_disabled(
     launch: Callable[[], list[str]], monkeypatch: pytest.MonkeyPatch, device: str
