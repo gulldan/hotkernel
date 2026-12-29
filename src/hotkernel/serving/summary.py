@@ -35,6 +35,7 @@ def _comparison(result: Result, trial: Result) -> Result:
         "status": trial["status"],
         "requests_per_second": trial["metrics"]["requests_per_second"],
         "speedup": trial["speedup"],
+        "ttft_p95_delta_ms": trial["metrics"]["ttft_p95_ms"] - base["metrics"]["ttft_p95_ms"],
         "p95_delta_ms": trial["metrics"]["p95_ms"] - base["metrics"]["p95_ms"],
         "matches": q["matches"],
         "total": q["total"],
@@ -43,6 +44,22 @@ def _comparison(result: Result, trial: Result) -> Result:
     }
     if "divergence" in q:
         comparison["divergence"] = q["divergence"]
+    if trial["name"] == result.get("selected") and "verification" in trial:
+        check = trial["verification"]
+        metrics, quality = check["metrics"], check["quality"]
+        count = q["total"] + quality["total"]
+        duration = trial["metrics"]["wall_s"] + metrics["wall_s"]
+        comparison["restart"] = {
+            "requests_per_second": metrics["requests_per_second"],
+            "p95_ms": metrics["p95_ms"],
+            "matches": quality["matches"],
+            "total": quality["total"],
+        }
+        comparison["combined"] = {
+            "requests_per_second": count / duration,
+            "matches": q["matches"] + quality["matches"],
+            "total": count,
+        }
     if "latency_limits" in result:
         comparison["latency"] = _attainment(trial)
     groups = trial.get("categories")
@@ -142,6 +159,7 @@ def _retry(checks: list[str], comparison: Result) -> str:
         passes = ", ".join(map(str, comparison["below_target_passes"]))
         return f"Check the passes below the throughput target ({passes})."
     steps = {
+        "restart": "Inspect the independent engine restart before selecting this configuration.",
         "recheck_failed": "Resolve the failed baseline run before repeating the comparison.",
         "recheck_changed": "Check why the baseline outputs changed on the final run.",
         "recheck_latency": "Inspect slow requests against the repeated baseline.",
@@ -346,6 +364,42 @@ def _execution(trials: list[Result]) -> list[str]:
     return lines
 
 
+def _adaptive(result: Result, facts: Result) -> list[str]:
+    arch = result.get("architecture")
+    if not arch:
+        return []
+    device = arch["device"]
+    lines = [
+        (
+            f"sm_{device['sm']} · {device['sms']} SMs · {arch['priority']} first "
+            "based on client latency"
+        )
+    ]
+    for row in result["trials"]:
+        if row["name"] == result["selected"]:
+            check = row["verification"]
+            quality = check["quality"]
+            combined = facts["comparison"]["combined"]
+            lines.append(
+                f"Fresh engine · {_rate(check)} · {quality['matches']}/{quality['total']} exact"
+            )
+            lines.append(
+                f"Both launches · {combined['requests_per_second']:.2f} req/s · "
+                f"{combined['matches']}/{combined['total']} exact"
+            )
+            if (delta := facts["comparison"]["ttft_p95_delta_ms"]) > 0:
+                lines.append(
+                    f"First token p95 · +{delta:.1f} ms vs baseline in the initial launch. "
+                    "Set max_ttft_ms to compare requests meeting your latency target."
+                )
+            if size := row["runtime"].get("projections", {}).get("shortlist"):
+                lines.append(
+                    f"Greedy only · FP8 shortlist of {size}, BF16 rescore. "
+                    "The shortlist can miss the winning token on unseen prompts."
+                )
+    return lines
+
+
 def _summary(result: Result, facts: Result) -> str:
     trials = result["trials"]
     if not trials:
@@ -364,6 +418,7 @@ def _summary(result: Result, facts: Result) -> str:
     if "variation" in facts:
         lines.append(facts["variation"])
     lines.extend(_comparisons(trials, facts))
+    lines.extend(_adaptive(result, facts))
     lines.extend(_execution(trials))
     if delta := facts.get("kernel_comparison"):
         lines.append(

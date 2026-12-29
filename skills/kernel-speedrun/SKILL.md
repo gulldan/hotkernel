@@ -39,12 +39,22 @@ or `experiment="tune"` to test scheduling and fusion. When the service has deadl
 `max_ttft_ms` and/or `max_response_ms` unchanged on each run. Check both raw and on-time
 requests/s on every pass and the baseline recheck. Never invent limits from the results.
 For vLLM with `replay="invariant"`, `tune` also tests BF16 CUDA projections.
+For GPU-specific trials, use `experiment="adaptive"`, `engines=["vllm"]` and
+`replay="invariant"`. Read `architecture.device`, `architecture.priority`
+and `architecture.trials[].phases` for the evidence behind the choices.
+Separate the wait for the first token, including queueing, from subsequent generation.
+The leading candidate can get one extra trial with a different per-step token budget.
+For the top-level `selected` trial, compare its initial run and fresh-engine
+`verification` against the reference and `trials[0].recheck`. Report both rates.
+Check `architecture.trials[].head` even when `precision` is BF16. An FP8 shortlist
+can exclude the best token before BF16 rescoring. Use it only for greedy replay,
+reject any changed token and retest on held-out inputs.
 Use `experiment="kernels"` with vLLM first to isolate projections and scheduling.
 Check `runtime.projections.launched_shapes` before attributing a gain to CUDA.
 Keep each checkpoint and engine in its own process.
 Compare requests/s at fixed concurrency, P95 reply time and full token agreement across
-repeats. If the reference changes its own
-answers, report the instability and keep the current settings. Recommend `selected` only
+repeats. If the reference changes its answers, report the instability and keep
+the current settings. Recommend `selected` only
 when `status="confirmed"`. For saved results, call `explain_result` and read
 `diagnosis.action`, `diagnosis.comparison.failed_checks` and `diagnosis.next_step`.
 Use `suggest_optimizations(result_file=..., configuration=...)` for the exact trial name.

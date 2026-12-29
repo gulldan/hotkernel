@@ -123,12 +123,13 @@ def test_worker_refuses_snapshot_links_outside_cache(
         launch()
 
 
-def test_only_dense_trials_mount_the_fixed_worker_module(
-    launch: Callable[[], list[str]], tmp_path: Path
+@pytest.mark.parametrize("worker", ["DenseWorker", "PrefillWorker", "HeadWorker"])
+def test_only_projection_trials_mount_the_fixed_worker_module(
+    launch: Callable[[], list[str]], tmp_path: Path, worker: str
 ) -> None:
     request = tmp_path / "trial.json"
     plan = json.loads(request.read_bytes())
-    plan["settings"] = {"worker_cls": "hotkernel_dense.DenseWorker"}
+    plan["settings"] = {"worker_cls": f"hotkernel_dense.{worker}"}
     plan["replay"] = "invariant"
     request.write_text(json.dumps(plan), encoding="utf-8")
     argv = launch()
@@ -136,7 +137,7 @@ def test_only_dense_trials_mount_the_fixed_worker_module(
     assert f"type=bind,src={source},dst=/opt/hotkernel/hotkernel_dense.py,readonly" in argv
     assert "--env=PYTHONPATH=/opt/hotkernel" in argv
 
-    plan["settings"] = {}
+    plan["settings"] = {"worker_cls": "hotkernel_dense.Unknown"}
     request.write_text(json.dumps(plan), encoding="utf-8")
     assert not any("hotkernel_dense" in item or "PYTHONPATH" in item for item in launch())
 

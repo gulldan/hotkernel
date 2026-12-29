@@ -37,6 +37,26 @@ def test_help_lists_every_command(
         assert re.search(rf"^\s+{name}\s", out, re.MULTILINE), name
 
 
+def test_adaptive_serving_cli() -> None:
+    args = cli._parser().parse_args(
+        [
+            "optimize-serving",
+            "/models/assistant",
+            "requests.json",
+            "--engines",
+            "vllm",
+            "--experiment",
+            "adaptive",
+            "--replay",
+            "invariant",
+        ]
+    )
+    assert args.tool is cli.optimize_serving
+    assert args.engines == ["vllm"]
+    assert args.experiment == "adaptive"
+    assert args.replay == "invariant"
+
+
 def test_new_cli_parser() -> None:
     a = cli.new_parser().parse_args(
         [

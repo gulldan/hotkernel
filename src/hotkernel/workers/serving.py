@@ -310,9 +310,12 @@ def _runtime(plan: Record, runtime: Any) -> Record:  # noqa: ANN401 -- engine-sp
     if plan["engine"] == "vllm":
         config = runtime.vllm_config.cache_config
         requested = plan["settings"].get("compilation_config", {}).get("pass_config", {})
-        if requested.get("enable_qk_norm_rope_fusion"):
+        if "enable_qk_norm_rope_fusion" in requested:
             effective = getattr(runtime.vllm_config.compilation_config, "pass_config", None)
-            if getattr(effective, "enable_qk_norm_rope_fusion", None) is not True:
+            if (
+                getattr(effective, "enable_qk_norm_rope_fusion", None)
+                is not requested["enable_qk_norm_rope_fusion"]
+            ):
                 msg = "Engine did not activate the QK norm and RoPE fusion pass"
                 raise RuntimeError(msg)
         block = getattr(config, "block_size", None)
@@ -344,12 +347,30 @@ async def _measure(
 ) -> tuple[list[Record], Record]:
     runs = await _replay(plan, data, query, runtime)
     metadata = _runtime(plan, runtime)
-    if plan["settings"].get("worker_cls") == "hotkernel_dense.DenseWorker":
+    if plan["settings"].get("worker_cls") in (
+        "hotkernel_dense.DenseWorker",
+        "hotkernel_dense.PrefillWorker",
+        "hotkernel_dense.HeadWorker",
+    ):
         (stats,) = await runtime.collective_rpc("projection_stats")
         if not stats["launched_shapes"]:
             msg = "No active projections in this worker."
             raise RuntimeError(msg)
         metadata["projections"] = stats
+    if plan.get("adaptive"):
+        import torch  # noqa: PLC0415
+
+        props = torch.cuda.get_device_properties(0)
+        metadata["device"] = {
+            "sm": props.major * 10 + props.minor,
+            "sms": props.multi_processor_count,
+            "l2_bytes": props.L2_cache_size,
+            "shared_bytes": props.shared_memory_per_block_optin,
+            "cuda": bool(torch.version.cuda),
+        }
+        config = runtime.vllm_config.compilation_config
+        fusion = getattr(getattr(config, "pass_config", None), "enable_qk_norm_rope_fusion", None)
+        metadata["qk_rope_fusion"] = fusion if isinstance(fusion, bool) else None
     return runs, metadata
 
 

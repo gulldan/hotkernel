@@ -53,6 +53,44 @@ _SEARCH = {
     "trials": "array",
     "summary": "string",
 }
+_PHASES = _object(
+    {
+        "requests": "integer",
+        "ttft_mean_ms": "number",
+        "first_share": "number",
+        "decode_mean_ms": "number",
+        "decode_share": "number",
+        "intervals": "integer",
+        "measured_gaps": "integer",
+    }
+)
+_GPU_TRIAL = _object(
+    {
+        "name": "string",
+        "prefill_budget": "integer",
+        "projection": {"enum": ["engine", "dense", "grouped"]},
+        "head": {"enum": ["bf16", "fp8_shortlist_bf16_rescore"]},
+        "status": {"enum": ["baseline", "confirmed", "rejected", "failed"]},
+    },
+    {"qk_rope_fusion": ["boolean", "null"], "phases": _PHASES},
+)
+_SERVING_ARCHITECTURE = _object(
+    {
+        "device": _object(
+            {
+                "cuda": "boolean",
+                "sm": "integer",
+                "sms": "integer",
+                "l2_bytes": "integer",
+                "shared_bytes": "integer",
+            }
+        ),
+        "priority": {"enum": ["prefill", "decode"]},
+        "dense_supported": "boolean",
+        "fp8_supported": "boolean",
+        "trials": {"type": "array", "items": _GPU_TRIAL},
+    }
+)
 _VERDICT = {
     "verdict": {"enum": ["faster", "slower", "inconclusive", "incorrect", "invalid"]},
     "speedup": ["number", "null"],
@@ -228,9 +266,11 @@ CATALOG = {
     ),
     "optimize_serving": Entry(
         "Tune LLM serving",
-        "Replay matched vLLM and SGLang traffic. Choose nsight to capture and retest hotspots.",
+        "Replay vLLM or SGLang traffic. Use adaptive for GPU-specific vLLM trials or "
+        "nsight to profile and retest hotspots.",
         _RUN,
         _SEARCH,
+        {"architecture": _SERVING_ARCHITECTURE},
     ),
     "record": Entry(
         "Record a verification",
@@ -274,7 +314,10 @@ def _serving_options(fields: Schema) -> None:
     for key in ("memory_fraction", "sglang_memory_fraction"):
         fields[key].update(exclusiveMinimum=0, exclusiveMaximum=1)
     if "experiment" in fields:
-        fields["experiment"]["enum"] = list(plan.EXPERIMENTS)
+        fields["experiment"].update(
+            enum=list(plan.EXPERIMENTS),
+            description="For adaptive, set engines=['vllm'] and replay='invariant'.",
+        )
         fields["seed"].update(minimum=0, maximum=plan.TOKEN_MAX)
         fields["min_speedup"]["exclusiveMinimum"] = 1
 
@@ -308,6 +351,18 @@ def constrain_inputs(tool: Tool) -> None:
     _common_inputs(tool.name, fields)
     if tool.name in {"optimize_serving", "optimize_retrieval"}:
         _serving_options(fields)
+    if tool.name == "optimize_serving":
+        tool.parameters["if"] = {
+            "required": ["experiment"],
+            "properties": {"experiment": {"const": "adaptive"}},
+        }
+        tool.parameters["then"] = {
+            "required": ["engines", "replay"],
+            "properties": {
+                "engines": {"const": ["vllm"]},
+                "replay": {"const": "invariant"},
+            },
+        }
     if tool.name == "optimize_model":
         for key in ("max_loss", "min_agreement"):
             fields[key].update(minimum=0, maximum=1)

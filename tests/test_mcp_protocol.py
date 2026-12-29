@@ -175,10 +175,19 @@ def test_stdio_discovery_calls_errors_and_completion(version: str, tmp_path: Pat
             assert tools["profile"]["annotations"]["openWorldHint"] is True
             assert tools["report_results"]["annotations"]["destructiveHint"] is False
             assert tools["top_kernels"]["annotations"]["readOnlyHint"] is True
-            assert (
-                "nsight"
-                in tools["optimize_serving"]["inputSchema"]["properties"]["experiment"]["enum"]
-            )
+            serving = tools["optimize_serving"]["inputSchema"]
+            assert {"nsight", "adaptive"} <= set(serving["properties"]["experiment"]["enum"])
+            validator = Draft202012Validator(serving)
+            args = {"model": "unused", "workload": "unused", "experiment": "adaptive"}
+            plan = {**args, "engines": ["vllm"], "replay": "invariant"}
+            validator.validate(plan)
+            assert not validator.is_valid(args)
+            assert not validator.is_valid({**plan, "engines": ["vllm", "sglang"]})
+            assert not validator.is_valid({**plan, "replay": "continuous"})
+            success = tools["optimize_serving"]["outputSchema"]["anyOf"][0]
+            architecture = success["properties"]["architecture"]
+            assert "architecture" not in success["required"]
+            assert {"device", "priority", "trials"} <= set(architecture["required"])
             await peer.send(
                 "completion/complete",
                 {
@@ -222,6 +231,39 @@ def test_stdio_discovery_calls_errors_and_completion(version: str, tmp_path: Pat
             Draft202012Validator(tools["memory_transfers"]["outputSchema"]).validate(
                 error["structuredContent"]
             )
+
+    asyncio.run(run())
+
+
+def test_adaptive_serving_guidance_and_validation_over_stdio() -> None:
+    async def run() -> None:
+        params = StdioServerParameters(
+            command=sys.executable, args=["-m", "hotkernel.cli", "--offline"]
+        )
+        async with Client(params, validate_tool_results=True) as client:
+            manual = await client.read_resource("hotkernel://tools/optimize_serving")
+            assert isinstance(manual.contents[0], types.TextResourceContents)
+            assert "experiment=adaptive" in manual.contents[0].text
+            prompt = await client.get_prompt(
+                "bottleneck", {"kind": "serving", "target": "requests.json"}
+            )
+            content = prompt.messages[0].content
+            assert isinstance(content, types.TextContent)
+            assert "experiment='adaptive'" in content.text
+            result = await client.call_tool(
+                "optimize_serving",
+                {
+                    "model": "unused",
+                    "workload": "unused",
+                    "engines": ["vllm"],
+                    "replay": "continuous",
+                    "experiment": "adaptive",
+                },
+            )
+            assert isinstance(result, types.CallToolResult)
+            assert result.is_error
+            assert result.structured_content is not None
+            assert "invariant" in result.structured_content["error"]
 
     asyncio.run(run())
 

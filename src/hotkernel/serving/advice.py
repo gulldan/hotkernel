@@ -388,11 +388,17 @@ def _decision_checks(data: Row, trial: Row) -> Iterator[Row]:
         yield _replay(data, base)
     elif data.get("selected") == trial["name"]:
         q = trial["quality"]
+        shortlist = trial.get("runtime", {}).get("projections", {}).get("shortlist")
         yield _action(
             "validate_candidate",
             "Validate task accuracy",
             f"{q['matches']}/{q['total']} token sequences matched. Task accuracy is unknown.",
-            "Score this configuration and the baseline on the same held-out labeled tasks.",
+            (
+                f"FP8 ranking can miss the best token outside the top {shortlist}. "
+                "Compare greedy replies against the full BF16 head on unseen labeled tasks."
+                if shortlist
+                else "Score this configuration and the baseline on the same held-out labeled tasks."
+            ),
             "Check for regressions in each task before deployment.",
             _DYNAMO,
         )

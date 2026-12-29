@@ -12,8 +12,15 @@ from typing import TYPE_CHECKING, Any
 
 from hotkernel.results import INPUT_ERRORS, read_json
 from hotkernel.runtime import process, toolchain
-from hotkernel.serving.measurement import best_confirmed, measure, valid_projections, verdict
-from hotkernel.serving.plan import DENSE_WORKER, Trial
+from hotkernel.serving.architecture import (
+    adaptive_trials,
+    architecture_report,
+    check_device,
+    check_projection,
+    refine_budget,
+)
+from hotkernel.serving.measurement import best_confirmed, measure, verdict
+from hotkernel.serving.plan import Trial
 from hotkernel.serving.prefix import prefix_budget
 from hotkernel.serving.profile import read_profile
 
@@ -33,6 +40,7 @@ _FAILURES = {
     "dense projections require": "Use batch invariance on a CUDA GPU with BF16 support",
     "no eligible projections": "No eligible BF16 projections in this model",
     "no active projections": "The worker did not execute the projection kernel",
+    "no eligible unquantized output head": "Model lacks a compatible output head for FP8",
     "illegal memory access": "CUDA reported an illegal memory access",
     "leave no gpu memory for the kv cache": "SGLang has no memory left for its KV cache",
     "out of memory": "Insufficient memory",
@@ -71,11 +79,7 @@ def _check_execution(trial: Trial, raw: Result) -> None:
     if any("peak" not in run for run in raw["runs"]):
         msg = "Missing measured client concurrency."
         raise ValueError(msg)
-    if trial.settings.get("worker_cls") != DENSE_WORKER:
-        return
-    if not valid_projections(raw.get("runtime", {}).get("projections")):
-        msg = "Missing or invalid CUDA projection counts."
-        raise ValueError(msg)
+    check_projection(trial.settings, raw.get("runtime", {}))
 
 
 @dataclass
@@ -92,6 +96,7 @@ class Runner:
     reference: list[Tokens] | None = None
     versions: dict[str, tuple[str, str]] = field(default_factory=dict)
     _nsys: str | None = field(default=None, init=False)
+    _device: Result | None = field(default=None, init=False)
 
     def capture(
         self,
@@ -119,6 +124,7 @@ class Runner:
             "concurrency": self.search.concurrency,
             "repeats": self.search.repeats,
             "timeout_s": self.search.timeout,
+            **({"adaptive": True} if self.search.experiment == "adaptive" else {}),
         }
         if batches is not None:
             plan["batches"] = batches
@@ -182,6 +188,8 @@ class Runner:
             msg = "Workers reported different GPUs."
             raise ValueError(msg)
         _check_execution(trial, raw)
+        if plan.get("adaptive"):
+            self._device = check_device(trial.settings, raw["runtime"], self._device)
         versions = raw["version"], raw["torch"]
         if self.versions.setdefault(trial.engine, versions) != versions:
             msg = "Engine or PyTorch version changed during the search."
@@ -235,10 +243,9 @@ class Runner:
             return {**asdict(trial), "status": "failed", "reason": str(exc)}
         return row
 
-    def _recheck(self, config: Trial, trials: list[Result]) -> None:
-        baseline = trials[0]
+    def _repeat(self, config: Trial, index: int) -> Result:
         try:
-            raw = self.capture(config, len(trials))
+            raw = self.capture(config, index)
             stats, _ = measure(
                 raw,
                 self.workload,
@@ -248,11 +255,34 @@ class Runner:
                 limits=self.limits,
             )
         except INPUT_ERRORS as exc:
-            stats = {"error": str(exc)}
-        baseline["recheck"] = stats
+            return {"error": str(exc)}
+        return stats
+
+    def _recheck(self, config: Trial, trials: list[Result]) -> None:
+        baseline = trials[0]
+        baseline["recheck"] = self._repeat(config, len(trials))
         for row in trials:
             if row["status"] == "confirmed":
                 verdict(row, baseline, self.search.min_speedup)
+        if self.search.experiment == "adaptive":
+            index = len(trials) + 1
+            while (best := best_confirmed(trials)) is not None:
+                chosen = Trial(best["engine"], best["name"], best["settings"])
+                if self.progress is not None:
+                    self.progress(f"Verifying {chosen.name} in a fresh engine")
+                best["verification"] = self._repeat(chosen, index)
+                verdict(best, baseline, self.search.min_speedup)
+                if best["status"] == "confirmed":
+                    break
+                index += 1
+
+    def _announce(self, trial: Trial, index: int, remaining: int) -> None:
+        if self.progress is None:
+            return
+        if self.search.experiment == "adaptive" and not index:
+            self.progress(f"Measuring {trial.name} to choose GPU trials")
+        else:
+            self.progress(f"Testing {trial.name} ({index + 1}/{index + 1 + remaining})")
 
     def _trials(self, configs: list[Trial]) -> list[Result]:
         pending = deque(configs)
@@ -261,8 +291,7 @@ class Runner:
         while pending:
             config = pending.popleft()
             i = len(trials)
-            if self.progress is not None:
-                self.progress(f"Testing {config.name} ({i + 1}/{i + 1 + len(pending)})")
+            self._announce(config, i, len(pending))
             row = self.trial(config, i, trials[0] if trials else None)
             trials.append(row)
             if self.progress is not None:
@@ -271,6 +300,8 @@ class Runner:
                 self.progress(f"{config.name}  {outcome}")
             if not i and row["status"] == "failed":
                 break
+            if not i and self.search.experiment == "adaptive":
+                pending.extend(adaptive_trials(config, self.workload, row))
             if (
                 self.search.experiment == "nsight"
                 and config in configs
@@ -302,6 +333,10 @@ class Runner:
         trials = self._trials(configs)
         if trials[0]["status"] == "failed":
             return {"error": "Baseline failed. " + trials[0]["reason"], "trials": trials}
+        if self.search.experiment == "adaptive" and (probe := refine_budget(trials)):
+            if self.progress is not None:
+                self.progress(f"Testing {probe.name} for the measured latency split")
+            trials.append(self.trial(probe, len(trials), trials[0]))
         if any(row["status"] == "confirmed" for row in trials):
             reference = configs[0]
             if self.progress is not None:
@@ -314,6 +349,11 @@ class Runner:
             )
         return {
             "kind": "serving",
+            **(
+                {"architecture": architecture_report(trials)}
+                if self.search.experiment == "adaptive"
+                else {}
+            ),
             **({"latency_limits": self.limits} if self.limits is not None else {}),
             "status": "confirmed" if best is not None else "keep_baseline",
             "selected": best["name"] if best is not None else None,

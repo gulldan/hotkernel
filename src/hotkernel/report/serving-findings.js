@@ -134,7 +134,29 @@ function servingFinding(run, trial, action) {
           label: "Unstable",
         },
       );
-    case "validate_candidate":
+    case "validate_candidate": {
+      if (trial.verification?.metrics && trial.name === run.selected) {
+        const repeat = trial.verification;
+        const first = m.requests_per_second;
+        const second = repeat.metrics.requests_per_second;
+        const original = baseline.metrics.requests_per_second;
+        const maximum = Math.max(original, first, second);
+        const matched = q.matches + repeat.quality.matches;
+        const total = q.total + repeat.quality.total;
+        return {
+          highlight: count(matched) + "/" + count(total),
+          title: "exact replies across two launches",
+          bars: [
+            ["Baseline", original],
+            ["Selected", first],
+            ["After restart", second],
+          ].map(([label, v]) => ({
+            label,
+            value: fmt(v, 2) + "\u00a0req/s",
+            fraction: v / maximum,
+          })),
+        };
+      }
       return {
         title: "Validate accuracy on fresh prompts",
         bars: [
@@ -142,6 +164,7 @@ function servingFinding(run, trial, action) {
           meter("Repeatable prompts", q.repeatable, q.prompts),
         ],
       };
+    }
     case "decode":
     case "first_token": {
       const before = kind === "first_token";

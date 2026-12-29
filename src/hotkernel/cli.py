@@ -261,7 +261,10 @@ def _serving_command(
         "--experiment",
         choices=EXPERIMENTS,
         default="tune",
-        help="Use nsight for profile-guided trials or scheduler for prefill budgets.",
+        help=(
+            "Use adaptive for GPU-specific trials with --engines vllm --replay invariant, "
+            "nsight for profile-guided trials or scheduler for prefill budgets."
+        ),
     )
     parser.add_argument("--seed", type=int, default=42, help="Engine and Python hash seed.")
     parser.add_argument(

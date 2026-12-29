@@ -17,6 +17,13 @@ function showServing(run, runIndex) {
   let focus = complete.find((t) => t.name === facts.reviewed_configuration) ?? baseline;
   const comparing = complete.length > 1;
   const winner = run.trials.find((t) => t.name === run.selected);
+  const paths = new Map(run.architecture?.trials.map((item) => [item.name, item]));
+  function trialLabel(trial) {
+    const path = paths.get(trial.name);
+    if (path?.head === "fp8_shortlist_bf16_rescore")
+      return "FP8 → BF16 · " + count(path.prefill_budget) + "\u00a0tokens";
+    return trial.name;
+  }
   const number = (v, places = 1) =>
     v >= 10000
       ? v.toLocaleString("en-US", { notation: "compact", maximumSignificantDigits: 4 })
@@ -230,10 +237,7 @@ function showServing(run, runIndex) {
       for (const item of items) add(control, "option", item);
       return control;
     }
-    const config = picker(
-      "Task configuration",
-      choices.map((t) => t.name),
-    );
+    const config = picker("Task configuration", choices.map(trialLabel));
     if (config) {
       config.selectedIndex = complete.indexOf(focus);
       config.onchange = () => inspect(config.selectedIndex);
@@ -323,7 +327,7 @@ function showServing(run, runIndex) {
       keyLabel.replaceChildren();
       if (paired) {
         add(keyLabel, "span", baseline.name, "srv-ref-label");
-        add(keyLabel, "span", trial.name, "srv-focus-label");
+        add(keyLabel, "span", trialLabel(trial), "srv-focus-label");
       }
       const equal = groups.every((g) => g.prompts === groups[0].prompts);
       const size = (g) => count(g.prompts) + (g.prompts === 1 ? " prompt" : " prompts");
@@ -380,7 +384,7 @@ function showServing(run, runIndex) {
         "p",
         [
           facts.model_label,
-          run.precision,
+          run.architecture ? run.precision + " reference" : run.precision,
           run.gpu,
           count(run.requests) + "\u00a0prompts × " + count(run.repeats) + "\u00a0passes",
           "Up to " + count(run.concurrency) + "\u00a0active",
@@ -388,6 +392,15 @@ function showServing(run, runIndex) {
           .filter(Boolean)
           .join(" · "),
       );
+      if (run.architecture) {
+        const { sm, sms, l2_bytes } = run.architecture.device;
+        const phase = run.architecture.priority === "decode" ? "generation" : "prompt processing";
+        add(
+          panel,
+          "p",
+          `SM ${sm} · ${sms} multiprocessors · ${number(l2_bytes / 1048576)}\u00a0MiB L2. Client latency guided the search toward ${phase}.`,
+        );
+      }
       if (imported)
         add(panel, "p", "Saved traces. Compare rates only within the same replay mode.");
       add(panel, "p", keepUnits(facts.headline + ". " + facts.next_step));
@@ -556,7 +569,7 @@ function showServing(run, runIndex) {
   function options(label, parent) {
     const select = add(parent, "select");
     select.setAttribute("aria-label", label);
-    for (const item of complete) add(select, "option", item.name);
+    for (const item of complete) add(select, "option", trialLabel(item)).title = item.name;
     select.selectedIndex = complete.indexOf(focus);
     return select;
   }
@@ -679,6 +692,20 @@ function showServing(run, runIndex) {
         "p",
         `${ratio(q.repeatable, q.prompts)} prompts produced the same output across passes.`,
       );
+      const path = paths.get(trial.name);
+      if (path) {
+        const fusion = path.qk_rope_fusion;
+        const labels = [count(path.prefill_budget) + "\u00a0tokens per step"];
+        if (fusion !== null) labels.push("QK + RoPE switch " + (fusion ? "on" : "off"));
+        add(info, "p", labels.join(" · "));
+        const size = trial.runtime.projections?.shortlist;
+        if (size)
+          add(
+            info,
+            "p",
+            `Greedy only. FP8 selects ${size} tokens for BF16 scoring and can miss the best token.`,
+          );
+      }
       if (trial !== baseline && q.stable_prompts > 0 && q.stable_prompts < q.prompts)
         add(
           info,
@@ -724,7 +751,7 @@ function showServing(run, runIndex) {
     };
     const row = add(panel, "details", "", "srv-row");
     const line = add(row, "summary", "", "srv-grid");
-    add(line, "span", name, "srv-name");
+    add(line, "span", trialLabel(trial), "srv-name").title = name;
     breakdown(trial, row);
     if (status === "failed") {
       line.classList.add("srv-failed");
@@ -760,14 +787,17 @@ function showServing(run, runIndex) {
     for (const t of complete.slice(1).sort((a, b) => b.speedup - a.speedup)) configRow(t);
     for (const t of run.trials.filter((entry) => entry.status === "failed")) configRow(t);
   }
-  if (baseline.recheck) {
-    const replay = baseline.recheck;
+  for (const [label, replay] of [
+    ["Baseline recheck", baseline.recheck],
+    ["Selected after restart", winner?.verification],
+  ]) {
+    if (!replay) continue;
     add(
       panel,
       "p",
-      replay.error
+      "error" in replay
         ? "The baseline recheck failed. Keep the original settings."
-        : `Baseline recheck · ${rate(replay.metrics.requests_per_second)} · p95 ${time(replay.metrics.p95_ms)} · ${ratio(replay.quality.matches, replay.quality.total)} exact matches`,
+        : `${label} · ${rate(replay.metrics.requests_per_second)} · p95 ${time(replay.metrics.p95_ms)} · ${ratio(replay.quality.matches, replay.quality.total)} exact matches`,
       "note",
     );
   }
@@ -831,6 +861,17 @@ function showServing(run, runIndex) {
         q.matches / q.total,
         q.matches < q.total,
       );
+    const check = focus.verification;
+    if (check?.quality) {
+      const { matches, total } = check.quality;
+      detailLine(
+        stats,
+        "Exact after restart",
+        ratio(matches, total),
+        matches / total,
+        matches < total,
+      );
+    }
     detailLine(
       stats,
       "At output limit",

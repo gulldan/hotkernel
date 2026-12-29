@@ -147,6 +147,25 @@ def _metrics(runs: list[Result], workload: Workload, limits: Limits | None) -> R
     }
 
 
+def phase_metrics(metrics: Result) -> Result:
+    """Split mean client latency using the share of time summed across all responses.
+
+    Time to first token includes queueing and prompt processing. The remaining time
+    includes stream completion even when the engine coalesces token updates.
+    """
+    first = metrics["first_share"]
+    mean = metrics["mean_ms"]
+    return {
+        "requests": metrics["total"],
+        "ttft_mean_ms": mean * first,
+        "first_share": first,
+        "decode_mean_ms": mean * (1 - first),
+        "decode_share": 1 - first,
+        "intervals": metrics["intervals"],
+        "measured_gaps": metrics["measured_gaps"],
+    }
+
+
 def _categories(
     runs: list[Result],
     workload: Workload,
@@ -248,12 +267,17 @@ def measure(  # noqa: PLR0913 -- explicit replay contract and optional client li
     return stats, responses
 
 
-def valid_projections(counts: object) -> bool:
-    """Require a positive number of executed shapes within the eligible layer count."""
+def valid_projections(counts: object, *, prefill: bool = False) -> bool:
+    """Require evidence of the requested projection path and bound its layout count."""
     if not isinstance(counts, dict):
         return False
     layers, shapes = counts.get("eligible_layers"), counts.get("launched_shapes")
-    return type(layers) is int and type(shapes) is int and 0 < shapes <= layers
+    if not (type(layers) is int and type(shapes) is int and 0 < shapes <= layers):
+        return False
+    if prefill or "prefill_shapes" in counts:
+        larger = counts.get("prefill_shapes")
+        return type(larger) is int and 0 < larger <= shapes
+    return True
 
 
 def below_target_passes(candidate: Result, baseline: Result, minimum: float) -> list[int]:
@@ -281,7 +305,7 @@ def _recheck(candidate: Result, replay: Result, minimum: float) -> dict[str, str
     return {}
 
 
-def failed_checks(candidate: Result, baseline: Result, minimum: float) -> dict[str, str]:
+def _pass_checks(candidate: Result, baseline: Result, minimum: float) -> dict[str, str]:
     """Use the same criteria and failure codes for ranking, summaries and reports."""
     checks = {}
     observed = baseline["quality"]
@@ -305,6 +329,26 @@ def failed_checks(candidate: Result, baseline: Result, minimum: float) -> dict[s
         checks["cache_hits"] = "Cold-start prefix hits were not verified in every pass"
     if not checks and "recheck" in baseline:
         return _recheck(candidate, baseline["recheck"], minimum)
+    return checks
+
+
+def failed_checks(candidate: Result, baseline: Result, minimum: float) -> dict[str, str]:
+    """Reapply the same gates to the independent restart of an adaptive winner."""
+    checks = _pass_checks(candidate, baseline, minimum)
+    if "verification" not in candidate:
+        return checks
+    restart = candidate["verification"]
+    if "error" in restart:
+        checks["restart"] = "Could not verify the candidate in a fresh engine"
+        return checks
+    again = _pass_checks({**restart, "settings": candidate["settings"]}, baseline, minimum)
+    if again:
+        checks["restart"] = "Fresh engine failed. " + ". ".join(again.values())
+    elif not checks:
+        expected = baseline["quality"].get("output_sha256")
+        runs = (candidate, restart, baseline.get("recheck", baseline))
+        if not expected or any(r.get("quality", {}).get("output_sha256") != expected for r in runs):
+            checks["restart"] = "Fresh engine could not confirm the baseline responses"
     return checks
 
 

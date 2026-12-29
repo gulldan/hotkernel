@@ -14,6 +14,7 @@ const titles = runs.map((r, i) => {
       }
       if (r.experiment === "prefix") return "Prefix test · " + r.requests;
       if (r.experiment === "scheduler") return "Prefill budgets";
+      if (r.experiment === "adaptive") return "Adaptive vLLM";
       if (r.experiment === "nsight") return "CUDA tuning";
       if (r.experiment === "control")
         return "Repeatability · " + (r.trials[0].engine === "sglang" ? "SGLang" : "vLLM");

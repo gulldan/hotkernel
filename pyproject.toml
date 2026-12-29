@@ -48,6 +48,9 @@ only-include = [
   "pyproject.toml", "uv.lock", "package.json", "bun.lock", "biome.json",
 ]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

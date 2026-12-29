@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 _EXPECTATIONS = {
     "type": "expected type {}",
+    "const": "use {}",
     "minimum": "use at least {}",
     "maximum": "use at most {}",
     "exclusiveMinimum": "use a value greater than {}",

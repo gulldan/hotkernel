@@ -43,6 +43,7 @@ Linux CPU 工具无需 GPU。用 `cpu-info` 查看可用的逻辑处理器，用
 逐轮核对输出校验值，无需 GPU。
 对于并发请求，可用 `optimize_serving` [调优 vLLM 和 SGLang](docs/serving.md)。
 工具以列表中的首个引擎为基准，在相同的提示词和输出长度上限下比较吞吐量、P95 延迟和逐词元一致性。
+对于 vLLM，[`adaptive` 模式](docs/serving.md#choose-trials-for-the-gpu) 会根据 GPU 能力、首个词元的等待时间和后续生成耗时选择实验。
 
 详见 [E5 示例与自定义模型接口](docs/model-optimization.md)。
 

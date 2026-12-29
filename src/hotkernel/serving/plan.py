@@ -15,7 +15,7 @@ from hotkernel.profiling.patterns import kernel_category
 from hotkernel.serving.prefix import overlaps
 
 ENGINES = ("vllm", "sglang")
-EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler", "nsight")
+EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler", "nsight", "adaptive")
 SGLANG_BACKENDS = (
     "auto",
     "flashinfer",
@@ -28,6 +28,9 @@ SGLANG_BACKENDS = (
 )
 REPLAY_MODES = ("continuous", "fixed", "invariant")
 DENSE_WORKER = "hotkernel_dense.DenseWorker"
+PREFILL_WORKER = "hotkernel_dense.PrefillWorker"
+HEAD_WORKER = "hotkernel_dense.HeadWorker"
+PROJECTION_WORKERS = (DENSE_WORKER, PREFILL_WORKER, HEAD_WORKER)
 MAX_CONCURRENCY = 64
 MIN_REPEATS = 2
 MAX_REPEATS = 10
@@ -242,17 +245,7 @@ class Search:
         if self.sglang_backend not in SGLANG_BACKENDS:
             msg = "Use auto or a supported SGLang attention backend."
             raise ValueError(msg)
-        if self.experiment not in EXPERIMENTS:
-            msg = "Choose tune, control, prefix, scheduler, kernels or nsight for experiment."
-            raise ValueError(msg)
-        if self.replay not in REPLAY_MODES or not _token(self.seed):
-            msg = "Choose continuous, fixed or invariant replay and a nonnegative 31-bit seed."
-            raise ValueError(msg)
-        if self.experiment == "kernels" and (
-            self.engines[0] != "vllm" or self.replay != "invariant"
-        ):
-            msg = "The kernels experiment requires vLLM first and invariant replay."
-            raise ValueError(msg)
+        self._validate_experiment()
         if self.kv_cache_mib is not None and (
             type(self.kv_cache_mib) is not int or self.kv_cache_mib <= 0
         ):
@@ -264,6 +257,24 @@ class Search:
             or self.min_speedup <= 1
         ):
             msg = "Use memory_fraction in (0, 1) and a finite min_speedup >1."
+            raise ValueError(msg)
+
+    def _validate_experiment(self) -> None:
+        if self.experiment not in EXPERIMENTS:
+            msg = f"Choose one of {', '.join(EXPERIMENTS)} for experiment."
+            raise ValueError(msg)
+        if self.replay not in REPLAY_MODES or not _token(self.seed):
+            msg = "Choose continuous, fixed or invariant replay and a nonnegative 31-bit seed."
+            raise ValueError(msg)
+        if self.experiment == "adaptive" and (
+            self.engines != ("vllm",) or self.replay != "invariant"
+        ):
+            msg = "The adaptive experiment requires engines=['vllm'] and invariant replay."
+            raise ValueError(msg)
+        if self.experiment == "kernels" and (
+            self.engines[0] != "vllm" or self.replay != "invariant"
+        ):
+            msg = "The kernels experiment requires vLLM first and invariant replay."
             raise ValueError(msg)
 
     @property
@@ -299,7 +310,7 @@ class Search:
                 and self.replay == "invariant"
                 and self.experiment in ("kernels", "tune")
             ):
-                trials.extend(_projection_trials(control, workload))
+                trials.extend(projection_trials(control, workload))
             elif self.experiment == "prefix" and any(workload.overlap):
                 settings = control.settings | (
                     {"enable_prefix_caching": True}
@@ -433,7 +444,7 @@ def _scheduler_trials(control: Trial, chunk: int, workload: Workload) -> list[Tr
     ]
 
 
-def _projection_trials(control: Trial, workload: Workload) -> list[Trial]:
+def projection_trials(control: Trial, workload: Workload) -> list[Trial]:
     """Compare the two changes independently, then measure their interaction."""
     settings = control.settings
     clients = settings["max_num_seqs"]

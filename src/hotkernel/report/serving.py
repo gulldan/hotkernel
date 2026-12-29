@@ -8,6 +8,7 @@ import statistics
 from typing import Any
 
 from hotkernel.results import nonnegative
+from hotkernel.serving.architecture import validate_architecture
 from hotkernel.serving.latency import validate_limits
 from hotkernel.serving.measurement import best_confirmed, valid_projections, verdict
 from hotkernel.serving.plan import EXPERIMENTS
@@ -106,6 +107,8 @@ def _divergence(quality: Record, data: Record) -> bool:
 
 
 def _stable(quality: Record, data: Record) -> bool:
+    if data.get("experiment") == "adaptive" and "output_sha256" not in quality:
+        return False
     if "output_sha256" in quality:
         hashes = quality["output_sha256"]
         if not (
@@ -157,6 +160,14 @@ def _measurements(trial: Record, data: Record) -> bool:
     )
 
 
+def _repeat(result: object, data: Record) -> bool:
+    if not isinstance(result, dict):
+        return False
+    if "error" in result:
+        return isinstance(result["error"], str)
+    return _measurements(result, data)
+
+
 def _trial(trial: Record, data: Record) -> bool:
     observed = data.get("experiment") == "analysis"
     runtime = trial.get("runtime", {})
@@ -170,6 +181,15 @@ def _trial(trial: Record, data: Record) -> bool:
         and trial["name"].strip()
         and isinstance(trial["settings"], dict)
         and isinstance(trial["reason"], str)
+        and (
+            "verification" not in trial
+            or (
+                data.get("experiment") == "adaptive"
+                and trial["status"] in {"confirmed", "rejected"}
+                and "recheck" in data["trials"][0]
+                and _repeat(trial["verification"], data)
+            )
+        )
     ):
         return False
     if trial["status"] == "failed":
@@ -183,17 +203,10 @@ def _trial(trial: Record, data: Record) -> bool:
         return False
     quality = trial["quality"]
     if trial["status"] == "baseline":
-        recheck = trial.get("recheck")
         return bool(
             trial["speedup"] == 1
             and quality["matches"] == quality["total"]
-            and (
-                "recheck" not in trial
-                or (
-                    isinstance(recheck, dict)
-                    and (isinstance(recheck.get("error"), str) or _measurements(recheck, data))
-                )
-            )
+            and ("recheck" not in trial or _repeat(trial["recheck"], data))
         )
     if observed:
         base = data["trials"][0]["metrics"]["requests_per_second"]
@@ -437,11 +450,24 @@ def _profiles(data: Record) -> bool:
     return True
 
 
+def _architecture(data: Record) -> bool:
+    if data.get("experiment") != "adaptive":
+        return "architecture" not in data
+    if (
+        not isinstance(data.get("architecture"), dict)
+        or "prefix" not in data
+        or "context" not in data
+    ):
+        return False
+    validate_architecture(data)
+    return True
+
+
 def validate_serving(data: Record) -> None:
     """Reject incomplete trials and recommendations contradicted by their measurements."""
     msg = "Incomplete or inconsistent optimize_serving result."
     try:
-        if _valid(data):
+        if _valid(data) and _architecture(data):
             return
     except (TypeError, ValueError, KeyError, IndexError, ArithmeticError, AttributeError) as exc:
         raise ValueError(msg) from exc

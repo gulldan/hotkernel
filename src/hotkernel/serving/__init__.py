@@ -108,16 +108,23 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     Try scheduling, chunking, fusion and CUDA Graph settings at fixed concurrency.
     Use experiment=control to check repeatability, prefix for off vs reset-per-pass
     cache, scheduler to isolate prefill token budgets, or tune for scheduling
-    and fusion. With vLLM and replay=invariant,
-    tune also tests compatible BF16 CUDA projections. Use experiment=kernels
-    to isolate projections, scheduling and both together against vLLM first.
+    and fusion. Use experiment=adaptive with engines=["vllm"] and replay=invariant
+    to choose trials from GPU capabilities and observed request timing. Read
+    architecture.device, architecture.priority and architecture.trials[].phases.
+    First-token latency includes queueing.
+    Adaptive can test prompt budgets, BF16 projections, fusion and an FP8
+    shortlist with BF16 rescoring. Shortlisting can miss the best token.
+    Use only for greedy replay and reject any changed token.
+    With vLLM and replay=invariant, tune also tests compatible BF16 CUDA
+    projections. Use experiment=kernels with vLLM first to isolate projections,
+    scheduling and both together.
     Use experiment=nsight to trace a separate warmed pass of each engine control
     and the winner with local Nsight Systems. Inspect trials[].nsight for ranked
     kernel symbols and possible fusion chains. Test supported changes on the same
     inputs. Only unprofiled runs decide speed and exact token agreement.
-    Replay continuous refills slots, fixed waits
-    for whole waves, invariant requests batch-independent engine kernels. All use
-    greedy BF16 and alternate order. Use sglang_backend=auto or a compatible backend.
+    Replay continuous refills slots, fixed waits for whole waves, and invariant
+    requests batch-independent kernels. All use a greedy BF16 reference and
+    alternate request order. Use sglang_backend=auto or a compatible backend.
     Verify actual repeatability regardless of mode. Use by_category only for public
     category labels to inspect latency, output limits and agreement per task.
     Set max_model_len for the tested window including the response budget.

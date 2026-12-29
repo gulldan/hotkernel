@@ -240,6 +240,57 @@ of measurements. The image and PyPI package can ship different CUDA, PyTorch
 or Transformers builds even at the same engine version. Recheck token equality
 and throughput separately after upgrades.
 
+## Choose trials for the GPU
+
+Use `experiment="adaptive"` with `engines=["vllm"]` and `replay="invariant"`.
+HotKernel checks reference repeatability and selects trials using the worker's
+GPU capabilities and request timings. No Nsight installation is required.
+
+```python
+optimize_serving(model="/models/assistant", workload="/data/requests.json",
+                 engines=["vllm"], experiment="adaptive", replay="invariant",
+                 concurrency=16, repeats=4, seed=42, min_speedup=1.03,
+                 save="results/adaptive.json")
+report_results(results=["results/adaptive.json"], output="results/adaptive.html")
+```
+
+The equivalent CLI options are `--experiment adaptive --engines vllm --replay invariant`.
+Read `architecture.device` and `architecture.trials[].phases`. If at least
+half the total response time follows the first token, `architecture.priority`
+is `decode`. HotKernel then tests the output layer before grouped prompt
+processing when both qualify. First-token latency includes queueing and
+the remaining time includes stream completion.
+
+| Trial | What to check |
+| --- | --- |
+| Prompt processing | Try a different token budget or group BF16 projections to reuse weights across prompt rows. Check first-token latency and gaps between tokens. |
+| Generation | Compare BF16 projection kernels and the query/key normalization and rotary embedding (RoPE) fusion switch. A compiler setting alone cannot confirm fusion. |
+| Output layer | An extra FP8 copy of the output weights selects 32 candidates. The worker keeps the BF16 weights to rescore them. |
+
+The CUDA trials require SM 80 or later and at least 96 KiB of shared memory
+per block. The FP8 trial also requires SM 89 or later and a single-rank,
+unpadded, bias-free output layer with compatible BF16 weights. For batches
+larger than 16 rows it uses the full projection. An incompatible layer or
+an unused kernel cannot qualify an experiment.
+
+**Precision.** The top-level `precision` describes the BF16 reference. Check
+`architecture.trials[].head` for FP8 shortlisting and `trials[].runtime.projections`
+for kernel launches. The shortlist can miss the best token. Use it only for
+greedy replay. Shortlisting changes sampling probabilities. Check task
+accuracy separately on unseen prompts with known answers.
+
+**Token budget.** HotKernel can run one extra trial with the leading eligible
+configuration. It halves the per-step budget if at least half that trial's
+response time followed the first token. Otherwise it doubles the budget.
+Prompt lengths, context window and output limits stay fixed.
+
+**Confirmation.** Use `selected` only when `status="confirmed"`. Report the
+selected trial's initial rate and its `verification` rate from a fresh engine.
+Both must pass the [same checks](#decide-whether-to-switch) against the
+reference and `trials[0].recheck`. Read `diagnosis.comparison.restart` for
+the second launch and `diagnosis.comparison.combined` for total requests
+divided by total replay time. Compare ordinary continuous vLLM separately.
+
 ## Profile and test serving changes
 
 Run on an idle GPU with `nsys` installed. Use the same checkpoint, tokenized
@@ -327,6 +378,7 @@ answers changed. Score task accuracy separately.
 | `control` | Only the tuned reference of each requested engine runs. Start here to check repeatability. |
 | `prefix` | Compare each reference with prefix caching enabled. Skip the cache variant if no prompts share a start. |
 | `scheduler` | Compare prompt token budgets within one engine. Keep graph sizes, fusion, memory settings and weights fixed. |
+| [`adaptive`](#choose-trials-for-the-gpu) | Choose vLLM trials from GPU capabilities and measured request timing. Requires vLLM alone and invariant replay. |
 | `nsight` | Profile each warmed control, test supported changes and trace the winner. |
 | `kernels` | Isolate BF16 projections and prompt scheduling. Requires vLLM first and invariant replay. |
 | `tune` (default) | Test scheduling, CUDA graphs, chunking and fusion. Includes projection trials for invariant vLLM. |
@@ -550,6 +602,11 @@ Recommend `selected` only when `status="confirmed"`. Every applicable condition 
 If a candidate passes, HotKernel repeats the baseline after the search to check
 for performance drift. A recommendation must pass against both baseline runs.
 The second run must reproduce the first run's outputs.
+
+In `adaptive`, HotKernel also restarts the leading eligible configuration.
+If verification fails, it records a `restart` failure and tries the next
+eligible configuration. A trial marked `confirmed` may still lack a restart.
+Always use the top-level `selected` to identify the verified configuration.
 
 A response that reaches its token limit without an end token counts as a limit hit.
 Exact agreement covers only the generated tokens. Concurrent batches can change

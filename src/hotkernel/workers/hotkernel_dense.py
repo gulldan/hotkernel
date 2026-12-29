@@ -3,6 +3,7 @@
 import torch
 import triton
 import triton.language as tl
+from typing_extensions import override
 from vllm import envs
 from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -12,18 +13,23 @@ from vllm.v1.worker.gpu_worker import Worker
 _MATRIX_DIMS = 2
 _ROW_TILE = 16
 _WIDE_TILE = 128
+_PREFILL_ROWS = 32
+_MAX_GROUP = 8
 _K = 64  # Match vLLM's invariant BF16 reduction order across all batch sizes.
 _INDEX_LIMIT = 2**31
 _MAX_GRID_Y = 65535
 _MIN_SHARED = 96 * 1024
 _BF16_CAPABILITY = 8
 _launched: set[tuple[int, int]] = set()
+_prefill_launched: set[tuple[int, int]] = set()
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
-def _linear(x, w, y, m, n, k, bm: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917
-    row = tl.program_id(1) * bm + tl.arange(0, bm)
-    col = tl.program_id(0) * bn + tl.arange(0, bn)
+def _linear(x, w, y, m, n, k, bm: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr, group: tl.constexpr = 1):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
+    # Nearby programs reuse one weight tile across a group of prompt rows.
+    pid = tl.program_id(0)
+    row = (tl.program_id(1) * group + pid % group) * bm + tl.arange(0, bm)
+    col = (pid // group) * bn + tl.arange(0, bn)
     offsets = tl.arange(0, bk)
     a = x + tl.where(row < m, row, 0)[:, None] * k + offsets[None, :]
     b = w + col[:, None] * k + offsets[None, :]
@@ -45,6 +51,20 @@ def _tile(m: int, n: int, sms: int) -> tuple[int, int, int, int]:
     return rows, columns, 4, 3
 
 
+def _prefill_tile(m: int, n: int, sms: int) -> tuple[int, int, int, int]:
+    """Reserve wide tiles for grids that can keep the multiprocessors occupied."""
+    if m <= _ROW_TILE:
+        return _tile(m, n, sms)
+    rows = _PREFILL_ROWS if m <= _PREFILL_ROWS else 64
+    if m >= _WIDE_TILE and (m // _WIDE_TILE) * (n // 64) >= 2 * sms:
+        rows = _WIDE_TILE
+    blocks = triton.cdiv(m, rows)
+    if rows == _WIDE_TILE and n % _WIDE_TILE == 0 and blocks * (n // _WIDE_TILE) >= 2 * sms:
+        return rows, _WIDE_TILE, 8, 3
+    columns = next((b for b in (64, 32) if n % b == 0 and blocks * (n // b) >= sms), 16)
+    return rows, columns, 2 if rows == _PREFILL_ROWS else 4, 3
+
+
 def _eligible(weight: torch.Tensor) -> bool:
     return bool(
         isinstance(weight, torch.Tensor)
@@ -58,7 +78,7 @@ def _eligible(weight: torch.Tensor) -> bool:
     )
 
 
-def _project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _project(x: torch.Tensor, weight: torch.Tensor, *, prefill: bool = False) -> torch.Tensor:
     if not _eligible(weight) or x.ndim != _MATRIX_DIMS or x.device != weight.device:
         msg = "Invalid input or weight for a dense CUDA projection."
         raise ValueError(msg)
@@ -70,15 +90,20 @@ def _project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     if not m or not x.is_contiguous() or m * max(n, k) >= _INDEX_LIMIT:
         return linear_batch_invariant(x, weight)
     device = torch.cuda.get_device_properties(x.device)
-    bm, bn, warps, stages = _tile(m, n, device.multi_processor_count)
+    choose = _prefill_tile if prefill else _tile
+    bm, bn, warps, stages = choose(m, n, device.multi_processor_count)
     blocks = triton.cdiv(m, bm)
     if blocks > _MAX_GRID_Y:
         return linear_batch_invariant(x, weight)
     out = x.new_empty((m, n))
-    _linear[(n // bn, blocks)](
-        x, weight, out, m, n, k, bm, bn, _K, num_warps=warps, num_stages=stages
+    # A power-of-two divisor gives a rectangular launch without a partial group.
+    group = min(_MAX_GROUP, blocks & -blocks) if prefill else 1
+    _linear[(n // bn * group, blocks // group)](
+        x, weight, out, m, n, k, bm, bn, _K, group, num_warps=warps, num_stages=stages
     )
     _launched.add((n, k))
+    if prefill and m > _ROW_TILE:
+        _prefill_launched.add((n, k))
     return out
 
 
@@ -86,9 +111,12 @@ def _project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 _ops = torch.library.Library("hotkernel_dense", "DEF")
 _ops.define("project(Tensor x, Tensor weight) -> Tensor")
 _ops.impl("project", _project, "CUDA")
+_ops.define("prefill(Tensor x, Tensor weight) -> Tensor")
+_ops.impl("prefill", lambda x, weight: _project(x, weight, prefill=True), "CUDA")
 
 
-@torch.library.register_fake("hotkernel_dense::project")  # ty: ignore[dynamic-function-decorator-return]
+@torch.library.register_fake("hotkernel_dense::project")
+@torch.library.register_fake("hotkernel_dense::prefill")  # ty: ignore[dynamic-function-decorator-return]
 def _fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return x.new_empty((x.shape[0], weight.shape[0]))
 
@@ -104,6 +132,8 @@ def _apply(
         or x.device != layer.weight.device
     ):
         return linear_batch_invariant(x, layer.weight, bias)
+    if layer.quant_method.prefill:
+        return torch.ops.hotkernel_dense.prefill(x, layer.weight)
     return torch.ops.hotkernel_dense.project(x, layer.weight)
 
 
@@ -115,7 +145,7 @@ class _Embedding(UnquantizedEmbeddingMethod):
     apply = staticmethod(_apply)
 
 
-def _install(model: torch.nn.Module) -> int:
+def _install(model: torch.nn.Module, *, prefill: bool = False) -> int:
     """Preserve weights, tied lookups and any custom or quantized methods."""
     methods = {UnquantizedLinearMethod: _Linear, UnquantizedEmbeddingMethod: _Embedding}
     count = 0
@@ -123,12 +153,15 @@ def _install(model: torch.nn.Module) -> int:
         replacement = methods.get(type(getattr(layer, "quant_method", None)))
         if replacement is not None and _eligible(getattr(layer, "weight", None)):
             layer.quant_method = replacement()
+            layer.quant_method.prefill = prefill
             count += 1
     return count
 
 
 class DenseWorker(Worker):
     """Test compatible projections without consulting checkpoint metadata."""
+
+    _prefill = False
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         """Install only after the engine has loaded and prepared the actual weights."""
@@ -144,7 +177,8 @@ class DenseWorker(Worker):
             raise RuntimeError(msg)
         super().load_model(load_dummy_weights=False)
         _launched.clear()
-        self._eligible_layers = _install(self.model_runner.get_model())
+        _prefill_launched.clear()
+        self._eligible_layers = _install(self.model_runner.get_model(), prefill=self._prefill)
         if not self._eligible_layers:
             msg = "No eligible projections for the dense CUDA kernel."
             raise RuntimeError(msg)
@@ -152,3 +186,166 @@ class DenseWorker(Worker):
     def projection_stats(self) -> dict[str, int]:
         """Report weight layouts actually dispatched, including graph capture."""
         return {"eligible_layers": self._eligible_layers, "launched_shapes": len(_launched)}
+
+
+class PrefillWorker(DenseWorker):
+    """Group larger projection launches while retaining the decode kernel."""
+
+    _prefill = True
+
+    @override
+    def projection_stats(self) -> dict[str, int]:
+        """Count distinct layouts dispatched on the larger-row path."""
+        return {**super().projection_stats(), "prefill_shapes": len(_prefill_launched)}
+
+
+# Only the isolated, greedy, single-rank serving benchmark may discard logits.
+_SHORTLIST = 32
+_FP8_SM = 89
+_head_shapes: set[tuple[int, int]] = set()
+
+
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
+def _score(x, w, scales, y, m, n, k, bn: tl.constexpr, bk: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917
+    row = tl.arange(0, 16)
+    col = tl.program_id(0) * bn + tl.arange(0, bn)
+    offsets = tl.arange(0, bk)
+    a = x + tl.where(row < m, row, 0)[:, None] * k + offsets[None, :]
+    b = w + col[:, None] * k + offsets[None, :]
+    acc = tl.zeros((16, bn), tl.float32)
+    for i in range(k // bk):
+        inputs = tl.load(a + i * bk)
+        weights = tl.load(b + i * bk).to(tl.bfloat16)
+        acc = tl.dot(inputs, tl.trans(weights), acc)
+    values = acc * tl.load(scales + col)[None, :]
+    tl.store(y + row[:, None] * n + col[None, :], values, mask=row[:, None] < m)
+
+
+def _pack_head(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep the original BF16 weight for tied lookups and exact candidate scores."""
+    dtype = torch.float8_e4m3fn
+    scales = torch.empty(len(weight), device=weight.device, dtype=torch.float32)
+    packed = torch.empty_like(weight, dtype=dtype)
+    for offset in range(0, len(weight), 4096):
+        part = slice(offset, offset + 4096)
+        tile = weight[part].float()
+        scales[part] = (tile.abs().amax(dim=1) / torch.finfo(dtype).max).clamp_min(
+            torch.finfo(torch.float32).tiny
+        )
+        packed[part] = tile / scales[part, None]
+    return packed, scales
+
+
+def _head(
+    x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor
+) -> torch.Tensor:
+    """Shortlist in FP8, then recompute every retained logit in BF16.
+
+    The shortlist can miss the true winner. The caller must verify every generated
+    token against a separate full-head run and reject even one mismatch.
+    """
+    if (
+        not _eligible(weight)
+        or weight.shape[0] % _WIDE_TILE
+        or x.ndim != _MATRIX_DIMS
+        or x.shape[1] != weight.shape[1]
+        or x.dtype != weight.dtype
+        or packed.shape != weight.shape
+        or packed.dtype != torch.float8_e4m3fn
+        or scales.shape != (weight.shape[0],)
+        or scales.dtype != torch.float32
+        or not packed.is_contiguous()
+        or not scales.is_contiguous()
+        or not x.device == packed.device == scales.device == weight.device
+    ):
+        msg = "Incompatible CUDA tensors for the FP8 output head."
+        raise ValueError(msg)
+    m, k = x.shape
+    n = weight.shape[0]
+    # The same vocabulary row can occur in several shortlists. Bound the gathered matrix too.
+    if m > _ROW_TILE or m == 0 or m * _SHORTLIST * k >= _INDEX_LIMIT or not x.is_contiguous():
+        return _project(x, weight)
+    scores = x.new_empty((m, n))
+    _score[(n // _WIDE_TILE,)](
+        x, packed, scales, scores, m, n, k, _WIDE_TILE, _K, num_warps=4, num_stages=4
+    )
+    ids = torch.topk(scores, _SHORTLIST, dim=1, sorted=False).indices
+    rows = weight.index_select(0, ids.flatten())
+    logits = x.new_empty((m, m * _SHORTLIST))
+    _linear[(m, 1)](
+        x,
+        rows,
+        logits,
+        m,
+        m * _SHORTLIST,
+        k,
+        _ROW_TILE,
+        _SHORTLIST,
+        _K,
+        1,
+        num_warps=4,
+        num_stages=5,
+    )
+    exact = logits.view(m, m, _SHORTLIST).diagonal(dim1=0, dim2=1).T
+    _head_shapes.add((n, k))
+    return scores.fill_(-torch.inf).scatter_(1, ids, exact)
+
+
+_ops.define("head(Tensor x, Tensor weight, Tensor packed, Tensor scales) -> Tensor")
+_ops.impl("head", _head, "CUDA")
+
+
+@torch.library.register_fake("hotkernel_dense::head")  # ty: ignore[dynamic-function-decorator-return]
+def _fake_head(
+    x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor
+) -> torch.Tensor:
+    del packed, scales
+    return _fake(x, weight)
+
+
+class _Head(_Embedding):
+    @staticmethod
+    @override
+    def apply(
+        layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if bias is not None or x.ndim != _MATRIX_DIMS or x.dtype != torch.bfloat16:
+            return linear_batch_invariant(x, layer.weight, bias)
+        return torch.ops.hotkernel_dense.head(x, layer.weight, layer.hk_packed, layer.hk_scales)
+
+
+class HeadWorker(DenseWorker):
+    """Opt-in experiment for greedy replay only. Never use for probabilities or sampling."""
+
+    @override
+    def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead  # noqa: PLC0415
+
+        super().load_model(load_dummy_weights=load_dummy_weights)
+        _head_shapes.clear()
+        device = torch.cuda.get_device_properties(self.device)
+        head = getattr(self.model_runner.get_model(), "lm_head", None)
+        if (
+            device.major * 10 + device.minor < _FP8_SM
+            or not isinstance(head, ParallelLMHead)
+            or head.tp_size != 1
+            or type(head.quant_method) is not _Embedding
+            or head.org_vocab_size != head.weight.shape[0]
+            or head.weight.shape[0] % _WIDE_TILE
+            or getattr(head, "bias", None) is not None
+        ):
+            msg = "No eligible unquantized output head for FP8 shortlisting."
+            raise RuntimeError(msg)
+        packed, scales = _pack_head(head.weight)
+        head.register_buffer("hk_packed", packed, persistent=False)
+        head.register_buffer("hk_scales", scales, persistent=False)
+        head.quant_method = _Head()
+
+    @override
+    def projection_stats(self) -> dict[str, int]:
+        """Require evidence that the decoder actually requested shortlist scores."""
+        return {
+            **super().projection_stats(),
+            "head_shapes": len(_head_shapes),
+            "shortlist": _SHORTLIST,
+        }
