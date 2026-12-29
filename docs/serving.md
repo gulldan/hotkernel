@@ -308,9 +308,15 @@ because a priority queue may delay them.
 
 The per-step budget fits the 95th percentile prompt length and one decode
 slot per client, rounded up to 256 tokens and clamped to 512–4,096. On
-compatible GPUs the search compares native vLLM prompt projections with
+SM 89 and later the search compares native vLLM prompt projections with
 HotKernel CUDA projections, using the same greedy FP8 shortlist. Native
 prefill keeps matrices over 16 rows on the engine's BF16 kernel.
+
+On SM 80 through 88, the projection trial scores the full vocabulary in BF16.
+On newer GPUs, HotKernel tests that path if every FP8 trial fails to run or
+changes at least one output. It keeps the priority queue and token budget.
+Both paths require at least 96 KiB of shared memory per block and a workload
+that generates tokens after the first.
 
 Two independent trials use the full BF16 output layer. GPU n-grams propose
 up to three tokens and suffix matching proposes up to four. Both use only
@@ -326,8 +332,12 @@ and token budget stay fixed.
 
 ### Reversible BF16 packing
 
-In `adaptive` and `decode`, HotKernel retests a winning projection with the same
-scheduler and output head. For up to 16 input rows, a CUDA kernel restores the
+In `adaptive` and `decode`, HotKernel retests the highest-ranked compatible
+projection that passed the initial checks, even if a scheduler-only trial
+ranked higher. It keeps the scheduler and output head fixed. The packed trial
+must pass the same checks as every other candidate.
+
+For up to 16 input rows, a CUDA kernel restores the
 original BF16 bits in registers before multiplication. Each group of 64 weights
 uses 100 bytes instead of 128. The sign and mantissa are unchanged. Four-bit
 codes select one of 12 consecutive exponents or four group-specific exceptions.

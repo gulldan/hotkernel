@@ -174,6 +174,10 @@ def _prompt_settings(control: Trial, workload: Workload) -> Record:
     }
 
 
+def _bf16_decode(settings: Record) -> Trial:
+    return Trial("vllm", "Priority + full BF16 head", settings | {"worker_cls": DENSE_WORKER})
+
+
 def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[Trial]:
     """Test request-local drafts and queue priority without changing the arrival stream."""
     device = _device(baseline["runtime"])
@@ -182,7 +186,9 @@ def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[
     common = _prompt_settings(control, workload)
     priority = common | {"scheduling_policy": "priority"}
     trials = [Trial("vllm", "Short prompts first", priority)]
-    if _dense(device) and device["sm"] >= _FP8_SM and baseline["metrics"]["intervals"]:
+    generation = device["cuda"] and baseline["metrics"]["intervals"] > 0
+    dense = generation and _dense(device)
+    if dense and device["sm"] >= _FP8_SM:
         native = {"worker_cls": DECODE_WORKER}
         trials.extend(
             [
@@ -191,7 +197,9 @@ def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[
                 Trial("vllm", "Priority + dense CUDA", priority | {"worker_cls": HEAD_WORKER}),
             ]
         )
-    if baseline["metrics"]["intervals"] and device["cuda"]:
+    elif dense:
+        trials.append(_bf16_decode(priority))
+    if generation:
         proposals = (
             {
                 "method": "ngram_gpu",
@@ -211,6 +219,22 @@ def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[
             for spec in proposals
         )
     return trials
+
+
+def fallback_decode(trials: list[Record]) -> Trial | None:
+    """Try full scoring if no shortlisted worker completed with exact outputs."""
+    fallback = None
+    for row in trials:
+        worker = row["settings"].get("worker_cls")
+        if worker == DENSE_WORKER:
+            return None
+        if worker not in HEAD_WORKERS:
+            continue
+        if row["status"] != "failed" and row["quality"]["matches"] == row["quality"]["total"]:
+            return None
+        if worker == HEAD_WORKER:
+            fallback = _bf16_decode(row["settings"])
+    return fallback
 
 
 def _resize(settings: Record, phase: str) -> Record:
@@ -271,16 +295,20 @@ def refine_ranking(trials: list[Record]) -> Trial | None:
 
 
 def refine_packing(trials: list[Record]) -> Trial | None:
-    """Change weight storage alone, retaining the winning scheduler and output head."""
-    best = best_confirmed(trials)
-    if (
-        best is None
-        or best["settings"].get("worker_cls") not in PROJECTION_WORKERS
-        or "additional_config" in best["settings"]
-        or best["metrics"]["intervals"] <= 0
-    ):
+    """Retest the best passing projection even if the scheduler alone ranked higher."""
+    compatible = [
+        row
+        for row in trials
+        if row["settings"].get("worker_cls") in PROJECTION_WORKERS
+        and "additional_config" not in row["settings"]
+        and row.get("metrics", {}).get("intervals", 0) > 0
+    ]
+    best = best_confirmed(compatible)
+    if best is None:
         return None
     settings = best["settings"] | {"additional_config": {_PACKING: True}}
+    if any(t["settings"] == settings for t in trials):
+        return None
     return Trial("vllm", f"{best['name']} · packed BF16", settings)
 
 

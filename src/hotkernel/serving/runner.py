@@ -18,6 +18,7 @@ from hotkernel.serving.architecture import (
     check_device,
     check_projection,
     decode_trials,
+    fallback_decode,
     nvfp4_trials,
     packing_evidence,
     refine_budget,
@@ -349,14 +350,15 @@ class Runner:
         return trials
 
     def _refine(self, trials: list[Result]) -> None:
-        refinements = [refine_budget]
-        if self.search.experiment == "decode":
-            refinements.append(refine_ranking)
-        refinements.append(refine_packing)
+        refinements = (
+            (fallback_decode, refine_budget, refine_ranking, refine_packing)
+            if self.search.experiment == "decode"
+            else (refine_budget, refine_packing)
+        )
         for refine in refinements:
             if probe := refine(trials):
                 if self.progress is not None:
-                    self.progress(f"Testing {probe.name} on the fastest passing configuration")
+                    self.progress(f"Testing {probe.name}")
                 trials.append(self.trial(probe, len(trials), trials[0]))
 
     def run(self) -> Result:

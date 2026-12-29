@@ -17,6 +17,7 @@ from hotkernel.serving.architecture import (
     check_device,
     check_projection,
     decode_trials,
+    fallback_decode,
     nvfp4_trials,
     refine_budget,
     refine_packing,
@@ -129,12 +130,52 @@ def test_drafts_are_request_local_and_only_used_for_generation() -> None:
         if settings.get("scheduling_policy") or settings.get("speculative_config"):
             with pytest.raises(ValueError, match="Engine changed"):
                 check_device(settings, base["runtime"], _DEVICE)
+    assert [t.settings["worker_cls"] for t in trials if "worker_cls" in t.settings] == [
+        DECODE_WORKER,
+        DECODE_WORKER,
+        HEAD_WORKER,
+    ]
     base["runtime"]["device"]["sm"] = 80
-    assert not any(t.settings.get("worker_cls") for t in decode_trials(_CONTROL, _WORK, base))
     base["metrics"]["intervals"] = 0
     assert len(decode_trials(_CONTROL, _WORK, base)) == 1
     base["quality"]["repeatable"] = 0
     assert not decode_trials(_CONTROL, _WORK, base)
+
+
+@pytest.mark.parametrize(
+    ("device", "expected"),
+    [
+        ({"sm": 80}, [DENSE_WORKER]),
+        ({"sm": 86}, [DENSE_WORKER]),
+        ({"sm": 75}, []),
+        ({"sm": 86, "shared_bytes": 64000}, []),
+        ({"cuda": False}, []),
+    ],
+)
+def test_decode_bf16_only_when_projections_are_supported(
+    device: Record, expected: list[str]
+) -> None:
+    base = _baseline()
+    base["runtime"]["device"].update(device)
+    trials = decode_trials(_CONTROL, _WORK, base)
+    projections = [t.settings for t in trials if "worker_cls" in t.settings]
+    assert [s["worker_cls"] for s in projections] == expected
+    if expected:
+        assert projections == [trials[0].settings | {"worker_cls": DENSE_WORKER}]
+
+
+def test_exact_but_slow_head_prevents_an_extra_decode_trial() -> None:
+    attempts: list[Record] = [
+        {"settings": t.settings, "status": "failed"}
+        for t in decode_trials(_CONTROL, _WORK, _baseline())
+        if t.settings.get("worker_cls") in HEAD_WORKERS
+    ]
+    candidate = fallback_decode(attempts)
+    assert candidate is not None
+    assert candidate.settings == attempts[-1]["settings"] | {"worker_cls": DENSE_WORKER}
+    assert fallback_decode([*attempts, {"settings": candidate.settings}]) is None
+    attempts[0].update(status="rejected", quality={"matches": 2, "total": 2})
+    assert fallback_decode(attempts) is None
 
 
 def test_nvfp4_comparison_is_hardware_qualified() -> None:
@@ -190,11 +231,35 @@ def test_packing_preserves_the_best_confirmed_worker_and_scheduler(worker: str) 
         settings | {"worker_cls": "external"},
         settings | {"additional_config": {}},
         settings | {"additional_config": {"custom": True}},
-        trial.settings,
     ):
-        assert refine_packing([best, dict(best, settings=blocked, speedup=1.3)]) is None
+        faster = dict(best, settings=blocked, speedup=1.3)
+        assert refine_packing([faster]) is None
+        assert refine_packing([best, faster]) == trial
+    assert refine_packing([best, dict(best, settings=trial.settings)]) is None
     for intervals in (0, -1):
         assert refine_packing([dict(best, metrics={"intervals": intervals})]) is None
+
+
+def test_packing_ranks_compatible_workers_by_on_time_throughput() -> None:
+    dense = _CONTROL.settings | {"worker_cls": DENSE_WORKER}
+    head = _CONTROL.settings | {"worker_cls": HEAD_WORKER}
+    trials = [
+        {
+            "name": name,
+            "status": "confirmed",
+            "settings": settings,
+            "speedup": speedup,
+            "metrics": {"intervals": 10, "goodput_rps": on_time},
+        }
+        for name, settings, speedup, on_time in (
+            ("Scheduler", _CONTROL.settings, 1.5, 15),
+            ("Head", head, 1.4, 10),
+            ("Dense", dense, 1.3, 12),
+        )
+    ]
+    trial = refine_packing(trials)
+    assert trial is not None
+    assert trial.settings == dense | _PACKING
 
 
 def test_require_consistent_packing_counters_only_when_enabled() -> None:
@@ -292,6 +357,7 @@ def test_decode_search_checks_priority_and_time_to_first_token(
     data = runner.run()
     validate_serving(data)
     assert data["selected"] == "Priority + native prefill"
+    assert not any(t["settings"].get("worker_cls") == DENSE_WORKER for t in data["trials"])
     assert any(row["settings"].get("worker_cls") == NVFP4_WORKER for row in data["trials"])
     schema = Draft202012Validator(output_schema(CATALOG["optimize_serving"]))
     schema.validate(describe_serving(data))
@@ -303,6 +369,50 @@ def test_decode_search_checks_priority_and_time_to_first_token(
     winner["runtime"]["scheduling_policy"] = "fcfs"
     with pytest.raises(ValueError, match="inconsistent"):
         validate_serving(data)
+
+
+@pytest.mark.parametrize(("sm", "head"), [(80, "absent"), (89, "incompatible"), (121, "drift")])
+def test_decode_packs_a_passing_bf16_projection_behind_a_faster_scheduler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sm: int, head: str
+) -> None:
+    runner = Runner(tmp_path, _WORK, replace(_SEARCH, experiment="decode"), tmp_path)
+
+    def capture(trial: Trial, index: int) -> Record:
+        assert index >= 0
+        settings = trial.settings
+        worker = settings.get("worker_cls")
+        if worker in HEAD_WORKERS and head == "incompatible":
+            msg = "Model lacks a compatible BF16 output head"
+            raise ValueError(msg)
+        row = _capture(trial, corrupt=worker in HEAD_WORKERS and head == "drift")
+        row["runtime"]["device"] = _DEVICE | {"sm": sm}
+        for key in ("scheduling_policy", "speculative_config"):
+            if key in settings:
+                row["runtime"][key] = settings[key]
+        if "additional_config" in settings:
+            row["runs"][0]["wall"] = 0.25
+        elif (
+            not worker and "scheduling_policy" in settings and "speculative_config" not in settings
+        ):
+            row["runs"][0]["wall"] = 0.3
+        return row
+
+    monkeypatch.setattr(runner, "capture", capture)
+    data = runner.run()
+    validate_serving(data)
+    trials = data["trials"]
+    scheduler = trials[1]
+    projections = [t for t in trials if t["settings"].get("worker_cls") == DENSE_WORKER]
+    plain, packed = projections
+    assert plain["status"] == scheduler["status"] == packed["status"] == "confirmed"
+    assert plain["speedup"] < scheduler["speedup"] < packed["speedup"]
+    assert packed["settings"] == plain["settings"] | _PACKING
+    assert packed["name"] == data["selected"]
+    assert packed["verification"]["quality"]["matches"] == 2
+    assert data["architecture"]["trials"][-1]["head"] == "bf16"
+    assert "shortlist" not in packed["runtime"]["projections"]
+    heads = [t["status"] for t in trials if t["settings"].get("worker_cls") in HEAD_WORKERS]
+    assert heads == {"absent": [], "incompatible": ["failed"] * 3, "drift": ["rejected"] * 3}[head]
 
 
 @pytest.mark.parametrize("drift", [False, True])
