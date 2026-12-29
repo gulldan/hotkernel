@@ -102,7 +102,30 @@ def _kernel_time(row: Result, t: Result) -> float:
     return float(row.get("active_us", min(summed, t.get("kernel_us", summed))))
 
 
-def _kernel(row: Result, t: Result) -> Experiment:
+def _kernel_change(top: Result) -> str:
+    category = kernel_category(top["name"])
+    if category == "matmul":
+        if "gemv" in top["name"].lower():
+            return (
+                "Group independent matrix-vector calls by shape. Test batching "
+                "so one matrix multiply can reuse the weights."
+            )
+        return (
+            "Group calls by matrix shape. Compare tile sizes at the same precision "
+            "and check for a separate bias or activation pass."
+        )
+    if "attn" in top["name"].lower() or "attention" in top["name"].lower():
+        return (
+            "Compare attention backends at the same head size, cache layout and sequence lengths."
+        )
+    return {
+        "normalization": "Test one reduction pass. Keep the same precision and epsilon.",
+        "pointwise": "Check consumers before combining pointwise passes into a single write.",
+    }.get(category, "Compare memory traffic and compute use for this symbol in Nsight Compute.")
+
+
+def kernel_experiment(row: Result, t: Result) -> Experiment:
+    """Choose a test from the observed symbol, duration distribution and optional timeline."""
     label = row["label"]
     total = row["total_ns"] / 1000
     streams = t.get("patterns", {}).get("streams", [])
@@ -129,14 +152,11 @@ def _kernel(row: Result, t: Result) -> Experiment:
             "kernels",
             "Check whether the outlier recurs at the same input shape.",
         )
-    change = "Profile this kernel with Compute to choose between data reuse and arithmetic changes."
-    if "gemm" in row["name"].lower():
-        change = "Benchmark the same shape with a tuned matrix multiply or a fused epilogue."
     return Experiment(
         "kernel",
         f"Target {label}",
         f"{label} accounts for {row['time_pct']:.1f}% of summed kernel time.",
-        change,
+        _kernel_change(row),
         "kernels",
         target_us=budget,
         target=label if budget else None,
@@ -182,7 +202,7 @@ def _systems(data: Result, t: Result) -> Analysis:
     cost = _kernel_time(first, t) if first else 0
     threshold = min(cost, span * _MATERIAL_SHARE)
     if first:
-        options.append((cost, _kernel(first, t)))
+        options.append((cost, kernel_experiment(first, t)))
     if t["idle_us"] > 0 and t["idle_us"] >= threshold:
         options.append((t["idle_us"], _gap(t)))
     for key, title, change in (
@@ -308,7 +328,7 @@ def analyze(data: Result) -> Analysis:
     if t := data.get("timeline"):
         return _systems(data, t)
     first = data["kernels"][0]
-    choice = compute_advice(first) if data["tool"] == "ncu" else _kernel(first, {})
+    choice = compute_advice(first) if data["tool"] == "ncu" else kernel_experiment(first, {})
     return Analysis(first, "kernel", [choice], [])
 
 

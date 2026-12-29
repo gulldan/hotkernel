@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from hotkernel.profiling.labels import nsight_label, short_kernel_name
 from hotkernel.serving.advice import recommendations
 from hotkernel.serving.latency import below_goodput_passes, limits_label, missed_both
 from hotkernel.serving.measurement import below_target_passes, failed_checks
+from hotkernel.serving.profile import kernel_comparison
 
 Result = dict[str, Any]
 _HALF = 0.5
@@ -239,6 +241,13 @@ def diagnosis(result: Result) -> Result:
     _baseline_details(facts, result)
     if focus is not None:
         facts["comparison"] = _comparison(result, focus)
+        if "nsight" in focus:
+            control = next(t for t in measured if t["engine"] == focus["engine"])
+            if (
+                control is not focus
+                and control["nsight"]["output_sha256"] == focus["nsight"]["output_sha256"]
+            ):
+                facts["kernel_comparison"] = kernel_comparison(control, focus)
     if result["status"] == "observed":
         lowest = min(measured, key=lambda t: t["quality"]["matches"])
         if lowest is not focus and lowest["quality"]["matches"] < q["total"]:
@@ -311,6 +320,18 @@ def _comparisons(trials: list[Result], facts: Result) -> list[str]:
 
 def _execution(trials: list[Result]) -> list[str]:
     lines: list[str] = []
+    for trial in trials:
+        if profile := trial.get("nsight"):
+            first = profile["kernels"][0]
+            lines.append(
+                f"Nsight · {trial['name']} · {short_kernel_name(first['name'])} · "
+                f"{first['time_pct']:.1f}% of summed kernel time · {first['calls']:,} calls"
+            )
+            if chains := profile["fusion_candidates"]:
+                seq = chains[0]
+                chain = " → ".join(map(nsight_label, seq["kernels"]))
+                bound = "at least " if profile["sequence_limit_reached"] else ""
+                lines.append(f"Check fusion · {chain} · {bound}{seq['repeats']:,} repetitions")
     projections = {
         (stats["eligible_layers"], stats["launched_shapes"])
         for row in trials
@@ -344,6 +365,18 @@ def _summary(result: Result, facts: Result) -> str:
         lines.append(facts["variation"])
     lines.extend(_comparisons(trials, facts))
     lines.extend(_execution(trials))
+    if delta := facts.get("kernel_comparison"):
+        lines.append(
+            f"CUDA launches · {delta['control']} {delta['launches_before']:,} → "
+            f"{delta['candidate']} {delta['launches_after']:,}"
+        )
+        if delta["fused_qk_calls_before"] or delta["fused_qk_calls_after"]:
+            lines.append(
+                f"Named QK + RoPE launches · {delta['fused_qk_calls_before']:,} → "
+                f"{delta['fused_qk_calls_after']:,}"
+            )
+    if "nsight" in base:
+        lines.append("Rates exclude profiling. Kernel order alone cannot establish data flow.")
     if "first_share" in facts:
         lines.append(
             f"Baseline wait · {facts['first_share']:.1%} to first token · "

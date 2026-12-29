@@ -240,6 +240,51 @@ of measurements. The image and PyPI package can ship different CUDA, PyTorch
 or Transformers builds even at the same engine version. Recheck token equality
 and throughput separately after upgrades.
 
+## Profile and test serving changes
+
+Run on an idle GPU with `nsys` installed. Use the same checkpoint, tokenized
+requests and replay policy for every trial. The MCP calls below require no network.
+
+```python
+optimize_serving(model="/models/assistant", workload="/data/requests.json",
+                 engines=["vllm", "sglang"], experiment="nsight", replay="invariant",
+                 concurrency=16, repeats=4, seed=42, max_model_len=4096,
+                 save="results/search.json", evidence_dir="results/private-traces")
+suggest_optimizations(result_file="results/search.json", variant="baseline", limit=5)
+report_results(results=["results/search.json"], output="results/search.html")
+```
+
+The CLI equivalent is `optimize-serving --experiment nsight`. Each engine runs its
+own control. A separate worker repeats the forward pass under Nsight Systems,
+tracing CUDA Graph nodes inside the `hotkernel:serving` NVTX range after warmup.
+The full response hash must match that configuration's first unprofiled pass.
+Missing kernels, mixed devices or a replay mismatch stop the search.
+
+| Evidence | Automatic trial |
+| --- | --- |
+| Repeated RMSNorm followed by rotary embedding on one stream | Enable the vLLM Q/K normalization and RoPE fusion pass |
+| Matrix multiply leads without a dominant outlier | Test compatible BF16 projections in invariant vLLM |
+| Gaps cover at least 10% of the trace or at least half the launches take ≤10 µs | Capture additional decode batch sizes when available |
+| Prompt lengths and concurrency | Vary the prefill token budget separately |
+
+Open **CUDA kernels** to see the five largest shares of summed kernel time.
+Expand a symbol for its full name. **Fusion** shows a possible chain. Confirm
+data dependencies and intermediate consumers before changing code. A requested
+compiler pass alone cannot establish that the engine fused a layer.
+
+Only unprofiled passes count toward speedup. A provisional winner must match
+every token and meet the throughput and latency checks against both baseline
+runs. HotKernel profiles the selected configuration separately. Compare
+`trials[].nsight` and `diagnosis.kernel_comparison` for the same engine.
+An action's `tested` field gives the trial verdict against the first engine.
+Other suggestions require a separate experiment. Task accuracy needs labeled data.
+
+Omit `evidence_dir` to discard raw tokens, logs and traces. Otherwise the first
+vLLM control writes `00-vllm-profile.nsight/trace.sqlite` and `trace.nsys-rep`
+inside that directory. Pass the SQLite file to `inspect_nsight` for the full
+timeline. The Docker launcher mounts the local Nsight Linux target and host
+directories read-only and writes exports in the private trace directory.
+
 ## Isolate CUDA kernels and scheduling
 
 Use `experiment="kernels"` with vLLM first and `replay="invariant"`. This runs
@@ -282,6 +327,7 @@ answers changed. Score task accuracy separately.
 | `control` | Only the tuned reference of each requested engine runs. Start here to check repeatability. |
 | `prefix` | Compare each reference with prefix caching enabled. Skip the cache variant if no prompts share a start. |
 | `scheduler` | Compare prompt token budgets within one engine. Keep graph sizes, fusion, memory settings and weights fixed. |
+| `nsight` | Profile each warmed control, test supported changes and trace the winner. |
 | `kernels` | Isolate BF16 projections and prompt scheduling. Requires vLLM first and invariant replay. |
 | `tune` (default) | Test scheduling, CUDA graphs, chunking and fusion. Includes projection trials for invariant vLLM. |
 

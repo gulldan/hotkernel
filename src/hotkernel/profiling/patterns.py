@@ -23,6 +23,8 @@ _Graph = tuple[bool, int | None]
 _Key = tuple[_Scope, _Graph, tuple[str, ...]]
 _ACTIVATIONS = {"ReLU", "GELU", "Sigmoid", "SiLU", "Tanh", "Swish"}
 _BACKWARD = re.compile(r"backward|(?:^|\W|_)(?:bwd|dgrad|wgrad)(?:\W|_|$)")
+_RMS = re.compile(r"(?<![a-z0-9])rms_?norm(?![a-z0-9])")
+_ROTARY = re.compile(r"(?<![a-z0-9])(?:rotary(?:_?embedding)?|rope)(?![a-z0-9])")
 
 # A convolution can use an implicit GEMM. A collective may contain a reduction.
 _CATEGORIES = {
@@ -46,8 +48,10 @@ def kernel_category(name: str) -> str:
 
 
 @lru_cache(maxsize=_SEQUENCE_LIMIT)
-def _fusion_kind(names: tuple[str, ...]) -> str | None:
+def fusion_kind(names: tuple[str, ...]) -> str | None:
     """Find plausible arithmetic chains by name. Adjacency cannot prove data flow."""
+    if _norm_rope(names):
+        return "norm_rope"
     if not all(kernel_category(name) == "pointwise" for name in names[1:]):
         return None
     producer = kernel_category(names[0])
@@ -55,14 +59,27 @@ def _fusion_kind(names: tuple[str, ...]) -> str | None:
     if producer == "pointwise":
         ambiguous_copy = ops[0] == "Copy or cast" and ops[1] not in ("Subtract", "Add", "Offset")
         return None if None in ops or "Copy or cast" in ops[1:] or ambiguous_copy else "pointwise"
-    if producer not in ("matmul", "convolution"):
-        return None
-    if "gemv" in names[0].lower() or _BACKWARD.search(names[0].lower()):
+    if (
+        producer not in ("matmul", "convolution")
+        or "gemv" in names[0].lower()
+        or _BACKWARD.search(names[0].lower())
+    ):
         return None
     activation = ops[2:] if ops[1] in ("Bias", "Add") else ops[1:]
     if not activation or (len(activation) == 1 and activation[0] in _ACTIVATIONS):
         return "epilogue"
     return None
+
+
+def _norm_rope(names: tuple[str, ...]) -> bool:
+    if len(names) not in (2, 3) or not _ROTARY.search(names[-1].lower()):
+        return False
+    lower = tuple(name.lower() for name in names)
+    return (
+        all(_RMS.search(name) and not _ROTARY.search(name) for name in lower[:-1])
+        and not _RMS.search(lower[-1])
+        and not any("fused" in name or "quant" in name or _BACKWARD.search(name) for name in lower)
+    )
 
 
 def _covered(names: tuple[str, ...], selected: tuple[str, ...]) -> bool:
@@ -221,7 +238,12 @@ class Patterns:
             or stream is None
             or gap < 0
             or name == "Unknown kernel"
-            or (not short and category not in ("matmul", "convolution", "pointwise"))
+            or (
+                not short
+                and category not in ("matmul", "convolution", "pointwise")
+                and not _RMS.search(name.lower())
+                and not _ROTARY.search(name.lower())
+            )
         ):
             track.tail.clear()
             return
@@ -241,7 +263,7 @@ class Patterns:
         for previous, begin, finish, uploaded in reversed(track.tail):
             names = (previous, *names)
             short = short and finish - begin <= _SHORT_NS
-            if not short and _fusion_kind(names) is None:
+            if not short and fusion_kind(names) is None:
                 break
             tail_ns = duration
             duration += finish - begin
@@ -268,7 +290,7 @@ class Patterns:
             seq = sequence if fusion else sequence.short_only or sequence
             if seq.repeats < _MIN_REPEATS:
                 continue
-            kind = _fusion_kind(key[2]) if fusion else None
+            kind = fusion_kind(key[2]) if fusion else None
             if not fusion or kind is not None:
                 candidates.append((key, seq, kind))
         candidates.sort(key=lambda it: (-it[1].duration, -it[1].repeats, it[0][2]))

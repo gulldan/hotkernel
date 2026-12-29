@@ -1,5 +1,6 @@
 // Use the same priority and scope as the saved MCP recommendation.
-function servingFinding(run, trial, kind) {
+function servingFinding(run, trial, action) {
+  const { kind } = action;
   const baseline = run.trials[0];
   const subject = kind === "repeat_baseline" ? baseline : trial;
   const m = subject.metrics;
@@ -62,6 +63,51 @@ function servingFinding(run, trial, kind) {
     };
   }
   switch (kind) {
+    case "fusion":
+    case "cuda_kernels": {
+      const source = run.trials.find((row) => row.name === action.profiled_configuration);
+      const profile = source.nsight;
+      const names = new Map();
+      if (kind === "fusion") {
+        const chain = action.chain;
+        const fraction = (chain.total_us * 1000) / profile.total_gpu_time_ns;
+        return {
+          title: "Possible fusion",
+          source: source.name,
+          symbols: true,
+          bars: [
+            {
+              label: action.operations.join(" → "),
+              value: percent(fraction),
+              fraction,
+              calls:
+                (profile.sequence_limit_reached ? "≥" : "") + count(chain.repeats) + " repeats",
+              duration: time(chain.total_us / 1000),
+              symbol: chain.kernels.join("\n→ "),
+            },
+          ],
+        };
+      }
+      return {
+        title: "Share of kernel time",
+        source: source.name,
+        symbols: true,
+        bars: profile.kernels.map((k) => {
+          const index = (names.get(k.symbol) ?? 0) + 1;
+          const label = index > 1 ? k.symbol + " #" + index : k.symbol;
+          names.set(k.symbol, index);
+          const fraction = k.total_ns / profile.total_gpu_time_ns;
+          return {
+            label,
+            value: percent(fraction),
+            fraction,
+            calls: count(k.calls) + (k.calls === 1 ? " call" : " calls"),
+            duration: time(k.total_ns / 1e6),
+            symbol: k.name,
+          };
+        }),
+      };
+    }
     case "output_limits":
       return incidence("replies hit the token limit", "limit_hits", { label: "At limit" });
     case "empty_outputs":

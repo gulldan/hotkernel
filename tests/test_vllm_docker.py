@@ -139,3 +139,25 @@ def test_only_dense_trials_mount_the_fixed_worker_module(
     plan["settings"] = {}
     request.write_text(json.dumps(plan), encoding="utf-8")
     assert not any("hotkernel_dense" in item or "PYTHONPATH" in item for item in launch())
+
+
+def test_nsight_runs_inside_the_image_with_private_exports(
+    launch: Callable[[], list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for part in ("host", "target"):
+        (tmp_path / f"{part}-linux-x64").mkdir()
+    exe = tmp_path / "target-linux-x64/nsys"
+    exe.touch()
+    monkeypatch.setenv("HOTKERNEL_NSYS", str(exe))
+    assert not any("nsight" in a for a in launch() if a.startswith("--env"))
+    request = tmp_path / "trial.json"
+    plan = json.loads(request.read_bytes())
+    plan["nsight"] = True
+    request.write_text(json.dumps(plan), encoding="utf-8")
+    argv = launch()
+    assert "--env=HOTKERNEL_NSYS=/opt/hotkernel/nsight/target-linux-x64/nsys" in argv
+    mounts = [argv[i + 1] for i, item in enumerate(argv) if item == "--mount"]
+    assert sum("dst=/opt/hotkernel/nsight/" in m and m.endswith(",readonly") for m in mounts) == 2
+    assert f"type=bind,src={tmp_path}/response.nsight,dst=/response.nsight" in mounts
+    assert "--network=none" in argv
+    assert "--cap-drop=ALL" in argv

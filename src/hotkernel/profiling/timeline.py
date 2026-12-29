@@ -49,6 +49,20 @@ _OPTIONAL = (
 )
 
 
+def _kernel_device(db: sqlite3.Connection, tables: set[str]) -> int:
+    """Resolve a single-worker trace even when CUDA remaps a physical GPU to zero."""
+    devices = {
+        row[0]
+        for table, kind in _TABLES.items()
+        if kind == "kernel" and table in tables
+        for row in db.execute(f"SELECT DISTINCT deviceId FROM {table} WHERE end > start")  # noqa: S608
+    }
+    if len(devices) != 1 or any(type(n) is not int or n < 0 for n in devices):
+        msg = "Expected named CUDA kernels on exactly one device in the serving trace."
+        raise ValueError(msg)
+    return int(devices.pop())
+
+
 def _activities(db: sqlite3.Connection, tables: set[str], device: int) -> str:
     """Use the canonical kernel table or its alternate, never both for the same device."""
     parts = []
@@ -363,7 +377,7 @@ class _Window:
 
 def read_timeline(  # noqa: PLR0913, PLR0917
     sqlite_file: str,
-    device: int = 0,
+    device: int | None = 0,
     start_us: float | None = None,
     end_us: float | None = None,
     limit: int = 2000,
@@ -382,8 +396,7 @@ def read_timeline(  # noqa: PLR0913, PLR0917
     """
     try:
         if (
-            type(device) is not int
-            or device < 0
+            (device is not None and (type(device) is not int or device < 0))
             or type(limit) is not int
             or not 1 <= limit <= _MAX_EVENTS
             or type(offset) is not int
@@ -399,6 +412,8 @@ def read_timeline(  # noqa: PLR0913, PLR0917
             tables = {
                 row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
+            if device is None:
+                device = _kernel_device(db, tables)
             activity = _activities(db, tables, device)
             origin, last = db.execute(
                 f"SELECT min(start), max(end) FROM ({activity})",  # noqa: S608 -- fixed projections

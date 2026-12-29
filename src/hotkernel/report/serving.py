@@ -11,6 +11,7 @@ from hotkernel.results import nonnegative
 from hotkernel.serving.latency import validate_limits
 from hotkernel.serving.measurement import best_confirmed, valid_projections, verdict
 from hotkernel.serving.plan import EXPERIMENTS
+from hotkernel.serving.profile import valid_profile
 
 Record = dict[str, Any]
 
@@ -417,8 +418,23 @@ def _set_valid(data: Record, *, observed: bool) -> bool:
         and (observed or (nonnegative(data["min_speedup"]) and data["min_speedup"] > 1))
         and all(isinstance(data[k], str) for k in ("model", "gpu", "workload_sha256"))
         and all(_trial(row, data) for row in trials)
+        and _profiles(data)
         and _categories(data)
     )
+
+
+def _profiles(data: Record) -> bool:
+    engines = set()
+    for trial in data["trials"]:
+        if data.get("experiment") != "nsight" or trial["status"] == "failed":
+            if "nsight" in trial:
+                return False
+            continue
+        required = trial["engine"] not in engines or trial["name"] == data.get("selected")
+        if required != ("nsight" in trial) or (required and not valid_profile(trial)):
+            return False
+        engines.add(trial["engine"])
+    return True
 
 
 def validate_serving(data: Record) -> None:

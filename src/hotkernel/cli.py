@@ -261,7 +261,7 @@ def _serving_command(
         "--experiment",
         choices=EXPERIMENTS,
         default="tune",
-        help="Use scheduler to isolate prefill budgets, tune for broader scheduling and fusion.",
+        help="Use nsight for profile-guided trials or scheduler for prefill budgets.",
     )
     parser.add_argument("--seed", type=int, default=42, help="Engine and Python hash seed.")
     parser.add_argument(

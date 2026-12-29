@@ -113,6 +113,10 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     and fusion. With vLLM and replay=invariant,
     tune also tests compatible BF16 CUDA projections. Use experiment=kernels
     to isolate projections, scheduling and both together against vLLM first.
+    Use experiment=nsight to trace a separate warmed pass of each engine control
+    and the winner with local Nsight Systems. Inspect trials[].nsight for ranked
+    kernel symbols and possible fusion chains. Test supported changes on the same
+    inputs. Only unprofiled runs decide speed and exact token agreement.
     Replay continuous refills slots, fixed waits
     for whole waves, invariant requests batch-independent engine kernels. All use
     greedy BF16 and alternate order. Use sglang_backend=auto or a compatible backend.

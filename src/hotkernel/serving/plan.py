@@ -10,10 +10,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from hotkernel.profiling.opportunities import has_outlier
+from hotkernel.profiling.patterns import kernel_category
 from hotkernel.serving.prefix import overlaps
 
 ENGINES = ("vllm", "sglang")
-EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler")
+EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler", "nsight")
 DENSE_WORKER = "hotkernel_dense.DenseWorker"
 _MAX_CONCURRENCY = 64
 _MIN_REPEATS = 2
@@ -24,6 +26,7 @@ _TOKEN_MAX = 2**31 - 1
 _MAX_SIZES = 16
 _MAX_GROUPS = 32
 _MAX_LABEL = 64
+_GAP_SHARE = 0.1
 
 
 @dataclass(frozen=True)
@@ -238,7 +241,7 @@ class Search:
             msg = "Use auto or a supported SGLang attention backend."
             raise ValueError(msg)
         if self.experiment not in EXPERIMENTS:
-            msg = "Choose tune, control, prefix, scheduler or kernels for experiment."
+            msg = "Choose tune, control, prefix, scheduler, kernels or nsight for experiment."
             raise ValueError(msg)
         if self.replay not in ("continuous", "fixed", "invariant") or not _token(self.seed):
             msg = "Choose continuous, fixed or invariant replay and a nonnegative 31-bit seed."
@@ -266,14 +269,23 @@ class Search:
         """Include the exact concurrency even at a non-power-of-two cap."""
         return sorted({self.concurrency, *(1 << k for k in range(self.concurrency.bit_length()))})
 
+    @property
+    def dense_sizes(self) -> list[int]:
+        """Capture small decode batch sizes without rounding up to powers of two."""
+        return sorted(set(self.sizes) | set(range(1, min(_MAX_SIZES, self.concurrency) + 1)))
+
     def trials(self, workload: Workload) -> list[Trial]:
         """Test a tuned control followed by alternatives for the observed prompt lengths."""
-        dense = sorted(set(self.sizes) | set(range(1, min(_MAX_SIZES, self.concurrency) + 1)))
+        dense = self.dense_sizes
         chunk = _SHORT_CHUNK if workload.longest <= _SHORT_CHUNK else 1024
         plans = {"vllm": self._vllm, "sglang": self._sglang}
         trials = []
         for name in self.engines:
             control, *tuning = plans[name](dense, chunk)
+            if self.experiment == "nsight" and name == "vllm":
+                control = Trial(
+                    name, control.name, control.settings | {"enable_chunked_prefill": True}
+                )
             if self.experiment == "scheduler":
                 trials.extend(_scheduler_trials(control, chunk, workload))
                 continue
@@ -295,6 +307,48 @@ class Search:
                 label = "vLLM prefix" if name == "vllm" else "SGLang prefix"
                 trials.append(Trial(name, label, settings))
         return trials
+
+    def guided_trials(
+        self, control: Trial, workload: Workload, profile: dict[str, Any]
+    ) -> list[Trial]:
+        """Probe one change per configuration, using this engine's own warmed trace."""
+        settings = control.settings
+        candidates = []
+        if control.engine == "vllm":
+            config = settings["compilation_config"]
+            if not profile["fused_qk_calls"] and any(
+                s["kind"] == "norm_rope" for s in profile["fusion_candidates"]
+            ):
+                fusion = config | {"pass_config": {"enable_qk_norm_rope_fusion": True}}
+                candidates.append(
+                    Trial("vllm", "vLLM QK + RoPE", settings | {"compilation_config": fusion})
+                )
+            top = profile["kernels"][0]
+            if (
+                self.replay == "invariant"
+                and kernel_category(top["name"]) == "matmul"
+                and not has_outlier(top)
+            ):
+                candidates.append(
+                    Trial("vllm", "vLLM dense CUDA", settings | {"worker_cls": DENSE_WORKER})
+                )
+        gaps = profile["idle_us"] >= _GAP_SHARE * profile["duration_us"]
+        if (
+            gaps or profile["short_calls"] * 2 >= profile["launches"]
+        ) and self.dense_sizes != self.sizes:
+            graphs = (
+                {
+                    "compilation_config": settings["compilation_config"]
+                    | {"decode_cudagraph_capture_request_sizes": self.dense_sizes}
+                }
+                if control.engine == "vllm"
+                else {"cuda_graph_bs_decode": self.dense_sizes}
+            )
+            label = "vLLM" if control.engine == "vllm" else "SGLang"
+            candidates.append(Trial(control.engine, f"{label} decode graphs", settings | graphs))
+        chunk = _SHORT_CHUNK if workload.longest <= _SHORT_CHUNK else 1024
+        candidates.extend(_scheduler_trials(control, chunk, workload)[1:])
+        return candidates
 
     def _vllm(self, dense: list[int], chunk: int) -> list[Trial]:
         control: dict[str, Any] = {

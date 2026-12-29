@@ -5,7 +5,13 @@ from __future__ import annotations
 from itertools import islice
 from typing import TYPE_CHECKING, Any
 
+from hotkernel.profiling.labels import short_kernel_name
+from hotkernel.profiling.opportunities import kernel_experiment
+from hotkernel.profiling.patterns import kernel_category
+from hotkernel.profiling.pipeline import fusion_experiment
 from hotkernel.serving.latency import limits_label, missed_both
+from hotkernel.serving.plan import DENSE_WORKER
+from hotkernel.serving.profile import trace_source
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -124,9 +130,7 @@ def _agreement(q: Row) -> Row:
 
 
 def _quality(trial: Row) -> Iterator[Row]:
-    q, m = trial["quality"], trial["metrics"]
-    if q["matches"] < q["total"]:
-        yield _agreement(q)
+    m = trial["metrics"]
     if m.get("empty_outputs"):
         yield _action(
             "empty_outputs",
@@ -223,6 +227,24 @@ def _stage(data: Row, trial: Row) -> Row:
     )
     evidence = f"{share:.1%} of user wait {phase} the first token ({share * m['mean_ms']:.1f} ms)."
     if any(mark in data["gpu"].lower() for mark in ("nvidia", "geforce", "rtx", "tesla")):
+        if data["status"] != "observed" and trial["engine"] in _ENGINE:
+            return {
+                **_action(
+                    "first_token" if before else "decode",
+                    title,
+                    evidence,
+                    "Trace a warmed control pass with Nsight Systems. Test scheduling and "
+                    "supported kernel changes on the same requests.",
+                    "Compare unprofiled throughput, exact responses and p95 after warmup.",
+                    _NSIGHT,
+                    _TIMING,
+                ),
+                "next_tool": "optimize_serving",
+                "experiment": "nsight",
+                "engines": [trial["engine"]],
+                "replay": data["replay"],
+                "concurrency": data["concurrency"],
+            }
         return {
             **_action(
                 "first_token" if before else "decode",
@@ -294,7 +316,73 @@ def _scheduler(trial: Row) -> Row:
     )
 
 
-def _experiments(data: Row, trial: Row) -> Iterator[Row]:
+def _tested(data: Row, source: Row, kind: str) -> Row:
+    """Link supported probes to their unprofiled verdict against the search baseline."""
+    if source["engine"] != "vllm":
+        return {}
+    for row in data["trials"]:
+        if row["engine"] != source["engine"]:
+            continue
+        settings = row["settings"]
+        passes = settings.get("compilation_config", {}).get("pass_config", {})
+        if (kind == "norm_rope" and passes.get("enable_qk_norm_rope_fusion")) or (
+            kind == "matmul" and settings.get("worker_cls") == DENSE_WORKER
+        ):
+            outcome = {
+                "configuration": row["name"],
+                "baseline": data["trials"][0]["name"],
+                "status": row["status"],
+                "reason": row["reason"],
+            }
+            if row["status"] != "failed":
+                q = row["quality"]
+                outcome.update(speedup=row["speedup"], matches=q["matches"], total=q["total"])
+            return {"tested": outcome}
+    return {}
+
+
+def _cuda(data: Row, source: Row) -> Iterator[Row]:
+    profile = source["nsight"]
+    top = profile["kernels"][0]
+    label = short_kernel_name(top["name"])
+    evidence = (
+        f"{source['name']} · {label} · {top['calls']:,} calls · "
+        f"{top['total_ns'] / 1e6:.2f} ms · {top['time_pct']:.1f}% of summed kernel time."
+    )
+    yield {
+        **_action(
+            "cuda_kernels",
+            "Inspect the costliest CUDA kernels",
+            evidence,
+            kernel_experiment(top | {"label": label}, {}).change,
+            "Rerun without profiling. Check every token, throughput and p95.",
+            _NSIGHT,
+        ),
+        "profiled_configuration": source["name"],
+        "kernel": top,
+        **_tested(data, source, kernel_category(top["name"])),
+    }
+    if chains := profile["fusion_candidates"]:
+        seq = next((c for c in chains if c["kind"] == "norm_rope"), chains[0])
+        proposal = fusion_experiment(seq, truncated=profile["sequence_limit_reached"])
+        share = 100_000 * seq["total_us"] / profile["total_gpu_time_ns"]
+        yield {
+            **_action(
+                "fusion",
+                proposal.title,
+                f"{source['name']} · {proposal.evidence} {share:.1f}% of summed kernel time.",
+                proposal.change,
+                proposal.verify,
+                _NSIGHT,
+            ),
+            "profiled_configuration": source["name"],
+            "chain": seq,
+            "operations": list(proposal.operations),
+            **_tested(data, source, seq["kind"]),
+        }
+
+
+def _decision_checks(data: Row, trial: Row) -> Iterator[Row]:
     base = data["trials"][0]
     if not data["diagnosis"]["baseline_repeatable"]:
         yield _replay(data, base)
@@ -327,12 +415,21 @@ def _experiments(data: Row, trial: Row) -> Iterator[Row]:
             "Require the target on every pass and no p95 regression.",
             _DYNAMO,
         )
+    if trial["quality"]["matches"] < trial["quality"]["total"]:
+        yield _agreement(trial["quality"])
+
+
+def _experiments(data: Row, trial: Row) -> Iterator[Row]:
+    yield from _decision_checks(data, trial)
+    source = trace_source(data, trial)
+    if "nsight" in source:
+        yield from _cuda(data, source)
     yield from _quality(trial)
     if "latency_limits" in data:
         yield _latency(data, trial)
-    if "prefix" in data:
+    if "prefix" in data and "nsight" not in source:
         yield _stage(data, trial)
-    if trial["engine"] in _ENGINE and data.get("experiment") != "scheduler":
+    if trial["engine"] in _ENGINE and data.get("experiment") not in ("scheduler", "nsight"):
         yield _scheduler(trial)
     if "prefix" in data and not trial["metrics"].get("cached_tokens"):
         yield _cache(data, trial)
@@ -405,6 +502,15 @@ def serving_advice(data: Row, variant: str, configuration: str | None, limit: in
                 f"Verify  {action['verify']}",
             ]
         )
+        if tested := action.get("tested"):
+            rate = (
+                f" · {tested['speedup']:.3f}\N{MULTIPLICATION SIGN} vs {tested['baseline']}"
+                if "speedup" in tested
+                else ""
+            )
+            lines.append(
+                f"Tested  {tested['configuration']}{rate} · {tested['status']} · {tested['reason']}"
+            )
     return {
         "headline": heading,
         "scope": scope,

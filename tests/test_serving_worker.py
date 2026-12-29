@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -14,12 +15,73 @@ import pytest
 from hotkernel.workers import serving
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Generator
     from pathlib import Path
 
     from hotkernel.workers.serving import Record
 
 _PROMPT = {"id": "p", "prompt": [1, 2, 3], "limit": 6}
+
+
+def test_reject_silently_disabled_fusion() -> None:
+    flags = {"enable_qk_norm_rope_fusion": True}
+    plan = {"engine": "vllm", "settings": {"compilation_config": {"pass_config": flags}}}
+    config = SimpleNamespace(pass_config=SimpleNamespace(enable_qk_norm_rope_fusion=False))
+    runtime = SimpleNamespace(
+        vllm_config=SimpleNamespace(cache_config=SimpleNamespace(), compilation_config=config)
+    )
+    with pytest.raises(RuntimeError, match="fusion pass"):
+        serving._runtime(plan, runtime)
+    config.pass_config.enable_qk_norm_rope_fusion = True
+    serving._runtime(plan, runtime)
+
+
+def test_only_the_measured_pass_enters_nvtx(monkeypatch: pytest.MonkeyPatch) -> None:
+    events = []
+
+    @contextmanager
+    def window() -> Generator[None]:
+        events.append("begin")
+        try:
+            yield
+        finally:
+            events.append("end")
+
+    async def query(q: Record, _rid: str) -> Record:
+        events.append(q["id"])
+        return q
+
+    monkeypatch.setattr(serving, "_profile_range", window)
+    plan = {"concurrency": 2, "repeats": 1, "timeout_s": 1, "nsight": True}
+    data = {"warm": [{"id": "warm"}], "queries": [{"id": "a"}, {"id": "b"}]}
+    asyncio.run(serving._replay(plan, data, query))
+    assert events == ["warm"] * 3 + ["begin", "a", "b", "end"]
+    events.clear()
+    asyncio.run(serving._replay(plan | {"nsight": False}, data, query))
+    assert events == ["warm"] * 3 + ["a", "b"]
+
+
+def test_nsight_invokes_only_the_isolated_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "control profile.json"
+    argv = ["serving.py", "plan.json", str(output)]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setenv("HOTKERNEL_NSYS", "/opt/nsys")
+    monkeypatch.setenv("NSYS_NVTX_PROFILER_REGISTER_ONLY", "1")
+    launch = Mock(side_effect=SystemExit)
+    monkeypatch.setattr(serving.os, "execv", launch)
+    with pytest.raises(SystemExit):
+        serving._launch_nsight(output)
+    exe, args = launch.call_args.args
+    assert exe == "/opt/nsys"
+    assert args[:2] == [exe, "profile"]
+    assert "--capture-range=nvtx" in args
+    assert "--nvtx-capture=hotkernel:serving" in args
+    assert "--cuda-graph-trace=node" in args
+    assert "--capture-range-end=stop" in args
+    assert "--export=sqlite" in args
+    assert args[-5:] == [sys.executable, *argv, "--under-nsys"]
 
 
 def test_replay_refills_open_slots_and_reverses_order() -> None:

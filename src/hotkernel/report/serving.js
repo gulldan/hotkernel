@@ -50,10 +50,25 @@ function showServing(run, runIndex) {
     title.replaceChildren();
     if (finding.highlight) add(title, "strong", finding.highlight + " ");
     title.append(finding.title);
+    if (finding.source) add(title, "span", finding.source, "srv-kernel-source");
     graphic.classList.toggle("srv-warning", !!finding.warn);
+    graphic.classList.toggle("srv-kernels", !!finding.symbols);
     graphic.replaceChildren();
-    for (const { label, value, fraction, detail } of finding.bars) {
+    for (const { label, value, fraction, detail, symbol, calls, duration } of finding.bars) {
       const item = add(graphic, "li");
+      if (symbol) {
+        const details = add(item, "details");
+        const row = add(details, "summary");
+        add(row, "code", label);
+        add(row, "span", calls);
+        const track = add(row, "span", "", "track");
+        track.setAttribute("aria-hidden", "true");
+        add(track, "i").style.width = fraction * 100 + "%";
+        add(row, "strong", value);
+        add(row, "span", duration);
+        add(details, "pre", symbol);
+        continue;
+      }
       const bar = add(item, detail ? "button" : "div", "", "srv-bar");
       add(bar, "span", label);
       const readout = add(bar, "strong", value);
@@ -79,6 +94,16 @@ function showServing(run, runIndex) {
     if (action.kind === "goodput") {
       add(notes, "dt", "Limits");
       add(notes, "dd", thresholds.join(" · "));
+    }
+    if (action.tested) {
+      const trial = action.tested;
+      const rate = trial.speedup ? " · " + fmt(trial.speedup, 3) + "× vs " + trial.baseline : "";
+      const reason =
+        trial.status === "confirmed"
+          ? count(trial.matches) + "/" + count(trial.total) + "\u00a0exact"
+          : trial.reason;
+      add(notes, "dt", trial.status[0].toUpperCase() + trial.status.slice(1));
+      add(notes, "dd", trial.configuration + rate + " · " + reason);
     }
     for (const [label, text] of [
       ["Test", action.change],
@@ -115,6 +140,8 @@ function showServing(run, runIndex) {
       inspect_failures: "Failures",
       review_checks: "Validation",
       control: "Drift",
+      cuda_kernels: "CUDA kernels",
+      fusion: "Fusion",
     };
     const menu = add(intro, "div", "", "srv-topics");
     menu.id = "serving-topics";
@@ -143,7 +170,7 @@ function showServing(run, runIndex) {
       }
       bindRows(menu, (i) => {
         const action = actions[i];
-        showChart(servingFinding(run, focus, action.kind));
+        showChart(servingFinding(run, focus, action));
         explainCheck(panel, action);
       });
     };

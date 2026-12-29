@@ -11,22 +11,25 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hotkernel.results import INPUT_ERRORS, read_json
-from hotkernel.runtime import process
+from hotkernel.runtime import process, toolchain
 from hotkernel.serving.measurement import best_confirmed, measure, valid_projections, verdict
-from hotkernel.serving.plan import DENSE_WORKER
+from hotkernel.serving.plan import DENSE_WORKER, Trial
 from hotkernel.serving.prefix import prefix_budget
+from hotkernel.serving.profile import read_profile
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from hotkernel.serving.latency import Limits
     from hotkernel.serving.measurement import Tokens
-    from hotkernel.serving.plan import Search, Trial, Workload
+    from hotkernel.serving.plan import Search, Workload
 
 Result = dict[str, Any]
 _WORKER = Path(__file__).resolve().parents[1] / "workers" / "serving.py"
 
 _FAILURES = {
+    "engine did not activate the qk": "The engine did not activate its QK and RoPE fusion pass",
+    "nsight systems executable not found": "Nsight Systems is unavailable in this worker",
     "dense projections require": "Use batch invariance on a CUDA GPU with BF16 support",
     "no eligible projections": "No eligible BF16 projections in this model",
     "no active projections": "The worker did not execute the projection kernel",
@@ -88,9 +91,15 @@ class Runner:
     gpu: str = ""
     reference: list[Tokens] | None = None
     versions: dict[str, tuple[str, str]] = field(default_factory=dict)
+    _nsys: str | None = field(default=None, init=False)
 
     def capture(
-        self, trial: Trial, index: int, *, batches: list[list[str]] | None = None
+        self,
+        trial: Trial,
+        index: int,
+        *,
+        batches: list[list[str]] | None = None,
+        profile: bool = False,
     ) -> Result:
         """Capture one engine launch, optionally timing separate sets of request IDs."""
         key = f"HOTKERNEL_{trial.engine.upper()}_PYTHON"
@@ -114,6 +123,9 @@ class Runner:
         if batches is not None:
             plan["batches"] = batches
         prefix = f"{index:02d}-{trial.engine}"
+        if profile:
+            prefix += "-profile"
+            plan.update(nsight=True, repeats=1)
         request = self.directory / f"{prefix}.plan.json"
         output = self.directory / f"{prefix}.json"
         request.write_text(json.dumps(plan), encoding="utf-8")
@@ -129,6 +141,10 @@ class Runner:
             "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
             "TOKENIZERS_PARALLELISM": "false",
         }
+        if profile:
+            output.with_suffix(".nsight").mkdir(mode=0o700)
+            if self._nsys is not None:
+                env["HOTKERNEL_NSYS"] = self._nsys
         result = process.run(
             [python, str(_WORKER), str(request), str(output)], timeout=self.search.timeout, env=env
         )
@@ -143,6 +159,10 @@ class Runner:
                     raise _ChunkLimitError(int(match[1]))
             raise ValueError(_failure(trial.engine, result, log))
         raw = read_json(output)
+        self._check_worker(trial, raw, plan)
+        return raw
+
+    def _check_worker(self, trial: Trial, raw: Result, plan: Result) -> None:
         expected = {
             k: plan[k] for k in ("model", "concurrency", "workload_sha256", "replay", "seed")
         }
@@ -150,6 +170,7 @@ class Runner:
         if (
             raw["engine"] != trial.engine
             or raw.get("name") != trial.name
+            or raw.get("profiled", False) is not plan.get("nsight", False)
             or raw.get("protocol") != expected
             or not all(
                 isinstance(raw.get(k), str) and raw[k].strip() for k in ("gpu", "version", "torch")
@@ -165,7 +186,21 @@ class Runner:
         if self.versions.setdefault(trial.engine, versions) != versions:
             msg = "Engine or PyTorch version changed during the search."
             raise ValueError(msg)
-        return raw
+
+    def _profile(self, config: Trial, index: int, row: Result) -> None:
+        if self.progress is not None:
+            self.progress(f"Profiling {config.name} after warmup with Nsight Systems")
+        raw = self.capture(config, index, profile=True)
+        stats, _ = measure(raw, self.workload, None, repeats=1, concurrency=self.search.concurrency)
+        digest = stats["quality"]["output_sha256"][0]
+        if digest != row["quality"]["output_sha256"][0]:
+            msg = (
+                f"Nsight replay changed the outputs of {config.name}. "
+                "Check repeatability with invariant replay before attributing GPU time."
+            )
+            raise ValueError(msg)
+        path = self.directory / f"{index:02d}-{config.engine}-profile.nsight" / "trace.sqlite"
+        row["nsight"] = read_profile(path, digest)
 
     def trial(self, trial: Trial, index: int, baseline: Result | None) -> Result:
         """Retain failures and keep them out of the ranking."""
@@ -236,6 +271,14 @@ class Runner:
                 self.progress(f"{config.name}  {outcome}")
             if not i and row["status"] == "failed":
                 break
+            if (
+                self.search.experiment == "nsight"
+                and config in configs
+                and row["status"] != "failed"
+            ):
+                self._profile(config, i, row)
+                probes = self.search.guided_trials(config, self.workload, row["nsight"])
+                pending.extendleft(reversed(probes))
             minimum = row.get("prefill_minimum")
             if (
                 minimum is not None
@@ -249,6 +292,11 @@ class Runner:
 
     def run(self) -> Result:
         """Evaluate a finite set of engine controls and shape-aware alternatives."""
+        if self.search.experiment == "nsight":
+            exe = toolchain.which_or_error("nsys")
+            if isinstance(exe, dict):
+                return {"error": exe["error"]}
+            self._nsys = exe
         (self.directory / "workload.json").write_bytes(self.workload.raw)
         configs = self.search.trials(self.workload)
         trials = self._trials(configs)
@@ -260,6 +308,10 @@ class Runner:
                 self.progress(f"Rechecking {reference.name} after search")
             self._recheck(reference, trials)
         best = best_confirmed(trials)
+        if self._nsys is not None and best is not None and "nsight" not in best:
+            self._profile(
+                Trial(best["engine"], best["name"], best["settings"]), trials.index(best), best
+            )
         return {
             "kind": "serving",
             **({"latency_limits": self.limits} if self.limits is not None else {}),

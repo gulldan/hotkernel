@@ -88,9 +88,14 @@ def _pointwise(ops: tuple[str, ...]) -> _Plan:
     )
 
 
-def _fusion(seq: Result, *, truncated: bool) -> Experiment:
+def fusion_experiment(seq: Result, *, truncated: bool) -> Experiment:
+    """Describe a measured same-stream chain without assuming tensor dependencies."""
     kernels = seq["kernels"]
-    names = tuple(nsight_label(name) for name in kernels)
+    names = (
+        ("RMSNorm",) * (len(kernels) - 1) + ("RoPE",)
+        if seq["kind"] == "norm_rope"
+        else tuple(nsight_label(name) for name in kernels)
+    )
     ops = tuple(pointwise_op(name) or label for name, label in zip(kernels, names, strict=True))
     lane = seq.get("lane", seq["stream"])
     count = f"{'at least ' if truncated else ''}{seq['repeats']:,}"
@@ -104,7 +109,16 @@ def _fusion(seq: Result, *, truncated: bool) -> Experiment:
         evidence += (
             f" {' and '.join(ops[1:])} took {elapsed} ({share:.1f}% of matched kernel time)."
         )
-    title, change = _epilogue(kernels[0], ops[1:]) if seq["kind"] == "epilogue" else _pointwise(ops)
+    if seq["kind"] == "norm_rope":
+        title = "Test Q/K normalization with RoPE"
+        change = (
+            "If these kernels normalize the query and key before rotary embedding, "
+            "test fused RMSNorm and RoPE. Match epsilon, head layout and rotation order."
+        )
+    elif seq["kind"] == "epilogue":
+        title, change = _epilogue(kernels[0], ops[1:])
+    else:
+        title, change = _pointwise(ops)
     checks = "Confirm data flow and a single consumer for each intermediate. "
     if "GELU" in ops:
         checks += "Match the exact or approximate GELU variant. "
@@ -166,5 +180,5 @@ def pipeline_experiments(data: Result) -> list[Experiment]:
     chains = patterns.get("fusion_candidates", [])
     if "preprocess" in copies:
         copies["preprocess"] = _upload_plan(copies["preprocess"], chains)
-    fusions = [_fusion(seq, truncated=truncated) for seq in chains]
+    fusions = [fusion_experiment(seq, truncated=truncated) for seq in chains]
     return [tip for tip in (copies.get("preprocess"), *fusions, copies.get("postprocess")) if tip]

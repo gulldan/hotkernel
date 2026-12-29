@@ -62,6 +62,23 @@ def _snapshot_files(model: Path) -> list[str]:
     return [arg for target, source in sorted(files.items()) for arg in _mount(source, str(target))]
 
 
+def _nsight(output: Path) -> list[str]:
+    """Run nsys in the container namespace with its own private export directory."""
+    exe = os.environ.get("HOTKERNEL_NSYS") or shutil.which("nsys")
+    target = Path(exe).resolve().parent if exe is not None else None
+    if target is None or not target.name.startswith("target-linux-"):
+        msg = "Nsight Systems executable not found in a Linux target directory."
+        raise RuntimeError(msg)
+    host = target.with_name(target.name.replace("target-", "host-", 1))
+    root = "/opt/hotkernel/nsight"
+    return [
+        *_mount(target, f"{root}/{target.name}"),
+        *_mount(host.resolve(strict=True), f"{root}/{host.name}"),
+        *_mount(output.absolute().with_suffix(".nsight"), "/response.nsight", writable=True),
+        f"--env=HOTKERNEL_NSYS={root}/{target.name}/nsys",
+    ]
+
+
 def command(worker: Path, request: Path, output: Path) -> list[str]:
     """Keep the model identity and request paths identical across Python and Docker."""
     plan = json.loads(request.read_bytes())
@@ -106,6 +123,7 @@ def command(worker: Path, request: Path, output: Path) -> list[str]:
         "--env=NCCL_SOCKET_IFNAME=lo",
         batch_mode,
         *plugin,
+        *(_nsight(output) if plan.get("nsight") else []),
         *(f"--env={key}" for key in _ENV if key in os.environ),
         *_mount(worker.resolve(strict=True), "/worker.py"),
         *_mount(request.absolute(), "/request.json"),

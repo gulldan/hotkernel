@@ -8,16 +8,55 @@ import itertools
 import json
 import os
 import platform
+import shutil
 import sys
 from collections.abc import Callable, Coroutine, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, NoReturn
 
 Record = dict[str, Any]
 Query = Callable[[Record, str], Coroutine[Any, Any, Record]]
+_RANGE = "hotkernel:serving"
+
+
+def _launch_nsight(output: Path) -> NoReturn:
+    """Start inside the engine environment so the profiler follows its subprocesses."""
+    exe = os.environ.get("HOTKERNEL_NSYS") or shutil.which("nsys")
+    if exe is None:
+        msg = "Nsight Systems executable not found"
+        raise RuntimeError(msg)
+    os.environ["NSYS_NVTX_PROFILER_REGISTER_ONLY"] = "0"
+    os.execv(  # noqa: S606 -- fixed worker and profiler options
+        exe,
+        [
+            exe,
+            "profile",
+            "--trace=cuda,nvtx",
+            "--sample=none",
+            "--cpuctxsw=none",
+            "--cuda-graph-trace=node",
+            "--capture-range=nvtx",
+            f"--nvtx-capture={_RANGE}",
+            "--capture-range-end=stop",
+            "--kill=none",
+            "--export=sqlite",
+            "-o",
+            str(output.with_suffix(".nsight") / "trace"),
+            sys.executable,
+            *sys.argv,
+            "--under-nsys",
+        ],
+    )
+
+
+def _profile_range() -> Any:  # noqa: ANN401 -- torch is only installed in the worker
+    import torch  # noqa: PLC0415
+
+    return torch.cuda.nvtx.range(_RANGE)
 
 
 def _validate_stop(ids: list[int], reason: str, limit: int, eos: int) -> None:
@@ -210,7 +249,8 @@ async def _replay(
         await asyncio.gather(*(one(warm[i % len(warm)]) for i in range(concurrency)))
         if _prefix(plan):
             await _clear(runtime, plan["engine"], plan["timeout_s"])
-        run = await _timed_pass(plan, requests, one)
+        with _profile_range() if plan.get("nsight") else nullcontext():
+            run = await _timed_pass(plan, requests, one)
         if index is not None:
             run["batch"] = index
         runs.append(run)
@@ -269,6 +309,12 @@ def _order(queries: list[Record], plan: Record) -> Iterator[tuple[int | None, li
 def _runtime(plan: Record, runtime: Any) -> Record:  # noqa: ANN401 -- engine-specific API
     if plan["engine"] == "vllm":
         config = runtime.vllm_config.cache_config
+        requested = plan["settings"].get("compilation_config", {}).get("pass_config", {})
+        if requested.get("enable_qk_norm_rope_fusion"):
+            effective = getattr(runtime.vllm_config.compilation_config, "pass_config", None)
+            if getattr(effective, "enable_qk_norm_rope_fusion", None) is not True:
+                msg = "Engine did not activate the QK norm and RoPE fusion pass"
+                raise RuntimeError(msg)
         block = getattr(config, "block_size", None)
         enabled = getattr(config, "enable_prefix_caching", None)
     else:
@@ -356,5 +402,11 @@ def _run(plan: Record) -> Record:
 
 if __name__ == "__main__":
     os.environ["CUDA_VISIBLE_DEVICES"] = os.getenv("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
-    result = _run(json.loads(Path(sys.argv[1]).read_bytes()))
-    Path(sys.argv[2]).write_text(json.dumps(result), encoding="utf-8")
+    plan = json.loads(Path(sys.argv[1]).read_bytes())
+    output = Path(sys.argv[2])
+    if plan.get("nsight") and sys.argv[3:] != ["--under-nsys"]:
+        _launch_nsight(output)
+    result = _run(plan)
+    if plan.get("nsight"):
+        result["profiled"] = True
+    output.write_text(json.dumps(result), encoding="utf-8")
