@@ -948,28 +948,6 @@ function showServing(run, runIndex) {
         matches / total,
         matches < total,
       );
-      const paired = facts.comparison?.paired;
-      if (paired && focus === winner && run.require_faster_ttft) {
-        const { faster_ttft_passes: wins, passes } = paired;
-        detailLine(
-          stats,
-          "Passes with lower first-token p95",
-          ratio(wins, passes),
-          wins / passes,
-          false,
-        );
-        const tail = paired.long_prompts;
-        if (tail) {
-          const faster = tail.faster_ttft_passes;
-          detailLine(
-            stats,
-            "Lower first-token p95 at ≥ " + count(tail.input_min) + "\u00a0tokens",
-            ratio(faster, passes),
-            faster / passes,
-            tail.worst_delta_ms > 0,
-          );
-        }
-      }
     }
     detailLine(
       stats,
@@ -989,6 +967,22 @@ function showServing(run, runIndex) {
     if (limits)
       detailLine(stats, "Within limits", ratio(m.on_time, m.total), m.on_time / m.total, false);
     add(stats, "p", "Task accuracy was not measured.", "note");
+    const paired = facts.comparison?.paired;
+    if (paired && focus === winner && run.require_faster_ttft) {
+      const { faster_ttft_passes: wins, passes, long_prompts: tail } = paired;
+      add(stats, "h3", "Passes with lower first-token p95");
+      detailLine(stats, "All prompts", ratio(wins, passes), wins / passes, false);
+      if (tail) {
+        const faster = tail.faster_ttft_passes;
+        detailLine(
+          stats,
+          "≥" + count(tail.input_min) + "\u00a0tokens",
+          ratio(faster, passes),
+          faster / passes,
+          tail.worst_delta_ms > 0,
+        );
+      }
+    }
   }
   let metric;
   function plot() {

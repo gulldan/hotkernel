@@ -626,6 +626,9 @@
   grid-column: 2;
   height: 5px;
 }
+.srv-quality .note + h3 {
+  margin-top: 16px;
+}
 .srv-repeat {
   display: flex;
   flex-wrap: wrap;
