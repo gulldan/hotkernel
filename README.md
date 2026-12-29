@@ -32,7 +32,7 @@ Open `report.html` locally. Choose a fresh output path for each report. Use `uv 
 | Linux CPU | Hot functions, hardware counters, command output and latency | [perf and CPU search](docs/reference.md#compare-linux-cpu-programs) |
 | CUDA and Triton | Kernel time, memory traffic, synchronization and numerical agreement | [Nsight](docs/reference.md#inspect-nsight-profiles-offline) · [Verification](docs/reference.md#verify-a-kernel-change) |
 | PyTorch, ONNX Runtime, TensorRT | Whole-model latency, precision and task quality | [Model optimization](docs/model-optimization.md) |
-| vLLM and SGLang | Throughput, first token, tail latency and exact response stability | [Serving](docs/serving.md) |
+| vLLM and SGLang | Total and on-time requests/s, output stability and suggested tests | [Serving](docs/serving.md) |
 | Extractive question answering | Context size, passage count, exact answers and latency | [Retrieval](docs/retrieval.md) |
 
 For live GPU profiling, point `HOTKERNEL_PYTHON` at a Python environment with CUDA-enabled PyTorch.

@@ -9,10 +9,12 @@ import statistics
 from typing import TYPE_CHECKING, Any
 
 from hotkernel.results import nonnegative
+from hotkernel.serving.latency import below_goodput_passes, measure_limits
 
 if TYPE_CHECKING:
     from collections.abc import Collection
 
+    from hotkernel.serving.latency import Limits
     from hotkernel.serving.plan import Workload
 
 Result = dict[str, Any]
@@ -111,11 +113,12 @@ def _stream_metrics(rows: list[Result], workload: Workload) -> Result:
     }
 
 
-def _latency(rows: list[Result], workload: Workload) -> Result:
+def _latency(rows: list[Result], workload: Workload, limits: Limits | None) -> Result:
     first = [r["first"] for r in rows]
     times = [r["elapsed"] for r in rows]
     outputs = [len(r["ids"]) - (r["ids"][-1] == workload.eos) for r in rows]
     return {
+        **(measure_limits(rows, limits) if limits is not None else {}),
         "ttft_p50_ms": statistics.median(first),
         "ttft_p95_ms": _p95(first),
         "p50_ms": statistics.median(times),
@@ -130,11 +133,12 @@ def _latency(rows: list[Result], workload: Workload) -> Result:
     }
 
 
-def _metrics(runs: list[Result], workload: Workload) -> Result:
+def _metrics(runs: list[Result], workload: Workload, limits: Limits | None) -> Result:
     rows = [s for r in runs for s in r["samples"]]
     wall = math.fsum(r["wall"] for r in runs)
-    latency = _latency(rows, workload)
+    latency = _latency(rows, workload, limits)
     return {
+        **({"goodput_rps": latency["on_time"] / wall} if limits is not None else {}),
         "requests_per_second": len(rows) / wall,
         "tokens_per_second": latency["output_tokens"] / wall,
         "wall_s": wall,
@@ -144,7 +148,11 @@ def _metrics(runs: list[Result], workload: Workload) -> Result:
 
 
 def _categories(
-    runs: list[Result], workload: Workload, answers: list[Tokens], reference: list[Tokens]
+    runs: list[Result],
+    workload: Workload,
+    answers: list[Tokens],
+    reference: list[Tokens],
+    limits: Limits | None,
 ) -> list[Result]:
     indexed = [{r["id"]: r for r in run["samples"]} for run in runs]
     groups = []
@@ -157,7 +165,7 @@ def _categories(
                 "input_p50": statistics.median(lengths),
                 "input_max": max(lengths),
                 "input_tokens": sum(lengths) * len(runs),
-                **_latency(rows, workload),
+                **_latency(rows, workload, limits),
                 **agreement(ids, answers, reference),
             }
         )
@@ -189,13 +197,36 @@ def agreement(ids: Collection[str], responses: list[Tokens], reference: list[Tok
     }
 
 
-def measure(
+def _divergence(responses: list[Tokens], reference: list[Tokens]) -> Result:
+    """Locate the first difference in each changed sequence without saving token IDs."""
+    positions = []
+    for current, base in zip(responses, reference, strict=True):
+        for key, tokens in current.items():
+            expected = base[key]
+            if tokens == expected:
+                continue
+            pairs = enumerate(zip(tokens, expected, strict=False), 1)
+            positions.append(
+                next((i for i, (x, y) in pairs if x != y), min(len(tokens), len(expected)) + 1)
+            )
+    if not positions:
+        return {}
+    return {
+        "divergence": {
+            "at_first_token": positions.count(1),
+            "median_position": statistics.median(positions),
+        }
+    }
+
+
+def measure(  # noqa: PLR0913 -- explicit replay contract and optional client limits
     raw: Result,
     workload: Workload,
     reference: list[Tokens] | None,
     *,
     repeats: int,
     concurrency: int,
+    limits: Limits | None = None,
 ) -> tuple[Result, list[Tokens]]:
     """Match by request ID within each round, independent of the completion order."""
     runs = raw["runs"]
@@ -204,15 +235,16 @@ def measure(
         raise ValueError(msg)
     responses = [_check_run(r, workload, concurrency) for r in runs]
     stats: Result = {
-        "metrics": _metrics(runs, workload),
-        "rounds": [_metrics([r], workload) for r in runs],
+        "metrics": _metrics(runs, workload, limits),
+        "rounds": [_metrics([r], workload, limits) for r in runs],
         "quality": {
             **agreement(workload.limits, responses, reference or responses),
+            **(_divergence(responses, reference) if reference is not None else {}),
             "output_sha256": [_fingerprint(r) for r in responses],
         },
     }
     if workload.groups:
-        stats["categories"] = _categories(runs, workload, responses, reference or responses)
+        stats["categories"] = _categories(runs, workload, responses, reference or responses, limits)
     return stats, responses
 
 
@@ -242,6 +274,8 @@ def _recheck(candidate: Result, replay: Result, minimum: float) -> dict[str, str
         return {"recheck_changed": "Baseline outputs changed on recheck"}
     if below_target_passes(candidate, replay, minimum):
         return {"recheck_throughput": "Below target against the repeated baseline"}
+    if below_goodput_passes(candidate, replay, minimum):
+        return {"recheck_goodput": "On-time request rate missed the repeated baseline target"}
     if candidate["metrics"]["p95_ms"] > replay["metrics"]["p95_ms"]:
         return {"recheck_latency": "P95 latency exceeded the repeated baseline"}
     return {}
@@ -258,6 +292,8 @@ def failed_checks(candidate: Result, baseline: Result, minimum: float) -> dict[s
         checks["outputs"] = f"{quality['total'] - quality['matches']} responses differed"
     if below_target_passes(candidate, baseline, minimum):
         checks["throughput"] = f"Below {minimum:g}\N{MULTIPLICATION SIGN} in at least one pass"
+    if below_goodput_passes(candidate, baseline, minimum):
+        checks["goodput"] = "On-time request rate missed the target in at least one pass"
     if candidate["metrics"]["p95_ms"] > baseline["metrics"]["p95_ms"]:
         checks["latency"] = "P95 latency increased"
     settings = candidate["settings"]
@@ -280,4 +316,12 @@ def verdict(candidate: Result, baseline: Result, minimum: float) -> None:
     candidate["status"] = "rejected" if checks else "confirmed"
     candidate["reason"] = (
         ". ".join(checks.values()) if checks else "Exact responses and faster in every pass"
+    )
+
+
+def best_confirmed(trials: list[Result]) -> Result | None:
+    """Rank only eligible candidates by on-time throughput when limits were supplied."""
+    eligible = (row for row in trials if row["status"] == "confirmed")
+    return max(
+        eligible, key=lambda r: (r["metrics"].get("goodput_rps", 0), r["speedup"]), default=None
     )

@@ -12,13 +12,14 @@ from typing import TYPE_CHECKING, Any
 
 from hotkernel.results import INPUT_ERRORS, read_json
 from hotkernel.runtime import process
-from hotkernel.serving.measurement import measure, valid_projections, verdict
+from hotkernel.serving.measurement import best_confirmed, measure, valid_projections, verdict
 from hotkernel.serving.plan import DENSE_WORKER
 from hotkernel.serving.prefix import prefix_budget
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from hotkernel.serving.latency import Limits
     from hotkernel.serving.measurement import Tokens
     from hotkernel.serving.plan import Search, Trial, Workload
 
@@ -83,6 +84,7 @@ class Runner:
     search: Search
     directory: Path
     progress: Callable[[str], None] | None = None
+    limits: Limits | None = field(default=None, kw_only=True)
     gpu: str = ""
     reference: list[Tokens] | None = None
     versions: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -176,6 +178,7 @@ class Runner:
                 self.reference,
                 repeats=self.search.repeats,
                 concurrency=self.search.concurrency,
+                limits=self.limits,
             )
             row.update(stats, version=raw["version"], torch=raw["torch"])
             if "runtime" in raw:
@@ -207,6 +210,7 @@ class Runner:
                 self.reference,
                 repeats=self.search.repeats,
                 concurrency=self.search.concurrency,
+                limits=self.limits,
             )
         except INPUT_ERRORS as exc:
             stats = {"error": str(exc)}
@@ -255,10 +259,10 @@ class Runner:
             if self.progress is not None:
                 self.progress(f"Rechecking {reference.name} after search")
             self._recheck(reference, trials)
-        passed = [r for r in trials if r["status"] == "confirmed"]
-        best = max(passed, key=lambda row: row["speedup"], default=None)
+        best = best_confirmed(trials)
         return {
             "kind": "serving",
+            **({"latency_limits": self.limits} if self.limits is not None else {}),
             "status": "confirmed" if best is not None else "keep_baseline",
             "selected": best["name"] if best is not None else None,
             "model": str(self.model),

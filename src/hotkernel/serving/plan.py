@@ -13,7 +13,7 @@ from typing import Any
 from hotkernel.serving.prefix import overlaps
 
 ENGINES = ("vllm", "sglang")
-EXPERIMENTS = ("tune", "control", "prefix", "kernels")
+EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler")
 DENSE_WORKER = "hotkernel_dense.DenseWorker"
 _MAX_CONCURRENCY = 64
 _MIN_REPEATS = 2
@@ -238,7 +238,7 @@ class Search:
             msg = "Use auto or a supported SGLang attention backend."
             raise ValueError(msg)
         if self.experiment not in EXPERIMENTS:
-            msg = "Choose tune, control, prefix or kernels for experiment."
+            msg = "Choose tune, control, prefix, scheduler or kernels for experiment."
             raise ValueError(msg)
         if self.replay not in ("continuous", "fixed", "invariant") or not _token(self.seed):
             msg = "Choose continuous, fixed or invariant replay and a nonnegative 31-bit seed."
@@ -274,6 +274,9 @@ class Search:
         trials = []
         for name in self.engines:
             control, *tuning = plans[name](dense, chunk)
+            if self.experiment == "scheduler":
+                trials.extend(_scheduler_trials(control, chunk, workload))
+                continue
             trials.append(control)
             if self.experiment == "tune":
                 trials.extend(tuning)
@@ -357,6 +360,21 @@ class Search:
             Trial("sglang", f"SGLang chunk {chunk}", tuned),
             Trial("sglang", "SGLang serial schedule", tuned | {"disable_overlap_schedule": True}),
         ]
+
+
+def _scheduler_trials(control: Trial, chunk: int, workload: Workload) -> list[Trial]:
+    """Hold graph capture, fusion, memory and weights fixed across token budgets."""
+    if control.engine == "sglang":
+        settings = control.settings | {"chunked_prefill_size": chunk}
+        return [control, Trial("sglang", f"SGLang chunk {chunk}", settings)]
+    settings = control.settings | {"enable_chunked_prefill": True}
+    initial = settings["max_num_batched_tokens"]
+    budgets = [initial, chunk]
+    if workload.longest * settings["max_num_seqs"] > initial:
+        budgets.append(2 * initial)
+    return [
+        Trial("vllm", f"vLLM budget {n}", settings | {"max_num_batched_tokens": n}) for n in budgets
+    ]
 
 
 def _projection_trials(control: Trial, workload: Workload) -> list[Trial]:

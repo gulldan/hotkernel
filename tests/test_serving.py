@@ -244,6 +244,11 @@ def test_retain_reference(options: Record, worker: Mock, case: str) -> None:
         {"engines": ["unknown"]},
         {"min_speedup": 1},
         {"min_speedup": float("nan")},
+        {"max_ttft_ms": float("nan")},
+        {"max_response_ms": float("inf")},
+        {"max_ttft_ms": False},
+        {"max_response_ms": -1},
+        {"max_ttft_ms": 0},
         {"repeats": 1},
         {"timeout": 0},
         {"concurrency": 3},
@@ -740,3 +745,91 @@ def test_default_invariant_search_includes_kernels_only_for_vllm(
     assert worker.call_count == len(trials) + 1
     assert [t["engine"] for t in trials if "worker_cls" in t["settings"]] == ["vllm", "vllm"]
     assert all("worker_cls" not in t["settings"] for t in trials if t["engine"] == "sglang")
+
+
+@pytest.mark.parametrize("recheck", [False, True])
+def test_late_responses_can_block_a_faster_candidate(
+    options: Record, worker: Mock, tmp_path: Path, *, recheck: bool
+) -> None:
+    def change_first_token(cmd: list[str], *, timeout: int, env: Record) -> Record:
+        status = _worker(cmd, timeout=timeout, env=env)
+        path = Path(cmd[-1])
+        raw = json.loads(path.read_bytes())
+        if recheck and path.name.startswith("02-"):
+            raw["runs"] = [_round(0.8), _round(0.8)]
+            raw["runs"][1]["samples"][1]["first"] = 5
+        elif not recheck and path.name.startswith("01-"):
+            for sample in raw["runs"][1]["samples"]:
+                sample["first"] = 30
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        return status
+
+    worker.side_effect = change_first_token
+    file = str(tmp_path / "result.json")
+    data = optimize_serving(**options, experiment="control", max_ttft_ms=10, save=file)
+    assert data["status"] == "keep_baseline"
+    assert data["selected"] is None
+    comparison = data["diagnosis"]["comparison"]
+    assert comparison["speedup"] == 2
+    assert comparison["failed_checks"] == (["recheck_goodput"] if recheck else ["goodput"])
+    key = "below_goodput_recheck_passes" if recheck else "below_goodput_passes"
+    assert comparison[key] == [2]
+    assert worker.call_count == (3 if recheck else 2)
+    assert explain_result(file) == data
+
+
+def test_selects_highest_on_time_rate_among_qualified_trials(
+    options: Record, worker: Mock, tmp_path: Path
+) -> None:
+    def change_first_token(cmd: list[str], *, timeout: int, env: Record) -> Record:
+        status = _worker(cmd, timeout=timeout, env=env)
+        path = Path(cmd[-1])
+        if path.name.startswith("01-"):
+            raw = json.loads(path.read_bytes())
+            for run in raw["runs"]:
+                for sample in run["samples"]:
+                    sample["first"] = 5
+            path.write_text(json.dumps(raw), encoding="utf-8")
+        return status
+
+    worker.side_effect = change_first_token
+    file = tmp_path / "best.json"
+    data = optimize_serving(**options, max_ttft_ms=10, save=str(file))
+    winner, faster = data["trials"][1], data["trials"][5]
+    assert faster["status"] == winner["status"] == "confirmed"
+    assert faster["speedup"] > winner["speedup"]
+    assert faster["metrics"]["goodput_rps"] < winner["metrics"]["goodput_rps"]
+    assert data["selected"] == winner["name"]
+    assert data["diagnosis"]["actions"][0]["kind"] == "validate_candidate"
+    assert explain_result(str(file)) == data
+    data["selected"] = faster["name"]
+    file.write_text(json.dumps(data), encoding="utf-8")
+    assert "error" in explain_result(str(file))
+
+
+@pytest.mark.parametrize(("length", "budgets"), [(5, [4096, 512]), (2200, [4096, 1024, 8192])])
+def test_scheduler_changes_only_prefill_budgets(
+    options: Record, worker: Mock, length: int, budgets: list[int]
+) -> None:
+    path = Path(options["workload"])
+    raw = json.loads(path.read_bytes())
+    raw["queries"][0]["prompt"] = [1] * length
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    response = anyio.run(
+        server._mcp_server(offline=True).call_tool,
+        "optimize_serving",
+        options | {"experiment": "scheduler", "max_response_ms": 200},
+    )
+    assert isinstance(response, types.CallToolResult)
+    data = response.structured_content
+    assert data is not None
+    assert data["diagnosis"]["baseline_latency"]["fraction"] == 1
+    assert data["experiment"] == "scheduler"
+    vllm = [t["settings"] for t in data["trials"] if t["engine"] == "vllm"]
+    assert [t["max_num_batched_tokens"] for t in vllm] == budgets
+    for trial, n in zip(vllm, budgets, strict=True):
+        assert trial == vllm[0] | {"max_num_batched_tokens": n}
+        assert trial["enable_chunked_prefill"]
+    control, tuned = [t["settings"] for t in data["trials"] if t["engine"] == "sglang"]
+    assert tuned == control | {"chunked_prefill_size": budgets[1]}
+    assert worker.call_count == len(budgets) + 3

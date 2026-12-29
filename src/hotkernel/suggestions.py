@@ -1,4 +1,4 @@
-"""A short experiment list for humans and agents, derived from a saved GPU profile."""
+"""A short experiment list for humans and agents, derived from a saved profile or serving result."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from hotkernel.explain import explain_result
 from hotkernel.models.architecture import model_architecture, precision_label
 from hotkernel.models.diagnosis import diagnose_model, movement_line
 from hotkernel.results import INPUT_ERRORS
+from hotkernel.serving.advice import serving_advice
 
 Row = dict[str, Any]
 Variant = Literal["auto", "baseline", "candidate", "compile"]
@@ -95,10 +96,20 @@ def _model_variant(variant: Variant, trials: Row) -> Variant:
     return "compile" if "compile" in trials else "baseline"
 
 
-def rank_optimizations(data: Row, variant: Variant, limit: int = 3) -> Row:
+def rank_optimizations(
+    data: Row, variant: Variant, limit: int = 3, *, configuration: str | None = None
+) -> Row:
     """Format the same reviewed profile for the CLI, MCP and standalone report."""
+    if data.get("kind") == "serving":
+        return serving_advice(data, variant, configuration, limit)
+    if configuration is not None:
+        return {"error": "Use configuration only with serving results."}
     if data.get("kind") == "optimization":
         return _precision_advice(data, variant, limit)
+    return _profile_advice(data, variant, limit)
+
+
+def _profile_advice(data: Row, variant: Variant, limit: int) -> Row:
     diagnosis = data.get("diagnosis") or {}
     if data.get("tool") not in ("nsys", "ncu") and data.get("source") != "analyze_model":
         return {"error": "Use a model analysis or Nsight profile. For CPU data use explain_result."}
@@ -160,10 +171,14 @@ def rank_optimizations(data: Row, variant: Variant, limit: int = 3) -> Row:
     }
 
 
-def suggest_optimizations(result_file: str, *, variant: Variant = "auto", limit: int = 3) -> Row:
-    """Choose up to five experiments for a saved PyTorch analysis or Nsight capture.
+def suggest_optimizations(
+    result_file: str, *, variant: Variant = "auto", limit: int = 3, configuration: str | None = None
+) -> Row:
+    """Choose up to five experiments for a saved serving, PyTorch or Nsight result.
 
-    Auto prefers a confirmed precision or checked candidate, then compile, then the baseline.
+    For serving, use auto, baseline, candidate or an exact configuration name with auto.
+    Sources are references only. Check the run decision before following a suggestion.
+    For models, auto prefers confirmed precision or a checked candidate, then compile or baseline.
     Use the recorded GPU architecture and measured quality when present.
     Choose baseline to inspect the original CPU stages or kernel chains. No workload runs.
     Each action has evidence, a change to test and a verification step. An annotation
@@ -176,6 +191,6 @@ def suggest_optimizations(result_file: str, *, variant: Variant = "auto", limit:
     if data.get("error"):
         return {"error": data["error"]}
     try:
-        return rank_optimizations(data, variant, limit)
+        return rank_optimizations(data, variant, limit, configuration=configuration)
     except INPUT_ERRORS as exc:
         return {"error": f"Cannot rank experiments from this profile: {exc}"}

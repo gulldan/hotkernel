@@ -34,7 +34,10 @@ Use `check[selected].policy` only for a confirmed result. Keep reports local.
 For concurrent vLLM or SGLang traffic, call `optimize_serving` with a local model and a
 tokenized workload. Put the reference engine first. Check `experiment="control"` and
 try `replay="invariant"` if outputs vary. Use `experiment="prefix"` to measure cache hits
-from a cold start per pass or `experiment="tune"` to test scheduling and fusion.
+from a cold start per pass. Use `experiment="scheduler"` with one engine for prompt budgets
+or `experiment="tune"` to test scheduling and fusion. When the service has deadlines, pass
+`max_ttft_ms` and/or `max_response_ms` unchanged on each run. Check both raw and on-time
+requests/s on every pass and the baseline recheck. Never invent limits from the results.
 For vLLM with `replay="invariant"`, `tune` also tests BF16 CUDA projections.
 Use `experiment="kernels"` with vLLM first to isolate projections and scheduling.
 Check `runtime.projections.launched_shapes` before attributing a gain to CUDA.
@@ -44,7 +47,10 @@ repeats. If the reference changes its own
 answers, report the instability and keep the current settings. Recommend `selected` only
 when `status="confirmed"`. For saved results, call `explain_result` and read
 `diagnosis.action`, `diagnosis.comparison.failed_checks` and `diagnosis.next_step`.
-Distinguish repeatable prompts, matching responses and task accuracy.
+Use `suggest_optimizations(result_file=..., configuration=...)` for the exact trial name.
+Check the evidence and verification step before following tool hints. Use a trace to
+attribute client latency to kernels. Distinguish repeatable prompts, matching responses
+and task accuracy.
 See `docs/serving.md` for input and report paths.
 
 For a trusted `prepare_optimization()` adapter use `optimize_model`. Check disjoint sample IDs,

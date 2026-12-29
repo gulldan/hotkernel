@@ -26,6 +26,7 @@ from hotkernel.results import (
     normalize,
     read_json,
 )
+from hotkernel.serving.advice import recommendations
 from hotkernel.serving.summary import describe_serving
 from hotkernel.suggestions import rank_optimizations
 
@@ -159,6 +160,17 @@ def _assets(kinds: list[str]) -> tuple[list[Path], list[Path]]:
     return styles, scripts
 
 
+def _serving_tests(run: Result) -> list[list[Result] | None]:
+    """Keep alternate configurations available offline without expanding MCP responses."""
+    return [
+        recommendations(run, trial)
+        if trial["name"] != run["diagnosis"]["reviewed_configuration"]
+        else None
+        for trial in run.get("trials", [])
+        if trial["status"] != "failed"
+    ]
+
+
 def _page(runs: list[Result], kinds: list[str]) -> str:
     styles, scripts = _assets(kinds)
     template = (_ASSETS / "report.html").read_text(encoding="utf-8")
@@ -174,6 +186,13 @@ def _page(runs: list[Result], kinds: list[str]) -> str:
         ]
         metadata = json.dumps(models, allow_nan=False).replace("<", "\\u003c")
         template = template.replace("__HOTKERNEL_MODELS__", metadata)
+    if "serving" in kinds:
+        tests = [
+            _serving_tests(run) if kind == "serving" else None
+            for run, kind in zip(runs, kinds, strict=True)
+        ]
+        metadata = json.dumps(tests, allow_nan=False).replace("<", "\\u003c")
+        template = template.replace("__HOTKERNEL_SERVING__", metadata, 1)
     payload = json.dumps(runs, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
     return template.replace("__HOTKERNEL_DATA__", payload, 1)
 

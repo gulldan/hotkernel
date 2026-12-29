@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from hotkernel.serving.advice import recommendations
+from hotkernel.serving.latency import below_goodput_passes, limits_label, missed_both
 from hotkernel.serving.measurement import below_target_passes, failed_checks
 
 Result = dict[str, Any]
@@ -37,6 +39,10 @@ def _comparison(result: Result, trial: Result) -> Result:
         "repeatable": q["repeatable"],
         "limit_hits": trial["metrics"]["limit_hits"],
     }
+    if "divergence" in q:
+        comparison["divergence"] = q["divergence"]
+    if "latency_limits" in result:
+        comparison["latency"] = _attainment(trial)
     groups = trial.get("categories")
     if groups and "context" in result and comparison["limit_hits"]:
         group = max(groups, key=lambda g: g["limit_hits"] / g["total"])
@@ -49,7 +55,26 @@ def _comparison(result: Result, trial: Result) -> Result:
     comparison["below_target_passes"] = below_target_passes(trial, base, minimum)
     if "recheck_throughput" in checks:
         comparison["below_recheck_passes"] = below_target_passes(trial, base["recheck"], minimum)
+    if "goodput" in checks:
+        comparison["below_goodput_passes"] = below_goodput_passes(trial, base, minimum)
+    if "recheck_goodput" in checks:
+        comparison["below_goodput_recheck_passes"] = below_goodput_passes(
+            trial, base["recheck"], minimum
+        )
     return comparison
+
+
+def _attainment(trial: Result) -> Result:
+    m = trial["metrics"]
+    return {
+        "goodput_rps": m["goodput_rps"],
+        "on_time": m["on_time"],
+        "total": m["total"],
+        "fraction": m["on_time"] / m["total"],
+        "ttft_misses": m["ttft_misses"],
+        "response_misses": m["response_misses"],
+        "missed_both": missed_both(m),
+    }
 
 
 def _observed(base: Result, trial: Result, comparison: Result) -> tuple[str, str]:
@@ -79,7 +104,7 @@ def _decision(result: Result, facts: Result, focus: Result | None) -> tuple[str,
         title = f"Replies varied for {count:,} of {q['prompts']:,} prompts"
         step = (
             "Repeat the baseline with batch invariance before comparing speed."
-            if result.get("replay") == "continuous"
+            if result.get("replay") == "continuous" and base["engine"] in ("vllm", "sglang")
             else "Replay one request at a time to isolate the source of variation."
         )
         return "repeat_baseline", title, step
@@ -103,6 +128,11 @@ def _decision(result: Result, facts: Result, focus: Result | None) -> tuple[str,
 
 
 def _retry(checks: list[str], comparison: Result) -> str:
+    if "recheck_goodput" in checks:
+        return "Check which latency limit was missed against the repeated baseline."
+    if "goodput" in checks and "outputs" not in checks:
+        passes = ", ".join(map(str, comparison["below_goodput_passes"]))
+        return f"Check why the on-time request rate missed its target in passes {passes}."
     if "recheck_throughput" in checks:
         passes = ", ".join(map(str, comparison["below_recheck_passes"]))
         return f"Check the passes below target against the repeated baseline ({passes})."
@@ -123,6 +153,9 @@ def _retry(checks: list[str], comparison: Result) -> str:
 def _baseline_details(facts: Result, result: Result) -> None:
     base = result["trials"][0]
     m = base["metrics"]
+    if limits := result.get("latency_limits"):
+        facts["latency_limits"] = limits
+        facts["baseline_latency"] = _attainment(base)
     first = m.get("first_share") if "prefix" in result else None
     if first is not None:
         facts.update(
@@ -219,8 +252,15 @@ def diagnosis(result: Result) -> Result:
 def _trial(row: Result) -> str:
     m, q = row["metrics"], row["quality"]
     exact = f" · {q['matches']}/{q['total']} exact" if row["status"] != "baseline" else ""
+    if d := q.get("divergence"):
+        exact += f" · first difference at token {d['median_position']:g} (median)"
+    timely = (
+        f" · {m['goodput_rps']:.2f} req/s on time ({m['on_time']}/{m['total']})"
+        if "goodput_rps" in m
+        else ""
+    )
     return (
-        f"{row['name']} · {_rate(row)} · p95 {m['p95_ms']:.1f} ms"
+        f"{row['name']} · {_rate(row)}{timely} · p95 {m['p95_ms']:.1f} ms"
         f" · {q['repeatable']}/{q['prompts']} repeatable{exact}"
         f" · {m['limit_hits']}/{m['total']} at output limit"
     )
@@ -245,7 +285,10 @@ def _context(result: Result, facts: Result) -> str:
         f"up to {result['concurrency']} active",
         result.get("replay"),
     ]
-    return " · ".join(str(item) for item in context if item is not None)
+    label = " · ".join(str(item) for item in context if item is not None)
+    if limits := result.get("latency_limits"):
+        label += "\nLatency limits · " + limits_label(limits)
+    return label
 
 
 def _comparisons(trials: list[Result], facts: Result) -> list[str]:
@@ -322,4 +365,11 @@ def _summary(result: Result, facts: Result) -> str:
 def describe_serving(result: Result) -> Result:
     """Rebuild all presentation fields from the same trusted measurements."""
     facts = diagnosis(result)
-    return {**result, "diagnosis": facts, "summary": _summary(result, facts)}
+    review = {**result, "diagnosis": facts, "summary": _summary(result, facts)}
+    name = facts.get("comparison", {}).get("name") if facts.get("baseline_repeatable") else None
+    focus = next(
+        (t for t in result["trials"] if t["name"] == (name or facts.get("baseline"))), None
+    )
+    facts["reviewed_configuration"] = focus["name"] if focus is not None else None
+    facts["actions"] = recommendations(review, focus)
+    return review

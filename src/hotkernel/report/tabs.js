@@ -13,6 +13,7 @@ const titles = runs.map((r, i) => {
         return "Trace comparison";
       }
       if (r.experiment === "prefix") return "Prefix test · " + r.requests;
+      if (r.experiment === "scheduler") return "Prefill budgets";
       if (r.experiment === "control")
         return "Repeatability · " + (r.trials[0].engine === "sglang" ? "SGLang" : "vLLM");
       if (r.replay === "invariant")
@@ -77,7 +78,7 @@ function show(index) {
       showRetrieval(r);
       break;
     case "serving":
-      showServing(r);
+      showServing(r, index);
       break;
     case "optimization":
       showOptimization(r);

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from hotkernel.results import INPUT_ERRORS, read_json
 from hotkernel.runtime import process
 from hotkernel.serving.analysis import analyze
+from hotkernel.serving.latency import latency_limits
 from hotkernel.serving.plan import ENGINES, Search, read_workload
 from hotkernel.serving.runner import Runner
 from hotkernel.serving.summary import describe_serving
@@ -32,12 +33,14 @@ def _finish(result: Result, output: Path | None) -> Result:
     return result
 
 
-def analyze_serving(
+def analyze_serving(  # noqa: PLR0913 -- explicit MCP fields
     workload: str,
     *,
     captures: list[str] | None = None,
     block_sizes: list[int] | None = None,
     by_category: bool = False,
+    max_ttft_ms: float | None = None,
+    max_response_ms: float | None = None,
     save: str | None = None,
 ) -> Result:
     """Estimate prefix reuse or compare saved token-level traces from any backend offline.
@@ -48,12 +51,14 @@ def analyze_serving(
     with protocol, engine, version, gpu, name and repeated runs. Only compare like
     workloads and conditions. Set by_category to include public query category labels
     and per-task latency, token counts, output limits and agreement.
+    Set max_ttft_ms and/or max_response_ms to count on-time requests from raw captures.
     Read diagnosis.action and diagnosis.next_step. Imported traces are observational.
     Never launches an engine or approves deployment.
     """
     try:
         workload_data = read_workload(workload, 2**31 - 1, 1, offline=True, by_category=by_category)
-        result = analyze(workload_data, captures, block_sizes)
+        limits = latency_limits(max_ttft_ms, max_response_ms)
+        result = analyze(workload_data, captures, block_sizes, limits)
         return _finish(result, _target(save))
     except INPUT_ERRORS as exc:
         return {"error": f"Serving analysis failed. {exc}"}
@@ -83,6 +88,8 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     repeats: int = 2,
     max_model_len: int = 4096,
     by_category: bool = False,
+    max_ttft_ms: float | None = None,
+    max_response_ms: float | None = None,
     memory_fraction: float = 0.23,
     sglang_memory_fraction: float | None = None,
     kv_cache_mib: int | None = 1024,
@@ -102,7 +109,8 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     These fractions do not cap total process memory.
     Try scheduling, chunking, fusion and CUDA Graph settings at fixed concurrency.
     Use experiment=control to check repeatability, prefix for off vs reset-per-pass
-    cache, or tune for scheduling and fusion. With vLLM and replay=invariant,
+    cache, scheduler to isolate prefill token budgets, or tune for scheduling
+    and fusion. With vLLM and replay=invariant,
     tune also tests compatible BF16 CUDA projections. Use experiment=kernels
     to isolate projections, scheduling and both together against vLLM first.
     Replay continuous refills slots, fixed waits
@@ -113,12 +121,15 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     Set max_model_len for the tested window including the response budget.
     Require stable reference outputs, identical full responses, min_speedup
     in requests/s on every pass and no P95 regression. Recheck the baseline after a
-    provisional win. Read diagnosis.comparison for failed checks and pass numbers.
+    provisional win. With max_ttft_ms or max_response_ms also require min_speedup
+    in on-time requests/s in every pass. Rank passing trials by that rate.
+    Read diagnosis.comparison for failed checks and pass numbers.
     Use selected only with status=confirmed. Score task accuracy separately.
     Save compact local JSON for report_results. A fresh optional evidence_dir retains
     private token IDs, plans and logs. Nothing is deployed.
     """
     try:
+        limits = latency_limits(max_ttft_ms, max_response_ms)
         search = Search(
             tuple(ENGINES if engines is None else engines),
             concurrency,
@@ -154,7 +165,7 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
             nullcontext(str(folder)) if folder is not None else TemporaryDirectory() as directory,
             process.gpu_lock(),
         ):
-            result = Runner(path, data, search, Path(directory), progress).run()
+            result = Runner(path, data, search, Path(directory), progress, limits=limits).run()
         return _finish(result, output)
     except INPUT_ERRORS as exc:
         return {"error": f"Serving search failed. {exc}"}

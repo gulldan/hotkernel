@@ -246,6 +246,12 @@ def _serving_command(
     )
     for action in (audit, parser):
         action.add_argument(
+            "--max-ttft-ms", type=float, help="First-token latency limit for goodput."
+        )
+        action.add_argument(
+            "--max-response-ms", type=float, help="Full response latency limit for goodput."
+        )
+        action.add_argument(
             "--by-category",
             action="store_true",
             help="Report public task labels, timings and agreement.",
@@ -255,7 +261,7 @@ def _serving_command(
         "--experiment",
         choices=EXPERIMENTS,
         default="tune",
-        help="Test scheduling, controls, prefix reuse or BF16 CUDA projections.",
+        help="Use scheduler to isolate prefill budgets, tune for broader scheduling and fusion.",
     )
     parser.add_argument("--seed", type=int, default=42, help="Engine and Python hash seed.")
     parser.add_argument(
@@ -375,9 +381,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     _output_options(explain, lambda result: result["summary"])
     suggest = command(
-        "suggest", suggest_optimizations, "Choose experiments from a saved GPU profile."
+        "suggest",
+        suggest_optimizations,
+        "Choose experiments from a saved profile or serving result.",
     )
-    suggest.add_argument("result_file", help="Model analysis JSON or Nsight capture.")
+    suggest.add_argument("result_file", help="Model or serving result, or Nsight capture.")
+    suggest.add_argument("--configuration", help="Exact name of a measured serving configuration.")
     suggest.add_argument("--variant", choices=get_args(Variant), default="auto")
     suggest.add_argument("--limit", type=int, default=3)
     _output_options(suggest, lambda result: result["summary"])

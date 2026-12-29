@@ -1,4 +1,5 @@
-function showServing(run) {
+const servingTests = __HOTKERNEL_SERVING__;
+function showServing(run, runIndex) {
   const root = byId("dashboard");
   root.replaceChildren();
   function add(parent, tag, text, style = "") {
@@ -12,6 +13,9 @@ function showServing(run) {
   const facts = run.diagnosis;
   const engines = { vllm: "vLLM", sglang: "SGLang" };
   const baseline = run.trials[0];
+  const complete = run.trials.filter((t) => t.status !== "failed");
+  let focus = complete.find((t) => t.name === facts.reviewed_configuration) ?? baseline;
+  const comparing = complete.length > 1;
   const winner = run.trials.find((t) => t.name === run.selected);
   const number = (v, places = 1) =>
     v >= 10000
@@ -29,6 +33,68 @@ function showServing(run) {
         ? "<0.01%"
         : fmt(fraction * 100, fraction === 0 ? 0 : 2) + "%";
   const budget = run.prefix;
+  const limits = run.latency_limits;
+  const thresholds = [
+    [limits?.ttft_ms, "First token"],
+    [limits?.response_ms, "Full response"],
+  ]
+    .filter(([value]) => value != null)
+    .map(([value, name]) => name + "\u00a0≤\u00a0" + value + "\u00a0ms");
+  function keepUnits(text) {
+    return text
+      .replace(/(\d) (ms|req\/s|tokens)\b/g, "$1\u00a0$2")
+      .replace(/(\d)-token\b/g, "$1\u2011token")
+      .replace(/(\d) (late|missed)\b/g, "$1\u00a0$2");
+  }
+  function experiments(parent) {
+    const toggle = add(parent, "button", "Show tests", "srv-tests");
+    const plan = add(intro, "div", "", "srv-plan");
+    plan.id = "serving-tests";
+    plan.hidden = true;
+    toggle.setAttribute("aria-controls", plan.id);
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.onclick = () => {
+      plan.hidden = !plan.hidden;
+      toggle.setAttribute("aria-expanded", String(!plan.hidden));
+      toggle.textContent = plan.hidden ? "Show tests" : "Hide tests";
+    };
+    const heading = add(plan, "h2", "Recommended tests");
+    const config = comparing ? options("Recommended tests for", heading) : null;
+    if (config) config.onchange = () => inspect(config.selectedIndex);
+    else if (focus) add(heading, "span", focus.name);
+    const list = add(plan, "div");
+    function update() {
+      const index = complete.indexOf(focus);
+      if (config) config.selectedIndex = index;
+      const actions = servingTests[runIndex][index] ?? facts.actions;
+      list.replaceChildren();
+      for (const [i, action] of actions.entries()) {
+        const row = add(list, "details");
+        row.open = i === 0;
+        const title = add(row, "summary");
+        add(title, "strong", action.title);
+        add(title, "span", keepUnits(action.evidence));
+        const body = add(row, "dl");
+        for (const [key, value] of [
+          ["Test", action.change],
+          ["Verify", action.verify],
+        ]) {
+          add(body, "dt", key);
+          add(body, "dd", keepUnits(value));
+        }
+        add(body, "dt", "Sources");
+        const links = add(body, "dd", "", "srv-links");
+        for (const source of action.sources) {
+          const link = add(links, "a", source.label);
+          link.href = source.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+        }
+      }
+    }
+    update();
+    return update;
+  }
   function prefixChart(parent = root) {
     const section = add(parent, "section", "", "srv-prefix");
     const head = add(section, "div", "", "section-head");
@@ -121,6 +187,13 @@ function showServing(run) {
         "empty_outputs",
         null,
         "Responses that started with the end token.",
+      ]);
+    if (limits)
+      options.push([
+        "On time",
+        "on_time",
+        null,
+        thresholds.join(" · ") + ". Each response must meet every limit.",
       ]);
     if (config) options.push(["Exact matches", "matches", null, ""]);
     const select =
@@ -266,6 +339,19 @@ function showServing(run) {
           "Each cache trial clears stored prefixes after warmup and before timing every pass.",
         );
     }
+    if (limits) {
+      const rule =
+        !imported && run.trials.length > 1
+          ? " Both the total and on-time rates must meet the speed target on every pass, with at least one on-time response. Eligible configurations are ranked by on-time rate."
+          : "";
+      add(
+        panel,
+        "p",
+        thresholds.join(" · ") +
+          ". On-time requests/s counts responses meeting every listed limit, divided by measured wall time. Reaching an output cap still counts as a completion." +
+          rule,
+      );
+    }
     if (baseline && !imported && run.trials.length > 1)
       add(
         panel,
@@ -310,51 +396,63 @@ function showServing(run) {
         ? "Select the block size reported by your engine to estimate how much of that overlap it can use."
         : "Skip a prefix cache trial for this workload.",
     );
+    experiments(add(intro, "div", "", "srv-next"));
     lengths(intro);
     prefixChart();
     method();
     return;
   }
-  const complete = run.trials.filter((t) => t.status !== "failed");
-  let focus = complete.find((t) => t.name === facts.comparison?.name) ?? baseline;
-  const comparing = complete.length > 1;
   const multiple = run.trials.length > 1;
   const modes = new Map([
     ["fixed", "Fixed groups"],
     ["invariant", "Batch invariance"],
     ["continuous", "Continuous"],
   ]);
-  title.textContent = facts.headline;
   const narrative = add(intro, "p", "", "srv-narrative");
-  if (comparing && facts.baseline_repeatable) {
-    narrative.append(focus.name + " delivered ");
-    add(narrative, "strong", fmt(focus.speedup, 2) + "×");
-    narrative.append(
-      " the throughput of " +
-        baseline.name +
-        " (" +
-        rate(baseline.metrics.requests_per_second) +
-        ").",
-    );
-    if (
-      imported &&
-      runs.some((other) => other.kind === "serving" && other.replay && other.replay !== run.replay)
-    )
-      narrative.append(" Compare rates only within this replay mode.");
-    if (focus.status === "rejected") narrative.append(" " + focus.reason.replace(/\.?$/, "."));
-    if (focus.status === "confirmed")
-      narrative.append(" All " + count(focus.quality.total) + " outputs matched.");
-  } else {
-    narrative.append(baseline.name + " averaged ");
-    add(narrative, "strong", rate(baseline.metrics.requests_per_second));
-    narrative.append(
-      facts.variation
-        ? ". " + facts.variation
-        : " with 95% of responses completed within " +
-            time(baseline.metrics.p95_ms).replace(" ", "\u00a0") +
-            ".",
-    );
+  function describeFocus() {
+    title.textContent = keepUnits(facts.headline);
+    narrative.replaceChildren();
+    if (imported && focus.name !== facts.reviewed_configuration && facts.baseline_repeatable) {
+      const { matches, total } = focus.quality;
+      title.textContent =
+        rate(focus.metrics.requests_per_second) +
+        (focus === baseline
+          ? " on the baseline"
+          : " with " + ratio(matches, total) + " exact matches");
+    }
+    if (focus !== baseline && facts.baseline_repeatable) {
+      narrative.append(focus.name + " delivered ");
+      add(narrative, "strong", fmt(focus.speedup, 2) + "×");
+      narrative.append(
+        " the throughput of " +
+          baseline.name +
+          " (" +
+          rate(baseline.metrics.requests_per_second) +
+          ").",
+      );
+      if (
+        imported &&
+        runs.some(
+          (other) => other.kind === "serving" && other.replay && other.replay !== run.replay,
+        )
+      )
+        narrative.append(" Compare rates only within this replay mode.");
+      if (focus.status === "rejected") narrative.append(" " + focus.reason.replace(/\.?$/, "."));
+      if (focus.status === "confirmed")
+        narrative.append(" All " + count(focus.quality.total) + " outputs matched.");
+    } else {
+      narrative.append(baseline.name + " averaged ");
+      add(narrative, "strong", rate(baseline.metrics.requests_per_second));
+      narrative.append(
+        facts.variation
+          ? ". " + facts.variation
+          : " with 95% of responses completed within " +
+              time(baseline.metrics.p95_ms).replace(" ", "\u00a0") +
+              ".",
+      );
+    }
   }
+  describeFocus();
   const meta = add(intro, "div", "", "srv-meta");
   const environment = add(meta, "div");
   add(environment, "span", facts.model_label);
@@ -370,15 +468,17 @@ function showServing(run) {
   const note = add(intro, "div", "", "srv-next");
   const next = add(note, "span");
   add(next, "strong", "Next");
-  next.append(facts.next_step);
-  const copy = add(note, "button", "Copy summary", "srv-copy");
+  const step = document.createTextNode(facts.next_step);
+  next.append(step);
+  const updateTests = experiments(note);
+  const copy = add(note, "button", "Copy run summary", "srv-copy");
   copy.setAttribute("aria-live", "polite");
   copy.onclick = async () => {
     try {
       await navigator.clipboard.writeText(run.summary);
       copy.textContent = "Copied";
       setTimeout(() => {
-        copy.textContent = "Copy summary";
+        copy.textContent = "Copy run summary";
       }, 1800);
     } catch {
       const output =
@@ -407,6 +507,7 @@ function showServing(run) {
   const cached = (m) => (m.cached_tokens == null ? null : m.cached_tokens / m.input_tokens);
   const metrics = [
     ["Requests/s", "Throughput", (m) => m.requests_per_second, rate, 0.02],
+    ["On time", "On-time throughput", (m) => m.goodput_rps, rate, 0.02],
     [
       "Tokens/s",
       "Output tokens",
@@ -438,6 +539,11 @@ function showServing(run) {
       ceiling,
     }));
   for (const { label } of metrics) add(controls, "button", label);
+  const deadline = limits ? add(panel, "div", "", "srv-deadline") : null;
+  if (deadline) {
+    for (const label of thresholds) add(deadline, "span", label);
+    deadline.setAttribute("aria-live", "polite");
+  }
   if (multiple) {
     const header = add(panel, "div", "", "srv-grid srv-header");
     for (const label of [
@@ -466,6 +572,12 @@ function showServing(run) {
           ["Metric", ...page.map((_, i) => "Pass " + count(start + i + 1))],
           [
             ["Requests/s", ...page.map((m) => number(m.requests_per_second, 2))],
+            ...(limits
+              ? [
+                  ["On time", ...page.map((m) => ratio(m.on_time, m.total))],
+                  ["On time/s", ...page.map((m) => number(m.goodput_rps, 2))],
+                ]
+              : []),
             ["Tokens/s", ...page.map((m) => number(m.tokens_per_second))],
             ["First token p50", ...page.map((m) => time(m.ttft_p50_ms))],
             ["First token p95", ...page.map((m) => time(m.ttft_p95_ms))],
@@ -617,6 +729,11 @@ function showServing(run) {
     right.setAttribute("aria-label", focus.name + " timing and output checks");
     const m = focus.metrics;
     const q = focus.quality;
+    if (deadline) {
+      const message = deadline.querySelector("strong") ?? add(deadline, "strong");
+      message.textContent =
+        focus.name + " · " + ratio(m.on_time, m.total) + " on time · " + rate(m.goodput_rps);
+    }
     if (Number.isFinite(m.first_share)) {
       const row = add(right, "div", "", "srv-budget");
       add(row, "h3", "Mean request time");
@@ -666,6 +783,8 @@ function showServing(run) {
         m.empty_outputs / m.total,
         true,
       );
+    if (limits)
+      detailLine(stats, "Within limits", ratio(m.on_time, m.total), m.on_time / m.total, false);
     add(stats, "p", "Task accuracy was not measured.", "note");
   }
   let metric;
@@ -686,6 +805,12 @@ function showServing(run) {
     focus = complete[i];
     if (compare) compare.selectedIndex = i;
     taskConfig?.(i);
+    updateTests();
+    if (imported && facts.baseline_repeatable) {
+      describeFocus();
+      const actions = servingTests[runIndex][i];
+      step.textContent = actions ? actions[0].title + "." : facts.next_step;
+    }
     plot();
     review();
   }
@@ -701,7 +826,11 @@ function showServing(run) {
       const actual = read(trial.metrics);
       value.textContent = Number.isFinite(actual) ? format(actual) : "—";
       value.title =
-        index < 2 && actual >= 10000 ? fmt(actual, 2) + (index ? " tok/s" : " req/s") : "";
+        format === rate && actual >= 10000
+          ? fmt(actual, 2) + " req/s"
+          : metric.label === "Tokens/s" && actual >= 10000
+            ? fmt(actual, 2) + " tok/s"
+            : "";
       bar.style.width = maximum && Number.isFinite(actual) ? (100 * actual) / maximum + "%" : "0";
       const percent = base && Number.isFinite(actual) ? (actual / base - 1) * 100 : null;
       change.textContent =

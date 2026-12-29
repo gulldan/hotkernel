@@ -180,6 +180,7 @@ optimize_serving(model="/models/assistant", workload="/data/requests.json",
                  engines=["vllm", "sglang"], concurrency=16, repeats=3,
                  experiment="control", replay="invariant", seed=42,
                  save="results/agent.json")
+suggest_optimizations(result_file="results/agent.json", limit=5)
 report_results(results=["results/agent.json"], output="results/agent.html")
 ```
 
@@ -280,8 +281,19 @@ answers changed. Score task accuracy separately.
 | --- | --- |
 | `control` | Only the tuned reference of each requested engine runs. Start here to check repeatability. |
 | `prefix` | Compare each reference with prefix caching enabled. Skip the cache variant if no prompts share a start. |
+| `scheduler` | Compare prompt token budgets within one engine. Keep graph sizes, fusion, memory settings and weights fixed. |
 | `kernels` | Isolate BF16 projections and prompt scheduling. Requires vLLM first and invariant replay. |
 | `tune` (default) | Test scheduling, CUDA graphs, chunking and fusion. Includes projection trials for invariant vLLM. |
+
+For an isolated scheduler comparison, pass `--experiment scheduler --engines vllm`
+or `--engines sglang`. HotKernel requests a smaller prompt chunk of 512 tokens
+for inputs up to 512 tokens and 1,024 otherwise. [vLLM](https://docs.vllm.ai/en/latest/configuration/optimization/)
+uses chunked prefill throughout this experiment. Compare `max_num_batched_tokens`
+of 4,096 with the smaller budget and, if the longest prompt times the concurrency
+limit exceeds 4,096, with 8,192. [SGLang](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)
+uses its default and the smaller `chunked_prefill_size`, subject to alignment.
+These are HotKernel trial sizes. Measure both time to first token and pauses during
+generation. The two can move in opposite directions.
 
 For an isolated cache comparison, run one engine at a time. The first trial is
 always the reference for all ratios. Cache trials require a successful reset after
@@ -380,13 +392,45 @@ hotkernel --offline analyze-serving /data/requests.json \
   results without moving raw tokens. They do not provide confidentiality.
   Keep reports and traces private.
 
+## How many requests finish on time?
+
+Set either or both latency limits in milliseconds on `analyze_serving` with raw
+captures, or on `optimize_serving`. There are no defaults. For example, to test
+50 ms to first token and 1 second to completion on saved captures, use these commands.
+
+```sh
+hotkernel --offline analyze-serving /data/requests.json \
+  --captures /data/reference.json /data/candidate.json \
+  --max-ttft-ms 50 --max-response-ms 1000 --summary \
+  --save results/limits.json --html results/limits.html
+hotkernel --offline suggest results/limits.json --configuration "CPU reference" --summary
+```
+
+Each response must satisfy **every** supplied limit, including equality. Divide the
+number that qualify by total wall seconds across all passes to get on-time requests/s
+(`goodput_rps`). Divide by all responses to get the on-time fraction. For example,
+80 of 100 responses in 4 seconds gives 20 on-time requests/s and 80% on time.
+A response may miss both limits. A response at its output cap still counts as a
+completion. Check completeness separately. Recompute from individual timings
+when changing limits. Percentiles alone cannot recover this count.
+
+This follows the measurement approach in [NVIDIA AIPerf](https://docs.nvidia.com/aiperf/latest/tutorials/metrics-analysis/benchmark-goodput-with-ai-perf)
+and [GuideLLM](https://vllm-project.github.io/guidellm/latest/reference/guidellm/schemas/benchmark/goodput/).
+HotKernel requires complete captures and scores first-token and full-response
+times only. With `--by-category`, task groups show counts and fractions because
+their requests overlap in time.
+
 ## Read the report
 
-Open the HTML offline. The headline describes the original decision. Choose a
+Open the HTML offline. The headline shows the run decision or the trace under inspection. Choose a
 metric to compare configurations, then select a configuration to inspect its
 passes, time to first token and results by task. Click a pass to pin its values.
 Use the arrow keys to move and Escape to return to the overall measurement.
-Expand a row for timings and engine settings.
+Expand a row for timings and engine settings. Choose **On time** to compare
+rates under the supplied limits. Open **Show tests** to see the evidence,
+proposed experiment, validation and sources for a configuration. Its selector
+also updates the pass and task charts. **Copy run summary** retains the original
+decision. Documentation links open only on request.
 
 | Check | What it counts |
 | --- | --- |
@@ -396,10 +440,29 @@ Expand a row for timings and engine settings.
 
 For example, 120 prompts run eight times produce 960 responses. All 120 prompts
 can be repeatable while only some of the 960 outputs match the baseline.
+For mismatched responses, HotKernel records the count that differ on the first
+token and the median position of the first difference. Positions start at one
+and include the end token. Old summaries without these fields still load.
 Task accuracy requires labeled answers. The time split describes how long a
 client waited. A GPU profile is needed to attribute that time to kernels.
 
 ### MCP decisions
+
+```python
+analyze_serving(workload="/data/requests.json",
+                captures=["/data/reference.json", "/data/candidate.json"],
+                max_ttft_ms=50, max_response_ms=1000, save="results/latency.json")
+suggest_optimizations(result_file="results/latency.json", configuration="CPU reference", limit=5)
+```
+
+Use the exact capture name for `configuration`, or omit it to inspect
+`diagnosis.reviewed_configuration`. Each entry in `actions` includes a measured
+observation, a test, a verification step and source links. Tool hints describe
+possible follow-ups. Reading a report never starts a benchmark. Follow
+[NVIDIA Dynamo](https://docs.nvidia.com/dynamo/kubernetes/operations/performance-tuning)
+by changing one parameter group at a time with fixed traffic and limits.
+For NVIDIA GPUs, use [Nsight Systems before Nsight Compute](https://docs.nvidia.com/nsight-compute/ComputeTriage/)
+to distinguish queueing, CPU gaps, transfers and GPU work before examining a kernel.
 
 `explain_result(result_file=...)` rebuilds the serving summary from validated
 measurements. Read the text for a quick review and `structuredContent` for the
@@ -425,12 +488,16 @@ and `status` before recommending a change. `diagnosis.task_accuracy` stays
 
 ## Decide whether to switch
 
-Recommend `selected` only when `status="confirmed"`. All three conditions must hold.
+Recommend `selected` only when `status="confirmed"`. Every applicable condition must hold.
 
 * Greedy BF16 generation repeats exactly on the baseline. Every candidate response
   matches the baseline token for token, including the end token when present.
 * Each measured pass completes at least 3% more requests per second than the
   corresponding baseline pass (default `min_speedup=1.03`).
+* With latency limits, HotKernel additionally requires at least one on-time response
+  and the same minimum speedup in on-time requests/s on **every** pass. Inspect
+  `below_goodput_passes` and `below_goodput_recheck_passes` for failures. Among
+  qualifying trials the highest pooled on-time rate wins, then raw speedup.
 * The time to complete 95% of requests, pooled across passes, stays the same or falls.
 
 If a candidate passes, HotKernel repeats the baseline after the search to check

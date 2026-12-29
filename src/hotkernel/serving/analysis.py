@@ -10,6 +10,7 @@ from hotkernel.serving.measurement import measure
 from hotkernel.serving.prefix import prefix_budget
 
 if TYPE_CHECKING:
+    from hotkernel.serving.latency import Limits
     from hotkernel.serving.plan import Workload
 
 Result = dict[str, Any]
@@ -85,6 +86,7 @@ def analyze(
     workload: Workload,
     captures: list[str] | None,
     sizes: list[int] | None,
+    limits: Limits | None = None,
 ) -> Result:
     """Compare captures only when they describe the same run conditions."""
     if captures is not None and (not isinstance(captures, list) or len(captures) > _MAX_CAPTURES):
@@ -92,6 +94,9 @@ def analyze(
         raise ValueError(msg)
     if workload.groups and (captures is None or not captures):
         msg = "Supply captures to compare answers by category."
+        raise ValueError(msg)
+    if limits is not None and (captures is None or not captures):
+        msg = "Supply captures with per-request timings to measure latency limits."
         raise ValueError(msg)
     rows: list[Result] = []
     protocol: Result = {}
@@ -117,6 +122,7 @@ def analyze(
             reference,
             repeats=protocol["repeats"],
             concurrency=protocol["concurrency"],
+            limits=limits,
         )
         if reference is None:
             reference = answers
@@ -137,6 +143,7 @@ def analyze(
     blocks = tuple(b for row in rows if (b := row["runtime"].get("block_size")) is not None)
     return {
         **protocol,
+        **({"latency_limits": limits} if limits is not None else {}),
         "kind": "serving",
         "experiment": "analysis",
         "status": "observed",

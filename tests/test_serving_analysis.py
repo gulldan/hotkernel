@@ -15,9 +15,11 @@ from mcp import types
 
 from hotkernel import cli, server
 from hotkernel.explain import explain_result
+from hotkernel.report import report_results
 from hotkernel.runtime import process
 from hotkernel.serving import analyze_serving
 from hotkernel.serving.prefix import overlaps
+from hotkernel.suggestions import suggest_optimizations
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -157,6 +159,8 @@ def test_empty_cache_opportunity(workload: Path) -> None:
     result = analyze_serving(_write(workload, data))
     assert not result["prefix"]["max_shared_tokens"]
     assert "Skip" in result["diagnosis"]["next_step"]
+    assert result["diagnosis"]["actions"][0]["kind"] == "skip_cache"
+    assert "error" in analyze_serving(str(workload), max_ttft_ms=10)
 
 
 def _check_observation(result: Record) -> None:
@@ -200,6 +204,8 @@ def test_portable_cli_trace_comparison(
             str(workload),
             "--captures",
             *inputs,
+            "--max-ttft-ms",
+            "20",
             "--summary",
             "--save",
             str(file),
@@ -219,6 +225,8 @@ def test_portable_cli_trace_comparison(
     first, second = result["trials"]
     assert "private" not in first["runtime"]
     assert first["metrics"]["tokens_per_second"] == 30
+    assert first["metrics"]["on_time"] == 4
+    assert first["metrics"]["goodput_rps"] == 20
     assert first["metrics"]["gap_p99_ms"] == 80
     assert first["metrics"]["cached_tokens"] == 6
     assert first["metrics"]["first_share"] == 0.2
@@ -428,3 +436,137 @@ def test_empty_replies_count_separately_from_output_limits(workload: Path, tmp_p
     assert explain_result(_write(tmp_path / "saved.json", result)) == result
     t["categories"][0]["empty_outputs"] = 0
     assert "error" in explain_result(_write(tmp_path / "edited.json", result))
+
+
+def test_on_time_rate_uses_joint_limits_and_total_wall_time(workload: Path, tmp_path: Path) -> None:
+    inputs = json.loads(workload.read_bytes())
+    for q, label in zip(inputs["queries"], ["code", "chat"], strict=True):
+        q["category"] = label
+    _write(workload, inputs)
+    raw = _capture(workload, "base")
+    raw["runs"][1]["wall"] = 0.2
+    file = _write(tmp_path / "raw.json", raw)
+    result = analyze_serving(
+        str(workload), captures=[file], max_ttft_ms=10, max_response_ms=50, by_category=True
+    )
+    trial = result["trials"][0]
+    facts = result["diagnosis"]
+    assert facts["baseline_latency"] == {
+        "goodput_rps": pytest.approx(2 / 0.3),
+        "on_time": 2,
+        "total": 4,
+        "fraction": 0.5,
+        "ttft_misses": 2,
+        "response_misses": 2,
+        "missed_both": 2,
+    }
+    assert [r["goodput_rps"] for r in trial["rounds"]] == [10, 5]
+    assert [g["on_time"] for g in trial["categories"]] == [2, 0]
+    assert all("goodput_rps" not in g for g in trial["categories"])
+    suggestion = next(a for a in facts["actions"] if a["kind"] == "goodput")
+    assert suggestion["task_delays"] == [
+        {"label": "chat", "late": 2, "total": 2},
+        {"label": "code", "late": 0, "total": 2},
+    ]
+    assert all("next_tool" not in a for a in facts["actions"])
+    assert "6.67 req/s on time" in result["summary"]
+    path = tmp_path / "saved.json"
+    assert explain_result(_write(path, result)) == result
+    for row, key, value in (
+        (trial["metrics"], "goodput_rps", 7.5),
+        (trial["rounds"][0], "on_time", 2),
+        (trial["categories"][1], "ttft_misses", 1),
+        (trial["metrics"], "response_misses", True),
+        (result["latency_limits"], "ttft_ms", 0),
+        (result, "latency_limits", {"response_ms": 50}),
+    ):
+        original = row[key]
+        row[key] = value
+        assert "error" in explain_result(_write(path, result))
+        row[key] = original
+    del result["latency_limits"]
+    assert "error" in report_results([_write(path, result)], str(tmp_path / "invalid.html"))
+
+
+def test_latency_limits_are_optional_and_independent(workload: Path, tmp_path: Path) -> None:
+    raw = _capture(workload, "base")
+    for run in raw["runs"]:
+        run["samples"][0].update(first=30, gaps_ms=[20])
+    paths = [_write(tmp_path / "timings.json", raw)]
+    default = analyze_serving(str(workload), captures=paths)
+    assert "latency_limits" not in default
+    assert "on_time" not in default["trials"][0]["metrics"]
+    for first, full, expected in ((20, None, 2), (None, 50, 2), (20, 50, 0)):
+        result = analyze_serving(
+            str(workload), captures=paths, max_ttft_ms=first, max_response_ms=full
+        )
+        latency = result["diagnosis"]["baseline_latency"]
+        assert latency["on_time"] == expected
+        assert latency["missed_both"] == 0
+        assert explain_result(_write(tmp_path / "saved.json", result)) == result
+
+
+def test_named_serving_advice_via_mcp(workload: Path, tmp_path: Path) -> None:
+    rows = [_capture(workload, name) for name in ("ref", "same", "diff")]
+    for row in rows:
+        row.update(engine="sglang", gpu="NVIDIA RTX")
+    for run in rows[-1]["runs"]:
+        run["samples"][0]["ids"] = [4, 7]
+    files = [_write(tmp_path / (r["name"] + ".json"), r) for r in rows]
+    data = analyze_serving(str(workload), captures=files)
+    data["diagnosis"]["actions"] = [{"sources": [{"url": "javascript:broken"}]}]
+    path = _write(tmp_path / "report.json", data)
+    request = {"result_file": path, "configuration": "diff", "limit": 5}
+    response = anyio.run(
+        server._mcp_server(offline=True).call_tool, "suggest_optimizations", request
+    )
+    assert isinstance(response, types.CallToolResult)
+    assert not response.is_error
+    result = response.structured_content
+    assert result is not None
+    assert result["status"] == "observed"
+    assert result["selected"] is None
+    assert result["configuration"] == "diff"
+    actions = result["actions"]
+    assert actions[0]["kind"] == "agreement"
+    assert "2/4 responses differ" in actions[0]["evidence"]
+    assert result["next_step"] == actions[0]["change"]
+    assert actions[0]["divergence"] == {"at_first_token": 2, "median_position": 1}
+    assert all(ref["url"].startswith("https://") for a in actions for ref in a["sources"])
+    by_kind = {a["kind"]: a for a in actions}
+    assert by_kind["decode"]["next_tool"] == "inspect_nsight"
+    assert by_kind["scheduler"]["experiment"] == "scheduler"
+    assert by_kind["scheduler"]["engines"] == ["sglang"]
+    assert "private" not in json.dumps(result)
+    html = tmp_path / "report.html"
+    assert "report" in report_results([path], str(html))
+    rendered = html.read_text(encoding="utf-8")
+    assert "javascript:broken" not in rendered
+    plans = json.loads(rendered.split("const servingTests = ", 1)[1].split(";\n", 1)[0])
+    assert plans[0][2] == actions
+    assert suggest_optimizations(path, variant="candidate")["configuration"] == "same"
+    assert suggest_optimizations(path, variant="baseline")["configuration"] == "ref"
+    assert "error" in suggest_optimizations(path, variant="compile")
+    assert "error" in suggest_optimizations(path, configuration="unknown")
+    assert "error" in suggest_optimizations(path, configuration="same", variant="candidate")
+
+
+def test_first_difference_includes_stop_token_and_only_changed_replies(
+    workload: Path, tmp_path: Path
+) -> None:
+    control, test = (_capture(workload, label) for label in ("a", "b"))
+    test["runs"][0]["samples"][0]["ids"] = [1, 5]
+    test["runs"][1]["samples"][1]["ids"] = [6, 3]
+    paths = [_write(tmp_path / (r["name"] + ".json"), r) for r in (control, test)]
+    data = analyze_serving(str(workload), captures=paths)
+    assert "divergence" not in data["trials"][0]["quality"]
+    assert data["diagnosis"]["comparison"]["divergence"] == {
+        "at_first_token": 1,
+        "median_position": 1.5,
+    }
+    path = tmp_path / "saved.json"
+    assert explain_result(_write(path, data)) == data
+    counts = data["trials"][1]["quality"]["divergence"]
+    for first, pos in ((3, 1), (0, 1.5), (1, 1), (2, 2), (0, 10)):
+        counts.update(at_first_token=first, median_position=pos)
+        assert "error" in explain_result(_write(path, data))

@@ -8,7 +8,8 @@ import statistics
 from typing import Any
 
 from hotkernel.results import nonnegative
-from hotkernel.serving.measurement import valid_projections, verdict
+from hotkernel.serving.latency import validate_limits
+from hotkernel.serving.measurement import best_confirmed, valid_projections, verdict
 from hotkernel.serving.plan import EXPERIMENTS
 
 Record = dict[str, Any]
@@ -84,6 +85,25 @@ def _metrics(metrics: Record, total: int) -> bool:
     )
 
 
+def _divergence(quality: Record, data: Record) -> bool:
+    if "divergence" not in quality:
+        return True
+    changed = quality["total"] - quality["matches"]
+    first = quality["divergence"]["at_first_token"]
+    position = quality["divergence"]["median_position"]
+    limit = data["context"]["max_requested"] - data["context"]["input_min"]
+    if not (changed > 0 and _count(first) and first <= changed and nonnegative(position)):
+        return False
+    if 2 * first > changed:
+        return bool(position == 1)
+    if 2 * first == changed:
+        return bool(1 < position <= (limit + 1) / 2 and float(2 * position).is_integer())
+    minimum = 2
+    return bool(
+        minimum <= position <= limit and float(position * (1 if changed % 2 else 2)).is_integer()
+    )
+
+
 def _stable(quality: Record, data: Record) -> bool:
     if "output_sha256" in quality:
         hashes = quality["output_sha256"]
@@ -129,6 +149,8 @@ def _measurements(trial: Record, data: Record) -> bool:
         and quality["matches"] <= quality["total"] == total
         and quality["repeatable"] <= quality["prompts"] == requests
         and _stable(quality, data)
+        and _divergence(quality, data)
+        and validate_limits(trial, data)
         and _token_totals(trial, data)
         and ("prefix" not in data or _cache_totals(trial, data))
     )
@@ -302,14 +324,13 @@ def _valid(data: Record) -> bool:
         return bool(
             data["status"] == "observed"
             and data["selected"] is None
-            and (trials == [] or _set_valid(data, observed=True))
+            and (("latency_limits" not in data and trials == []) or _set_valid(data, observed=True))
         )
     if not _set_valid(data, observed=False):
         return False
-    passed = [row for row in trials if row["status"] == "confirmed"]
-    if not passed:
+    best = best_confirmed(trials)
+    if best is None:
         return bool(data["status"] == "keep_baseline" and data.get("selected") is None)
-    best = max(passed, key=lambda row: row["speedup"])
     return bool(data["status"] == "confirmed" and data["selected"] == best["name"])
 
 
