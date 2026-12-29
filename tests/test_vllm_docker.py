@@ -143,6 +143,11 @@ def test_only_projection_trials_mount_the_fixed_worker_module(
     request.write_text(json.dumps(plan), encoding="utf-8")
     packed = source.with_name("hotkernel_packing.py")
     assert f"type=bind,src={packed},dst=/opt/hotkernel/hotkernel_packing.py,readonly" in launch()
+    assert not any("hotkernel_lookahead" in entry for entry in launch())
+    plan["settings"]["speculative_config"] = {"method": "suffix"}
+    request.write_text(json.dumps(plan), encoding="utf-8")
+    helper = source.with_name("hotkernel_lookahead.py")
+    assert f"type=bind,src={helper},dst=/opt/hotkernel/hotkernel_lookahead.py,readonly" in launch()
 
     plan["settings"] = {"worker_cls": "hotkernel_dense.Unknown"}
     request.write_text(json.dumps(plan), encoding="utf-8")

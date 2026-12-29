@@ -84,6 +84,33 @@ def test_nsight_invokes_only_the_isolated_worker(
     assert args[-5:] == [sys.executable, *argv, "--under-nsys"]
 
 
+def test_lookahead_counts_only_proposals_made_in_timed_passes() -> None:
+    workload = {"warm": [{"id": "w"}], "queries": [{"id": s} for s in "abc"]}
+    plan = {
+        "concurrency": 2,
+        "repeats": 2,
+        "timeout_s": 1,
+        "settings": {"additional_config": {"hotkernel_lookahead": True}},
+    }
+
+    class Runtime:
+        proposals = 0
+
+        async def collective_rpc(self, method: str) -> tuple[int]:
+            assert method == "lookahead_proposals"
+            return (self.proposals,)
+
+    runtime = Runtime()
+
+    async def query(item: Record, _rid: str) -> Record:
+        runtime.proposals += 10 if item["id"] == "w" else 1
+        return {"id": item["id"]}
+
+    runs = asyncio.run(serving._replay(plan, workload, query, runtime))
+    assert [r["lookahead_proposals"] for r in runs] == [3, 3]
+    assert runtime.proposals == 56
+
+
 def test_replay_refills_open_slots_and_reverses_order() -> None:
     workload = {"warm": [{"id": "w"}], "queries": [{"id": s} for s in "abc"]}
     plan = {"concurrency": 2, "repeats": 2, "timeout_s": 1}

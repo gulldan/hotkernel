@@ -4,6 +4,7 @@ from collections import Counter
 from functools import cache
 from importlib import import_module
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 import torch
 import triton
@@ -15,6 +16,9 @@ from vllm.model_executor.determinism.batch_invariant import linear_batch_invaria
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.v1.worker.gpu_worker import Worker
+
+if TYPE_CHECKING:
+    from .hotkernel_lookahead import Lookahead
 
 _MATRIX_DIMS = 2
 _ROW_TILE = 16
@@ -150,12 +154,12 @@ def _packed_tile(n: int, sms: int, rows: int = _ROW_TILE) -> tuple[int, int, int
 
 
 @cache
-def _packing_module() -> ModuleType:
+def _worker_module(name: str) -> ModuleType:
     """Support both package imports and the isolated vLLM worker directory."""
     return (
-        import_module(".hotkernel_packing", __package__)
+        import_module("." + name, __package__)
         if __package__ not in (None, "")
-        else import_module("hotkernel_packing")
+        else import_module(name)
     )
 
 
@@ -176,7 +180,7 @@ def _packed(
     _, warps, stages = _packed_tile(
         n, torch.cuda.get_device_properties(x.device).multi_processor_count, rows
     )
-    result = _packing_module().project(
+    result = _worker_module("hotkernel_packing").project(
         x, mantissas, codes, exceptions, base, warps=warps, stages=stages
     )
     _packed_launched.add((n, x.shape[1]))
@@ -251,7 +255,7 @@ def _try_packing(layer: torch.nn.Module, sms: int, *, verify_drafts: bool) -> in
         sizes += (_ROW_TILE + 1, _PREFILL_ROWS, _PREFILL_ROWS + 1, _VERIFY_ROWS)
     if sizes[-1] * max(weight.shape) >= _INDEX_LIMIT:
         return 0
-    module = _packing_module()
+    module = _worker_module("hotkernel_packing")
     packed = module.pack(weight, columns)
     if packed is None:
         return 0
@@ -341,11 +345,34 @@ class DenseWorker(Worker):
             msg = "No eligible projections for the dense CUDA kernel."
             raise RuntimeError(msg)
         self._packing: dict[str, int] = {}
+        self._lookahead: Lookahead | None = None
         extra = getattr(self.vllm_config, "additional_config", None)
         if isinstance(extra, dict) and extra.get("hotkernel_pack_bf16") is True:
             spec = getattr(self.vllm_config, "speculative_config", None)
             self._verify_drafts = self._can_verify_drafts(spec)
             self._prepare_packing(device.multi_processor_count)
+            if self._verify_drafts:
+                self._prepare_lookahead(enabled=extra.get("hotkernel_lookahead") is True)
+
+    def _prepare_lookahead(self, *, enabled: bool) -> None:
+        try:
+            module = _worker_module("hotkernel_lookahead")
+            supported = module.supported(self.model_runner)
+        except (ImportError, AttributeError, TypeError):
+            if enabled:
+                raise
+            return
+        if supported:
+            self._packing["lookahead_supported"] = 1
+        if enabled:
+            self._lookahead = module.install(self.model_runner)
+
+    def lookahead_proposals(self) -> int:
+        """Read the cumulative proposal count outside a timed pass."""
+        if self._lookahead is None:
+            msg = "Lookahead was not installed on this worker."
+            raise RuntimeError(msg)
+        return int(self._lookahead.proposals())
 
     def _prepare_packing(self, sms: int) -> None:
         free, total = torch.cuda.mem_get_info(self.device)

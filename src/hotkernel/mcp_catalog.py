@@ -81,7 +81,8 @@ _GPU_TRIAL = _object(
                 "method": {"const": "suffix"},
                 "max_tokens": {"enum": [1, 2]},
                 "request_local": {"const": True},
-            }
+            },
+            {"lookahead_proposals": {"type": "integer", "minimum": 1}},
         ),
     },
 )

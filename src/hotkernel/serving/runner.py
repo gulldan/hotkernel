@@ -23,6 +23,7 @@ from hotkernel.serving.architecture import (
     nvfp4_trials,
     packing_evidence,
     refine_budget,
+    refine_lookahead,
     refine_packing,
     refine_ranking,
     refine_suffix,
@@ -279,6 +280,8 @@ class Runner:
             return {"error": str(exc)}
         if packing is not None:
             stats["packing"] = packing
+        if count := raw.get("runtime", {}).get("projections", {}).get("lookahead_proposals"):
+            stats["lookahead_proposals"] = count
         return stats
 
     def _recheck(self, config: Trial, trials: list[Result]) -> None:
@@ -371,6 +374,8 @@ class Runner:
         if self.search.experiment in DECODE_EXPERIMENTS:
             for probe in refine_suffix(trials, self.search.concurrency):
                 test(probe)
+            if extra := refine_lookahead(trials):
+                test(extra)
 
     def run(self) -> Result:
         """Evaluate a finite set of engine controls and shape-aware alternatives."""

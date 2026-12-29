@@ -112,6 +112,9 @@ def command(worker: Path, request: Path, output: Path) -> list[str]:
         if plan["settings"].get("additional_config", {}).get("hotkernel_pack_bf16"):
             packing = module.with_name("hotkernel_packing.py").resolve(strict=True)
             plugin.extend(_mount(packing, "/opt/hotkernel/hotkernel_packing.py"))
+            if plan["settings"].get("speculative_config", {}).get("method") == "suffix":
+                lookahead = module.with_name("hotkernel_lookahead.py").resolve(strict=True)
+                plugin.extend(_mount(lookahead, "/opt/hotkernel/hotkernel_lookahead.py"))
     args = [
         "run",
         "--rm",

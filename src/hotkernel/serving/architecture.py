@@ -31,6 +31,7 @@ _SUFFIX_DEPTHS = (1, 2)
 _QUEUE_TIE_RATIO = 1.01
 _DECODE_SHARE = 0.5
 _PACKING = "hotkernel_pack_bf16"
+_LOOKAHEAD = "hotkernel_lookahead"
 _PACKED_TILE_BYTES = 16 * 100  # At least 16 output columns, each with 64 BF16 weights.
 
 
@@ -407,8 +408,44 @@ def refine_suffix(trials: list[Record], concurrency: int) -> list[Trial]:
     return probes
 
 
+def refine_lookahead(trials: list[Record]) -> Trial | None:
+    """Keep a passing suffix decoder fixed and fill only its unused proposal slots."""
+    best = best_confirmed(trials)
+    if best is None:
+        return None
+    settings = best["settings"]
+    spec = settings.get("speculative_config", {})
+    if spec.get("method") != "suffix" or settings.get("additional_config") != {_PACKING: True}:
+        return None
+    runtime = best["runtime"]
+    if not _packed_decoder(settings, runtime) or not _supports_lookahead(runtime):
+        return None
+    candidate = settings | {"additional_config": {_PACKING: True, _LOOKAHEAD: True}}
+    if any(t["settings"] == candidate for t in trials):
+        return None
+    return Trial("vllm", f"{best['name']} · lookahead", candidate)
+
+
+def _supports_lookahead(runtime: Record) -> bool:
+    flag = runtime.get("projections", {}).get("lookahead_supported")
+    return type(flag) is int and flag == 1
+
+
 def _check_packed_draft(settings: Record, runtime: Record) -> None:
     packed = settings.get("additional_config", {}).get(_PACKING)
+    lookahead = settings.get("additional_config", {}).get(_LOOKAHEAD)
+    stats = runtime.get("projections", {})
+    proposals = stats.get("lookahead_proposals")
+    if (lookahead is not None or "lookahead_proposals" in stats) and (
+        lookahead is not True
+        or not packed
+        or "speculative_config" not in settings
+        or not _supports_lookahead(runtime)
+        or type(proposals) is not int
+        or proposals <= 0
+    ):
+        msg = "Missing or inconsistent lookahead proposals during measured passes."
+        raise ValueError(msg)
     if not packed or "speculative_config" not in settings:
         return
     draft = runtime.get("speculative_config")
@@ -487,10 +524,20 @@ def _describe(row: Record, device: Record) -> Record:
                 "max_tokens": draft["num_speculative_tokens"],
                 "request_local": True,
             }
+            if count := runtime["projections"].get("lookahead_proposals"):
+                item["draft"]["lookahead_proposals"] = count
     repeat = row.get("verification")
     if repeat is not None and "error" not in repeat and repeat.get("packing") != packing:
         msg = "Packed BF16 coverage changed after restart."
         raise ValueError(msg)
+    if repeat is not None and "error" not in repeat:
+        count = repeat.get("lookahead_proposals")
+        enabled = settings.get("additional_config", {}).get(_LOOKAHEAD)
+        if (enabled and (type(count) is not int or count <= 0)) or (
+            not enabled and count is not None
+        ):
+            msg = "Lookahead execution changed after restart."
+            raise ValueError(msg)
     item.update(qk_rope_fusion=runtime["qk_rope_fusion"], phases=phase_metrics(row["metrics"]))
     return item
 

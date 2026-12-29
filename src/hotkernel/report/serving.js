@@ -30,6 +30,12 @@ function showServing(run, runIndex) {
     if (trial === baseline && path && run.replay === "invariant") return "Invariant vLLM";
     const precision = shortlistPrecision(trial, path);
     if (trial.settings.additional_config?.hotkernel_pack_bf16) {
+      if (trial.settings.additional_config.hotkernel_lookahead)
+        return (
+          "Suffix " +
+          count(trial.settings.speculative_config.num_speculative_tokens) +
+          " + lookahead"
+        );
       if (path?.draft) return "Packed · suffix " + count(path.draft.max_tokens);
       const requested = trial.settings.speculative_config;
       if (trial.status === "failed" && requested?.method === "suffix")
@@ -762,6 +768,8 @@ function showServing(run, runIndex) {
             spec.method === "suffix" ? "Suffix draft" : "N-gram draft",
             limit + " from this request",
           );
+          if (path.draft?.lookahead_proposals)
+            choice("Lookahead", count(path.draft.lookahead_proposals) + " proposals");
         }
         if (path.qk_rope_fusion !== null)
           choice("QK + RoPE switch", path.qk_rope_fusion ? "On" : "Off");

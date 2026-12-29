@@ -400,6 +400,27 @@ def _execution(trials: list[Result], selected: str | None) -> list[str]:
     return lines
 
 
+def _packed_summary(row: Result) -> list[str]:
+    lines = []
+    projections = row["runtime"].get("projections", {})
+    if layers := projections.get("packed_layers"):
+        lines.append(
+            f"Packed BF16 · {layers} layers · "
+            f"{projections['packed_bytes'] / 2**20:.1f} MiB additional GPU memory"
+        )
+        if draft := row["runtime"].get("speculative_config"):
+            depth = draft["num_speculative_tokens"]
+            cap = "1 token" if depth == 1 else f"{depth} tokens"
+            lines.append(f"Suffix draft · up to {cap} from this request's history")
+            if count := projections.get("lookahead_proposals"):
+                again = row["verification"]["lookahead_proposals"]
+                lines.append(
+                    f"Lookahead · {count:,} proposals · {again:,} after restart · "
+                    "acceptance requires target verification"
+                )
+    return lines
+
+
 def _adaptive(result: Result, facts: Result) -> list[str]:
     arch = result.get("architecture")
     if not arch:
@@ -443,16 +464,7 @@ def _adaptive(result: Result, facts: Result) -> list[str]:
                 )
             if warning := shortlist_warning(row):
                 lines.append(warning)
-            projections = row["runtime"].get("projections", {})
-            if layers := projections.get("packed_layers"):
-                lines.append(
-                    f"Packed BF16 · {layers} layers · "
-                    f"{projections['packed_bytes'] / 2**20:.1f} MiB additional GPU memory"
-                )
-                if draft := row["runtime"].get("speculative_config"):
-                    depth = draft["num_speculative_tokens"]
-                    cap = "1 token" if depth == 1 else f"{depth} tokens"
-                    lines.append(f"Suffix draft · up to {cap} from this request's history")
+            lines.extend(_packed_summary(row))
     return lines
 
 

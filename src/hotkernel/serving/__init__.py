@@ -124,6 +124,8 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     On SM120/121, decode can refine a winning decode worker with NVFP4 ranking.
     Use full_vocab to test both queues, reversible packing and request-local
     drafts while scoring the entire vocabulary in BF16 on every step.
+    Both decode modes can fill empty suffix slots with previously discarded
+    predictions from the same request. The target verifies each guess before use.
     Adaptive and decode can retest the fastest verified projection with reversible
     BF16 packing. Read architecture.trials[].packing.extra_bytes for the additional
     weight buffers. Large batches retain the original weights and execution path.

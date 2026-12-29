@@ -239,12 +239,21 @@ def _prefix(plan: Record) -> bool:
     )
 
 
+async def _proposals(runtime: Any) -> int:  # noqa: ANN401
+    (count,) = await runtime.collective_rpc("lookahead_proposals")
+    if type(count) is not int or count < 0:
+        msg = "Invalid lookahead proposal counter."
+        raise ValueError(msg)
+    return count
+
+
 async def _replay(
     plan: Record, data: Record, query: Query, runtime: object | None = None
 ) -> list[Record]:
     warm, queries = data["warm"], data["queries"]
     concurrency = plan["concurrency"]
     serial = itertools.count()
+    lookahead = plan.get("settings", {}).get("additional_config", {}).get("hotkernel_lookahead")
 
     async def one(q: Record) -> Record:
         async with asyncio.timeout(plan["timeout_s"]):
@@ -257,8 +266,14 @@ async def _replay(
         await asyncio.gather(*(one(warm[i % len(warm)]) for i in range(concurrency)))
         if _prefix(plan):
             await _clear(runtime, plan["engine"], plan["timeout_s"])
+        before = await _proposals(runtime) if lookahead else 0
         with _profile_range() if plan.get("nsight") else nullcontext():
             run = await _timed_pass(plan, requests, one)
+        if lookahead:
+            run["lookahead_proposals"] = await _proposals(runtime) - before
+            if run["lookahead_proposals"] < 0:
+                msg = "Lookahead counter reset during the measured pass."
+                raise ValueError(msg)
         if index is not None:
             run["batch"] = index
         runs.append(run)
@@ -367,6 +382,8 @@ async def _measure(
             msg = "No active projections in this worker."
             raise RuntimeError(msg)
         metadata["projections"] = stats
+        if plan["settings"].get("additional_config", {}).get("hotkernel_lookahead"):
+            stats["lookahead_proposals"] = sum(r["lookahead_proposals"] for r in runs)
     if plan.get("adaptive"):
         import torch  # noqa: PLC0415
 

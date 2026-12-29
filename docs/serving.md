@@ -398,6 +398,26 @@ This is the proposal limit. Accepted token counts can vary. A combined
 trial must pass the same exact-output, throughput, latency and restart
 checks against the original BF16 control.
 
+### Reuse unused predictions
+
+When the fastest confirmed trial uses a packed suffix decoder, HotKernel
+can test one more change. A rejected draft leaves predictions for later
+positions in the same request. If the next suffix lookup finds no match,
+the lookahead trial can use those predictions as guesses. vLLM verifies
+them against the committed tokens. Rejected attention or recurrent state
+is never reused.
+
+This trial requires a compatible single-GPU vLLM runner, greedy decoding,
+one or two draft slots and no shared history, prefix cache or adaptive
+verification. The worker checks the loaded engine before offering it.
+An unsupported engine keeps the ordinary suffix trial.
+
+`architecture.trials[].draft.lookahead_proposals` counts filled slots
+inside measured passes, excluding warmup. It does not count acceptances.
+The worker must record proposals again on restart. Any changed output
+disqualifies the trial. Recheck the result on a separate workload before
+using the configuration.
+
 ## Compare FP8 and NVFP4
 
 ```python

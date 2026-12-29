@@ -438,7 +438,7 @@ def _capture(trial: Trial, *, corrupt: bool) -> Record:
             counts.update(head_shapes=1, shortlist=32)
         if worker == NVFP4_WORKER:
             counts.update(nvfp4_shapes=1)
-        if trial.settings.get("additional_config") == _PACKING["additional_config"]:
+        if trial.settings.get("additional_config", {}).get("hotkernel_pack_bf16"):
             counts.update(_PACKED_COUNTS)
         runtime["projections"] = counts
     wall = {HEAD_WORKER: 0.2, PREFILL_WORKER: 0.4, DECODE_WORKER: 0.3, DENSE_WORKER: 0.5}.get(
@@ -743,6 +743,65 @@ def _verify_packed_suffix_metadata(data: Record) -> None:
     paths[-1]["draft"]["max_tokens"] = 2
     two["runtime"]["speculative_config"]["suffix_decoding_max_cached_requests"] = 1
     two["settings"]["speculative_config"]["suffix_decoding_max_cached_requests"] = 1
+    with pytest.raises(ValueError, match="inconsistent"):
+        validate_serving(data)
+
+
+@pytest.mark.parametrize("experiment", ["decode", "full_vocab"])
+@pytest.mark.parametrize("failure", ["none", "unused", "drift", "restart"])
+def test_lookahead_must_run_and_preserve_all_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, experiment: str, failure: str
+) -> None:
+    runner = Runner(tmp_path, _WORK, replace(_SEARCH, experiment=experiment), tmp_path)
+    attempts = 0
+
+    def capture(trial: Trial, index: int) -> Record:
+        nonlocal attempts
+        assert index >= 0
+        settings = trial.settings
+        config = settings.get("additional_config", {})
+        lookahead = config.get("hotkernel_lookahead", False)
+        row = _capture(trial, corrupt=False)
+        runtime = row["runtime"]
+        runtime["cache_enabled"] = False
+        for key in ("scheduling_policy", "speculative_config"):
+            if key in settings:
+                runtime[key] = settings[key]
+        run = row["runs"][0]
+        sample = run["samples"][0]
+        sample["ids"] = [9, 10, 11, 7]
+        if settings.get("worker_cls") == DECODE_WORKER:
+            run["wall"] = 0.18
+        if config:
+            depth = settings.get("speculative_config", {}).get("num_speculative_tokens", 0)
+            run["wall"] = (0.15, 0.14, 0.13)[depth]
+            if depth:
+                runtime["projections"]["lookahead_supported"] = 1
+        if lookahead:
+            attempts += 1
+            run["wall"] = 0.11
+            runtime["projections"]["lookahead_proposals"] = 0 if failure == "unused" else attempts
+            if failure == "drift" or (failure == "restart" and attempts > 1):
+                sample["ids"] = [9, 12, 11, 7]
+        check_device(settings, runtime, _DEVICE)
+        return row
+
+    monkeypatch.setattr(runner, "capture", capture)
+    data = describe_serving(runner.run())
+    validate_serving(data)
+    Draft202012Validator(output_schema(CATALOG["optimize_serving"])).validate(data)
+    original, probe = data["trials"][-2:]
+    assert probe["settings"]["additional_config"]["hotkernel_lookahead"] is True
+    assert original["settings"]["additional_config"] == {"hotkernel_pack_bf16": True}
+    if failure != "none":
+        assert data["selected"] == original["name"]
+        assert probe["status"] == ("failed" if failure == "unused" else "rejected")
+        return
+    assert data["selected"] == probe["name"]
+    assert data["architecture"]["trials"][-1]["draft"]["lookahead_proposals"] == 1
+    assert "Lookahead" in data["summary"]
+    assert probe["verification"]["lookahead_proposals"] == 2
+    del probe["verification"]["lookahead_proposals"]
     with pytest.raises(ValueError, match="inconsistent"):
         validate_serving(data)
 
