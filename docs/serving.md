@@ -312,6 +312,14 @@ SM 89 and later the search compares native vLLM prompt projections with
 HotKernel CUDA projections, using the same greedy FP8 shortlist. Native
 prefill keeps matrices over 16 rows on the engine's BF16 kernel.
 
+With `require_faster_ttft=True`, the budget probe can start from a faster
+queue for the first token. The two confirmed trials must differ only in
+queue policy. In every paired pass and overall, first-token p95 must drop,
+the throughput ratio (leader to alternative) must stay within the smaller
+of 1.01 and `min_speedup`, and on-time throughput must hold if specified.
+This changes only which budget to test. The winner still has to pass the
+same checks after a restart.
+
 On SM 80 through 88, the projection trial scores the full vocabulary in BF16.
 On newer GPUs, HotKernel tests that path if every FP8 trial fails to run or
 changes at least one output. It keeps the priority queue and token budget.

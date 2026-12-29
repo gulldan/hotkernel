@@ -114,6 +114,45 @@ def test_isolate_fusion_and_refine_prompt_budget(
     )
 
 
+def test_budget_probe_breaks_queue_ties_only_with_consistent_ttft_evidence() -> None:
+    _, native, priority, *_ = decode_trials(_CONTROL, _WORK, _baseline())
+
+    def row(trial: Trial, rps: float, ttft: float) -> Record:
+        measures = {"first_share": 0.1, "requests_per_second": rps, "ttft_p95_ms": ttft}
+        return {
+            "engine": trial.engine,
+            "name": trial.name,
+            "settings": trial.settings,
+            "status": "confirmed",
+            "speedup": rps / 10,
+            "metrics": measures,
+            "rounds": [measures.copy(), measures.copy()],
+        }
+
+    leader = row(native, 20, 60)
+    peer = row(priority, 19.9, 40)
+    original = refine_budget([leader, peer])
+    assert original is not None
+    assert "scheduling_policy" not in original.settings
+    probe = refine_budget([leader, peer], ttft_margin=1.03)
+    assert probe is not None
+    assert probe.settings["scheduling_policy"] == "priority"
+    assert refine_budget([leader, peer], ttft_margin=1.001) == original
+    for changes in (
+        {"status": "rejected"},
+        {"settings": priority.settings | {"worker_cls": HEAD_WORKER}},
+        {"rounds": []},
+        {"rounds": peer["rounds"][:1]},
+        {"metrics": peer["metrics"] | {"ttft_p95_ms": 60}},
+        {"rounds": [peer["metrics"], peer["metrics"] | {"ttft_p95_ms": 61}]},
+        {"rounds": [peer["metrics"], peer["metrics"] | {"requests_per_second": 19.7}]},
+    ):
+        assert refine_budget([leader, peer | changes], ttft_margin=1.5) == original
+    leader["rounds"][0]["goodput_rps"] = 16
+    peer["rounds"][0]["goodput_rps"] = 15
+    assert refine_budget([leader, peer], ttft_margin=1.03) == original
+
+
 def test_drafts_are_request_local_and_only_used_for_generation() -> None:
     base = _baseline()
     trials = decode_trials(_CONTROL, _WORK, base)

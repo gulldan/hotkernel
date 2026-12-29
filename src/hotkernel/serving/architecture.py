@@ -28,6 +28,7 @@ _SHARED = 96 * 1024
 _SHORT_ROWS = 16
 _MAX_DRAFT_ROWS = 64
 _SUFFIX_DEPTHS = (1, 2)
+_QUEUE_TIE_RATIO = 1.01
 _DECODE_SHARE = 0.5
 _PACKING = "hotkernel_pack_bf16"
 _PACKED_TILE_BYTES = 16 * 100  # At least 16 output columns, each with 64 BF16 weights.
@@ -257,11 +258,37 @@ def _resize(settings: Record, phase: str) -> Record:
     }
 
 
-def refine_budget(trials: list[Record]) -> Trial | None:
-    """Retest the fastest eligible path with one change to prompt admission."""
+def _faster_queue(leader: Record, peer: Record, margin: float) -> bool:
+    """Compare only the scheduler, on both the pooled sample and every paired pass."""
+    if peer["status"] != "confirmed" or peer["engine"] != leader["engine"]:
+        return False
+    before, after = leader["settings"], peer["settings"]
+    if before.get("scheduling_policy") == after.get("scheduling_policy"):
+        return False
+    if before | {"scheduling_policy": None} != after | {"scheduling_policy": None}:
+        return False
+    runs, other = leader["rounds"], peer["rounds"]
+    if not runs or len(runs) != len(other):
+        return False
+    return all(
+        b["ttft_p95_ms"] < a["ttft_p95_ms"]
+        and b["requests_per_second"] * margin >= a["requests_per_second"]
+        and b.get("goodput_rps", 0) >= a.get("goodput_rps", 0)
+        for a, b in zip([leader["metrics"], *runs], [peer["metrics"], *other], strict=True)
+    )
+
+
+def refine_budget(trials: list[Record], *, ttft_margin: float | None = None) -> Trial | None:
+    """Break near-ties for this probe only. Final ranking still uses measured throughput."""
     best = best_confirmed(trials)
     if best is None:
         return None
+    if ttft_margin is not None:
+        margin = min(ttft_margin, _QUEUE_TIE_RATIO)
+        for peer in trials:
+            if _faster_queue(best, peer, margin):
+                best = peer
+                break
     candidate = _resize(best["settings"], _priority(best["metrics"]))
     budget = candidate["max_num_batched_tokens"]
     if any(t["settings"] == candidate for t in trials):

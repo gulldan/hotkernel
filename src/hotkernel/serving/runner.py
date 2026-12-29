@@ -7,6 +7,7 @@ import os
 import re
 from collections import deque
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -356,8 +357,10 @@ class Runner:
                 self.progress(f"Testing {probe.name}")
             trials.append(self.trial(probe, len(trials), trials[0]))
 
+        margin = self.search.min_speedup if self.search.require_faster_ttft else None
+        budget = partial(refine_budget, ttft_margin=margin)
         refinements = (
-            (fallback_decode, refine_budget, refine_ranking, refine_packing)
+            (fallback_decode, budget, refine_ranking, refine_packing)
             if self.search.experiment == "decode"
             else (refine_budget, refine_packing)
         )
