@@ -470,6 +470,32 @@ If your version lacks `--marketplace`, run `claude plugin marketplace add gullda
 
 On a shared GPU, point `HOTKERNEL_LOCK` at a common lock file for all participating processes. An SSH command can carry stdio to a remote server. For unattended Claude Code runs, review [the runner](../scripts/run_agent_loop.sh) first. It resets the example agent candidate unless you pass `--keep-candidate`.
 
+### MCP protocol
+
+Start `.venv/bin/hotkernel` over stdio. Choose the smallest tool set for the task.
+
+| Flag | Tools | Access |
+| --- | ---: | --- |
+| `--reports-only` | 5 | Inspect existing results with `explain_result`, `inspect_nsight`, `suggest_optimizations`, `top_kernels` and `memory_transfers` |
+| `--offline` | 27 | Add local workloads, profiling, verification and file writes |
+| No flag | 28 | Also allow `compare_hub` to download and run pinned kernels |
+
+In reports-only mode, native captures can invoke the local Nsight exporter in a temporary directory. Restrict filesystem access through the OS. The server can read paths available to its user. Workload code controls its own network access.
+
+The Python SDK handles [MCP 2026-07-28](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2026-07-28/server/tools.mdx) discovery and earlier `initialize` handshakes. Use `tools/list` for schemas and side effects. Read `hotkernel://tools/<name>` via `resources/read` for full instructions. Use `completion/complete` for the `kind` argument of the `bottleneck` prompt.
+
+| Response | Agent action |
+| --- | --- |
+| JSON-RPC error `-32602` | Check the method parameters, visible tool names, prompt arguments or resource URI. |
+| `isError: true` | Read `structuredContent.error`. Correct the arguments or resolve the execution failure before retrying. |
+| Successful call | Read `structuredContent` for evidence. Only recommend a search winner with `status=confirmed` or a verified improvement with `verdict=faster`. |
+
+Text contains a readable summary. Clients predating structured results (2024-11-05 and 2025-03-26) receive serialized JSON in text. Use the advertised argument types. Unknown keys are rejected before execution.
+
+For CPU, serving and retrieval searches, include `_meta.progressToken` to receive `notifications/progress`. Cancel with `notifications/cancelled` using the original request ID. HotKernel interrupts a waiting GPU lock or a running workload process group. In-process analysis can finish after cancellation. Files already written remain on disk.
+
+Run `uv run --extra dev pytest -q tests/test_mcp_protocol.py` without a GPU. For validation against the [published schemas](https://github.com/modelcontextprotocol/modelcontextprotocol/tree/main/schema), set `HOTKERNEL_MCP_SCHEMAS` to the checked-out `schema` directory containing `2025-11-25/schema.json` and `2026-07-28/schema.json`.
+
 ## How the benchmark handles accuracy and timing
 
 - The baseline and [shared contract](../src/hotkernel/targets/templates/contract.py) fix shapes, types, seed, reference, tolerances, input rotation and the timer. `verify` checks the contract in every timed run.

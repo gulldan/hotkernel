@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable  # noqa: TC003 -- MCP resolves progress annotations
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from hotkernel.results import INPUT_ERRORS, read_json
 from hotkernel.runtime import process
@@ -15,9 +16,6 @@ from hotkernel.serving.latency import latency_limits
 from hotkernel.serving.plan import ENGINES, Search, read_workload
 from hotkernel.serving.runner import Runner
 from hotkernel.serving.summary import describe_serving
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 Result = dict[str, Any]
 

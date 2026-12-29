@@ -52,6 +52,6 @@ codex mcp add --env HOTKERNEL_PYTHON="$HOTKERNEL_PYTHON" hotkernel -- \
 
 Use `inspect_nsight` for a trace, `optimize_model` for model variants, `optimize_serving` for engine settings or `optimize_retrieval` for a labeled question set. Save the result and pass its path to `report_results`. Check the measured scope and validation gates before applying a change.
 
-Run trusted workloads only. Offline mode disables Hub tools. Workload code and the MCP client control their own network access.
+Use [`--reports-only`](docs/reference.md#mcp-protocol) for existing profiles without workload execution or report writes. `--offline` disables Hub tools. Only run trusted workloads, which retain their own network access.
 
 [Other MCP clients](docs/reference.md#connect-codex-claude-code-or-another-mcp-client) · [Timing and accuracy](docs/reference.md#how-the-benchmark-handles-accuracy-and-timing) · [Development](docs/reference.md#development-checks) · [Credits](docs/reference.md#benchmark-provenance)

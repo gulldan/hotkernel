@@ -28,7 +28,7 @@ from hotkernel.report import check_output, render_report, report_results
 from hotkernel.retrieval import optimize_retrieval
 from hotkernel.runtime.process import DEFAULT_TIMEOUT
 from hotkernel.serving import analyze_serving, optimize_serving
-from hotkernel.serving.plan import EXPERIMENTS
+from hotkernel.serving.plan import ENGINES, EXPERIMENTS, REPLAY_MODES
 from hotkernel.suggestions import Variant, suggest_optimizations
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
@@ -287,14 +287,14 @@ def _engine_options(parser: argparse.ArgumentParser, workload: str) -> None:
     parser.add_argument("workload", help=workload)
     parser.add_argument(
         "--replay",
-        choices=("continuous", "fixed", "invariant"),
+        choices=REPLAY_MODES,
         default="continuous",
         help="Refill slots, wait for fixed waves or request batch-invariant kernels.",
     )
     parser.add_argument(
         "--engines",
         nargs="+",
-        choices=("vllm", "sglang"),
+        choices=ENGINES,
         help="Engines to test, baseline first (default: vllm sglang).",
     )
     parser.add_argument("--concurrency", type=int, default=16, help="Maximum active requests.")
@@ -343,6 +343,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("-V", "--version", action="version", version=f"hotkernel {__version__}")
     parser.add_argument(
         "--offline", action="store_true", help="Disable Hub integration in the CLI or MCP server."
+    )
+    parser.add_argument(
+        "--reports-only", action="store_true", help="Serve only MCP queries on existing results."
     )
     commands = parser.add_subparsers(metavar="command")
     commands.add_parser(
@@ -436,13 +439,18 @@ def _run(tool: Callable[..., dict[str, Any]], options: dict[str, Any]) -> dict[s
 
 def main() -> None:
     """Start the MCP server over stdio or dispatch a HotKernel CLI subcommand."""
-    options = vars(_parser().parse_args())
-    if options.pop("offline"):
+    parser = _parser()
+    options = vars(parser.parse_args())
+    reports_only = options.pop("reports_only")
+    if reports_only and "tool" in options:
+        parser.error("--reports-only starts the MCP server. Omit the CLI command.")
+    if options.pop("offline") or reports_only:
         os.environ["HOTKERNEL_OFFLINE"] = "1"
     tool = options.pop("tool", None)
     summary = options.pop("summary", False)
     if tool is None:
-        server.mcp.run()
+        service = server.reports_server() if reports_only else server.mcp
+        service.run()
         return
     visual = options.pop("visual", False)
     tty = sys.stdout.isatty()

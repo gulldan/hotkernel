@@ -62,6 +62,14 @@ _NCU_NOTE = (
 )
 
 
+PROFILE_OPTIONS = {
+    "tool": ("nsys", "ncu"),
+    "ncu_cache_control": ("all", "none"),
+    "ncu_clock_control": ("none", "base", "boost"),
+    "nsys_cuda_graph_trace": ("node", "graph"),
+}
+
+
 def profile(  # noqa: PLR0913 -- one keyword per profiler option the agent may set
     cmd: list[str],
     *,
@@ -112,12 +120,13 @@ def profile(  # noqa: PLR0913 -- one keyword per profiler option the agent may s
     cold-cache view; 'none' leaves them as the previous pass did, a warm-L2 view. Compare
     times with verify().
     """
-    for name, value, allowed in (
-        ("tool", tool, ("nsys", "ncu")),
-        ("ncu_cache_control", ncu_cache_control, ("all", "none")),
-        ("ncu_clock_control", ncu_clock_control, ("none", "base", "boost")),
-        ("nsys_cuda_graph_trace", nsys_cuda_graph_trace, ("node", "graph")),
+    for name, value in (
+        ("tool", tool),
+        ("ncu_cache_control", ncu_cache_control),
+        ("ncu_clock_control", ncu_clock_control),
+        ("nsys_cuda_graph_trace", nsys_cuda_graph_trace),
     ):
+        allowed = PROFILE_OPTIONS[name]
         if value not in allowed:
             return {"error": f"{name} must be {' or '.join(map(repr, allowed))}, got {value!r}"}
     # out_dir is relative to cwd (the directory the command runs in); report paths come back

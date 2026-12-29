@@ -39,7 +39,7 @@ View = Literal[
     "pipeline",
 ]
 Order = Literal["time", "dram", "traffic", "sm"]
-_MAX_PAGE = 100
+MAX_PAGE = 100
 _MS = 1000
 _ORDER_METRIC = {"dram": "dram_throughput_pct", "traffic": "dram_bytes", "sm": "sm_throughput_pct"}
 
@@ -458,12 +458,7 @@ def _profile_page(
 
 
 def _validate_query(view: str, kernel: str, order_by: str, offset: int, limit: int) -> None:
-    if (
-        type(limit) is not int
-        or type(offset) is not int
-        or not 0 < limit <= _MAX_PAGE
-        or offset < 0
-    ):
+    if type(limit) is not int or type(offset) is not int or not 0 < limit <= MAX_PAGE or offset < 0:
         msg = "Require limit in 1..100 and a nonnegative offset."
         raise ValueError(msg)
     if view not in get_args(View) or order_by not in get_args(Order):

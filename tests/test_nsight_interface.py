@@ -105,12 +105,13 @@ async def _call(client: ClientSession, name: str, **args: object) -> dict[str, A
     assert "error" not in data, data
     text = result.content[0]
     assert isinstance(text, types.TextContent)
-    if name in ("inspect_nsight", "explain_result"):
-        assert text.text.strip()
-        assert not text.text.startswith("{")
-        assert text.text == data["summary"]
+    assert text.text.strip()
+    assert not text.text.startswith("{")
+    if name == "report_results":
+        assert data["report"] in text.text
+        assert str(data["workloads"]) in text.text
     else:
-        assert json.loads(text.text) == data
+        assert text.text == data["summary"]
     return data
 
 

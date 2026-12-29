@@ -16,13 +16,24 @@ from hotkernel.serving.prefix import overlaps
 
 ENGINES = ("vllm", "sglang")
 EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler", "nsight")
+SGLANG_BACKENDS = (
+    "auto",
+    "flashinfer",
+    "fa3",
+    "fa4",
+    "triton",
+    "intel_xpu",
+    "ascend",
+    "aiter",
+)
+REPLAY_MODES = ("continuous", "fixed", "invariant")
 DENSE_WORKER = "hotkernel_dense.DenseWorker"
-_MAX_CONCURRENCY = 64
-_MIN_REPEATS = 2
-_MAX_REPEATS = 10
+MAX_CONCURRENCY = 64
+MIN_REPEATS = 2
+MAX_REPEATS = 10
+MIN_CONTEXT = 32
+TOKEN_MAX = 2**31 - 1
 _SHORT_CHUNK = 512
-_MIN_CONTEXT = 32
-_TOKEN_MAX = 2**31 - 1
 _MAX_SIZES = 16
 _MAX_GROUPS = 32
 _MAX_LABEL = 64
@@ -62,7 +73,7 @@ class Workload:
 
 
 def _token(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _TOKEN_MAX
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= TOKEN_MAX
 
 
 def _rows(
@@ -218,32 +229,23 @@ class Search:
         if any(
             type(x) is not int for x in (self.concurrency, self.repeats, self.timeout, self.context)
         ) or not (
-            1 <= self.concurrency <= _MAX_CONCURRENCY
-            and _MIN_REPEATS <= self.repeats <= _MAX_REPEATS
+            1 <= self.concurrency <= MAX_CONCURRENCY
+            and MIN_REPEATS <= self.repeats <= MAX_REPEATS
             and self.timeout > 0
-            and self.context >= _MIN_CONTEXT
+            and self.context >= MIN_CONTEXT
         ):
             msg = "Use concurrency 1-64, repeats 2-10, max_model_len >=32 and timeout >0."
             raise ValueError(msg)
         if self.sglang_memory_fraction is not None and not 0 < self.sglang_memory_fraction < 1:
             msg = "Use sglang_memory_fraction in (0, 1) or omit it to share memory_fraction."
             raise ValueError(msg)
-        if self.sglang_backend not in (
-            "auto",
-            "flashinfer",
-            "fa3",
-            "fa4",
-            "triton",
-            "intel_xpu",
-            "ascend",
-            "aiter",
-        ):
+        if self.sglang_backend not in SGLANG_BACKENDS:
             msg = "Use auto or a supported SGLang attention backend."
             raise ValueError(msg)
         if self.experiment not in EXPERIMENTS:
             msg = "Choose tune, control, prefix, scheduler, kernels or nsight for experiment."
             raise ValueError(msg)
-        if self.replay not in ("continuous", "fixed", "invariant") or not _token(self.seed):
+        if self.replay not in REPLAY_MODES or not _token(self.seed):
             msg = "Choose continuous, fixed or invariant replay and a nonnegative 31-bit seed."
             raise ValueError(msg)
         if self.experiment == "kernels" and (

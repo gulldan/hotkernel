@@ -6,10 +6,11 @@ import json
 import math
 import statistics
 import time
+from collections.abc import Callable  # noqa: TC003 -- MCP resolves progress annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from hotkernel.cpu.audit import audit_cpu, collect_stages
 from hotkernel.cpu.host import cpu_info
@@ -18,9 +19,6 @@ from hotkernel.cpu.space import Space
 from hotkernel.cpu.summary import summarize_search
 from hotkernel.cpu.verify import _MARGIN, verify_cpu
 from hotkernel.report import write_report
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 Result = dict[str, Any]
 _REPEATS = 3

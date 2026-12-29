@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import sqlite3
+from collections.abc import Callable  # noqa: TC003 -- MCP resolves progress annotations
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -22,8 +23,6 @@ from hotkernel.serving import _target
 from hotkernel.serving.plan import ENGINES, Search
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from hotkernel.retrieval.context import Question
 
 
