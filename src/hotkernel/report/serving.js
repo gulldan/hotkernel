@@ -31,6 +31,9 @@ function showServing(run, runIndex) {
     const precision = shortlistPrecision(trial, path);
     if (trial.settings.additional_config?.hotkernel_pack_bf16) {
       if (path?.draft) return "Packed · suffix " + count(path.draft.max_tokens);
+      const requested = trial.settings.speculative_config;
+      if (trial.status === "failed" && requested?.method === "suffix")
+        return "Packed · suffix " + count(requested.num_speculative_tokens);
       return precision ? "Packed BF16 · " + precision : "Packed BF16";
     }
     if (run.experiment === "decode" || run.experiment === "nvfp4") {
@@ -742,7 +745,8 @@ function showServing(run, runIndex) {
         }
         choice("Step budget", count(path.prefill_budget) + "\u00a0tokens");
         if (trial.settings.scheduling_policy === "priority") choice("Queue", "Short prompts first");
-        if (path.projection === "decode_only") choice("Prompt processing", "Native vLLM");
+        if (path.projection === "decode_only")
+          choice("Native projections", path.draft ? "Above 64 rows" : "Above 16 rows");
         if (path.packing) {
           choice(
             "Packed BF16",
