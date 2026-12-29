@@ -83,6 +83,16 @@
 .srv-breakdown {
   padding: 8px 0;
 }
+.srv-choices {
+  margin: 10px 0 14px;
+}
+.srv-choices > div {
+  padding: 5px 0;
+}
+.srv-choices dd {
+  font-family: inherit;
+  text-wrap: pretty;
+}
 .srv-breakdown .tableArea,
 .srv-flags {
   margin-top: 0;

@@ -30,7 +30,7 @@ function showServing(run, runIndex) {
     if (trial === baseline && path && run.replay === "invariant") return "Invariant vLLM";
     const precision = shortlistPrecision(trial, path);
     if (trial.settings.additional_config?.hotkernel_pack_bf16)
-      return precision ? "Packed BF16 · " + precision + " head" : "Packed BF16";
+      return precision ? "Packed BF16 · " + precision : "Packed BF16";
     if (run.experiment === "decode" || run.experiment === "nvfp4") {
       const spec = trial.settings.speculative_config;
       if (spec) {
@@ -732,20 +732,25 @@ function showServing(run, runIndex) {
       );
       const path = paths.get(trial.name);
       if (path) {
-        const fusion = path.qk_rope_fusion;
-        const labels = [count(path.prefill_budget) + "\u00a0tokens per step"];
-        if (trial.settings.scheduling_policy === "priority") labels.push("Short prompts first");
-        if (path.projection === "decode_only") labels.push("Native prompt processing");
+        const choices = add(info, "dl", "", "srv-choices");
+        function choice(label, value) {
+          const pair = add(choices, "div");
+          add(pair, "dt", label);
+          add(pair, "dd", value);
+        }
+        choice("Step budget", count(path.prefill_budget) + "\u00a0tokens");
+        if (trial.settings.scheduling_policy === "priority") choice("Queue", "Short prompts first");
+        if (path.projection === "decode_only") choice("Prompt processing", "Native vLLM");
         if (path.packing) {
-          labels.push(
-            `Packed BF16 in ${count(path.packing.layers)} layers · ${fmt(path.packing.extra_bytes / 2 ** 20, 1)}\u00a0MiB extra`,
+          choice(
+            "Packed BF16",
+            `${count(path.packing.layers)}\u00a0layers · ${fmt(path.packing.extra_bytes / 2 ** 20, 1)}\u00a0MiB extra`,
           );
         }
         const spec = trial.settings.speculative_config;
-        if (spec)
-          labels.push(`Up to ${spec.num_speculative_tokens} draft tokens from this request`);
-        if (fusion !== null) labels.push("QK + RoPE switch " + (fusion ? "on" : "off"));
-        add(info, "p", labels.join(" · "));
+        if (spec) choice("Draft", `Up to ${spec.num_speculative_tokens} tokens from this request`);
+        if (path.qk_rope_fusion !== null)
+          choice("QK + RoPE switch", path.qk_rope_fusion ? "On" : "Off");
         const size = trial.runtime?.projections?.shortlist;
         if (size)
           add(
