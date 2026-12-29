@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from hotkernel.profiling.capture import exported_profile, source_counters
+from hotkernel.profiling.geometry import valid_geometry
 from hotkernel.profiling.labels import nsight_label
 from hotkernel.profiling.reports import top_kernels
 from hotkernel.profiling.timeline import read_timeline
@@ -120,6 +121,9 @@ def _validate(row: Result, tool: str) -> None:
     if tool == "nsys":
         if not all(nonnegative(row.get(k)) for k in ("calls", "time_pct", "total_ns")):
             msg = "Missing kernel time, share or count in Systems summary."
+            raise ValueError(msg)
+        if not valid_geometry(row):
+            msg = "Invalid kernel launch geometry in Systems summary."
             raise ValueError(msg)
     else:
         metrics = row.get("metrics", {})

@@ -8,6 +8,7 @@ from typing import Any
 from hotkernel.device import arch
 from hotkernel.profiling.experiment import Experiment
 from hotkernel.profiling.patterns import kernel_category
+from hotkernel.profiling.reports import small_grid_candidate
 
 Row = dict[str, Any]
 Metrics = dict[str, float]
@@ -239,6 +240,12 @@ def _measure(name: str, problem: str, request: str) -> Experiment:
 
 
 def _followup(name: str, m: Metrics) -> Experiment:
+    if 0 < m.get("waves_per_sm", 0) < 1 and not {"grid_blocks", "sm_count"} <= m.keys():
+        return _measure(
+            name,
+            "a partial wave can still occupy every SM",
+            "Collect launch__grid_size and launch__sm_count to check blocks per SM.",
+        )
     if "dram_throughput_pct" not in m:
         return _measure(
             name,
@@ -283,21 +290,23 @@ def compute_advice(row: Row) -> Experiment:
             "no positive replay duration",
             "Collect gpu__time_duration.sum before ranking launches by time.",
         )
-    waves = metrics.get("waves_per_sm", 0)
-    if 0 < waves < 1:
+    if access := _access(name, metrics):
+        return access
+    if small_grid_candidate(metrics):
+        blocks, sms = metrics["grid_blocks"], metrics["sm_count"]
         return Experiment(
             "grid",
             "Test more independent blocks",
-            f"{name} launched {waves:g} waves per SM.",
-            "Try a smaller output tile or batch independent inputs to expose more blocks.",
+            f"{name} launched {blocks:g} blocks for {sms:g} SMs.",
+            "Try smaller independent output tiles. Splitting a reduction adds a merge "
+            "and can change rounding.",
             "kernels",
-            "Compare waves per SM and time per input at equal total work. Check the output.",
+            "Check identical outputs and time the full step at fixed work including any merge.",
+            measurements={"grid_blocks": blocks, "sm_count": sms},
         )
     category = kernel_category(row["name"])
     if category == "matmul" and "gemv" in row["name"].lower():
         category = "gemv"
-    if access := _access(name, metrics):
-        return access
     plan = _matrix_plan(name, row.get("cc"), metrics) if category == "matmul" else None
     if not plan and (throughput := _throughput(name, category, metrics)):
         return throughput

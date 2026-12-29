@@ -167,6 +167,19 @@ or call `inspect_nsight(result_file="run.sqlite", view="timeline", device=0,
 start_us=100, end_us=600)`. The tool also accepts `kernel`, `order_by`, `offset`,
 `limit` and `baseline_file`. Use `report_results` with the original files for a local chart.
 
+**Check launch sizes.** In `view="kernels"`, Systems exports with unambiguous GPU
+metadata expose `geometry` per symbol. `hottest` groups the grid and block dimensions
+with the most summed time. `small_grid_ns` counts the time in launches with fewer
+blocks than multiprocessors. `hottest_small_grid` identifies their costliest layout
+when it differs from `hottest`. Compare `measured_ns` to `total_ns` to check coverage.
+Times include overlap between streams and are clipped to the selected window.
+Partitioned green contexts and incomplete layouts are excluded. The field is omitted
+above 4,096 distinct symbol and layout combinations.
+
+For costly small grids, first try [smaller independent output tiles](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html).
+Measure the extra memory traffic and check identical outputs. Splitting the reduction
+dimension can change rounding. Grid size alone cannot establish occupancy or speedup.
+
 **To collect a fresh trace**, run the MCP tool
 `profile(cmd=["python", "examples/profile_swiglu.py"], tool="nsys", capture_range=True)`
 on a GPU host with `nsys` and `HOTKERNEL_PYTHON` set up. The [example](../examples/profile_swiglu.py)
@@ -285,6 +298,15 @@ recorded launch of that kernel and includes samples outside the ten displayed in
 in the denominator. Shares describe samples, not elapsed time. MCP accepts
 `inspect_nsight(result_file="profile.json", view="instructions", kernel="gemm")`
 and `report_results(results=["run.ncu-rep"], output="native.html", include_source=True)`.
+
+**Check the grid before splitting work.** A [wave](https://docs.nvidia.com/nsight-compute/ProfilingGuide/)
+includes all blocks that can run concurrently. With 128 streaming multiprocessors (SMs)
+and 12 resident blocks per SM, 512 blocks fill 0.33 waves and can still reach every SM.
+Compare `grid_blocks` with `sm_count` in the same launch. If blocks are fewer than SMs,
+check for saturated compute or memory first. Test smaller independent output tiles at
+fixed work. Splitting a reduction, such as the K dimension in matrix multiplication,
+requires combining partial results and can change rounding. Check identical outputs
+and time the full step including the merge without profiling.
 
 ## Compare Linux CPU programs
 

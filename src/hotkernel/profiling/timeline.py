@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from typing_extensions import override
 
+from hotkernel.profiling import geometry
 from hotkernel.profiling.host import Activity, Gaps
 from hotkernel.profiling.labels import short_kernel_name
 from hotkernel.profiling.patterns import Coverage, Patterns
@@ -31,6 +32,7 @@ _TABLES = {
     "CUPTI_ACTIVITY_KIND_MEMCPY": "copy",
     "CUPTI_ACTIVITY_KIND_MEMSET": "memset",
 }
+_NAMES = ("demangledName", "name", "mangledName", "shortName")
 _OPTIONAL = (
     "streamId",
     "copyKind",
@@ -42,10 +44,7 @@ _OPTIONAL = (
     "graphNodeId",
     "srcKind",
     "dstKind",
-    "demangledName",
-    "name",
-    "mangledName",
-    "shortName",
+    *_NAMES,
 )
 
 
@@ -63,9 +62,10 @@ def _kernel_device(db: sqlite3.Connection, tables: set[str]) -> int:
     return int(devices.pop())
 
 
-def _activities(db: sqlite3.Connection, tables: set[str], device: int) -> str:
+def _activities(db: sqlite3.Connection, tables: set[str], device: int, *, layouts: bool) -> str:
     """Use the canonical kernel table or its alternate, never both for the same device."""
     parts = []
+    projection = _OPTIONAL + geometry.FIELDS if layouts else _OPTIONAL
     have_kernel = False
     for table, kind in _TABLES.items():
         if table not in tables or (kind == "kernel" and have_kernel):
@@ -74,7 +74,7 @@ def _activities(db: sqlite3.Connection, tables: set[str], device: int) -> str:
         if not {"start", "end", "deviceId"} <= columns:
             msg = f"{table} requires start, end and deviceId"
             raise ValueError(msg)
-        fields = ", ".join(col if col in columns else f"NULL AS {col}" for col in _OPTIONAL)
+        fields = ", ".join(col if col in columns else f"NULL AS {col}" for col in projection)
         query = (
             f"SELECT start, end, '{kind}' AS kind, {fields} FROM {table} "  # noqa: S608
             "WHERE deviceId = :device AND typeof(start) = 'integer' AND typeof(end) = 'integer' "
@@ -249,6 +249,16 @@ class _Window:
     end: int
     limit: int
     offset: int
+    launches: geometry.Launches | None
+
+    def _kernel(
+        self, details: list[Any], lookup: Callable[[int], str | None], duration: int
+    ) -> str:
+        if self.launches is None:
+            return _kernel_name(details, lookup)
+        name = _kernel_name(details[: len(_NAMES)], lookup)
+        self.launches.add(name, details[len(_NAMES) :], duration)
+        return name
 
     def collect(
         self,
@@ -280,7 +290,7 @@ class _Window:
             node,
             src_kind,
             dst_kind,
-            *ids,
+            *details,
         ) in cursor:
             if not all(isinstance(v, int | None) for v in (stream, op, pid, context)):
                 msg = "Expected integer streamId, copyKind, globalPid and contextId when present"
@@ -292,7 +302,7 @@ class _Window:
                 totals["kernel_or_copy"].add(start, end)
             if kind == "kernel":
                 graph_nodes += int(bool(graph or node))
-                name = _kernel_name(ids, lookup)
+                name = self._kernel(details, lookup, end - start)
                 durations[name][end - start] += 1
                 coverage[name].add(start, end)
                 for direction in transfers.directions.values():
@@ -414,7 +424,9 @@ def read_timeline(  # noqa: PLR0913, PLR0917
             }
             if device is None:
                 device = _kernel_device(db, tables)
-            activity = _activities(db, tables, device)
+            sms = geometry.multiprocessors(db, device) if "TARGET_INFO_GPU" in tables else None
+            launches = geometry.Launches(sms) if sms is not None else None
+            activity = _activities(db, tables, device, layouts=launches is not None)
             origin, last = db.execute(
                 f"SELECT min(start), max(end) FROM ({activity})",  # noqa: S608 -- fixed projections
                 {"device": device},
@@ -442,8 +454,10 @@ def read_timeline(  # noqa: PLR0913, PLR0917
                 "copyKind, bytes, globalPid, contextId",
                 {"device": device, "start": origin + start, "end": origin + end},
             )
-            window = _Window(device, origin, start, end, limit, offset)
+            window = _Window(device, origin, start, end, limit, offset, launches)
             result = window.collect(rows, _name_lookup(db, tables), transfers)
+            if launches:
+                launches.attach(result["kernels"])
     except (OSError, RuntimeError, sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
         return {"error": str(exc), "source": sqlite_file}
     result["memory_transfers"]["sqlite_file"] = str(path)

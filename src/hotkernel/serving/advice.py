@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from itertools import islice
+from math import prod
 from typing import TYPE_CHECKING, Any
 
 from hotkernel.profiling.labels import short_kernel_name
-from hotkernel.profiling.opportunities import kernel_experiment
+from hotkernel.profiling.opportunities import has_outlier, kernel_experiment
 from hotkernel.profiling.patterns import kernel_category
 from hotkernel.profiling.pipeline import fusion_experiment
 from hotkernel.serving.latency import limits_label, missed_both
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 
 Row = dict[str, Any]
 _MAX_ACTIONS = 5
+_MIN_GRID_SHARE = 0.1
 _HALF = 0.5
 _DYNAMO = (
     "NVIDIA Dynamo",
@@ -353,15 +355,57 @@ def _tested(data: Row, source: Row, kind: str) -> Row:
     return {}
 
 
-def _cuda(data: Row, source: Row) -> Iterator[Row]:
+def small_grid_target(profile: Row) -> tuple[Row, str] | None:
+    """Rank repeated small grids by their share of all kernel time, including unmeasured grids."""
+    candidates = (
+        k
+        for k in profile["kernels"]
+        if (g := k.get("geometry"))
+        and g["small_grid_calls"] > 1
+        and kernel_category(k["name"]) != "communication"
+        and not has_outlier(k)
+    )
+    kernel = max(candidates, key=lambda k: k["geometry"]["small_grid_ns"], default=None)
+    if kernel is None:
+        return None
+    geometry = kernel["geometry"]
+    share = geometry["small_grid_ns"] / profile["total_gpu_time_ns"]
+    if share < _MIN_GRID_SHARE:
+        return None
+    target = geometry.get("hottest_small_grid", geometry["hottest"])
+    return kernel, (
+        f"{kernel['symbol']} · {geometry['small_grid_calls']:,}/{geometry['measured_calls']:,} "
+        f"measured launches had fewer blocks than the GPU's {geometry['sm_count']} SMs "
+        f"({share:.1%} of summed kernel time). "
+        f"Start with {prod(target['grid'])} blocks of {prod(target['block'])} threads "
+        f"({target['total_ns'] / 1e6:.2f} ms summed)."
+    )
+
+
+def _kernel_check(data: Row, source: Row) -> Row:
     profile = source["nsight"]
+    if target := small_grid_target(profile):
+        kernel, evidence = target
+        return {
+            **_action(
+                "cuda_kernels",
+                "Test smaller output tiles",
+                f"{source['name']} · {evidence}",
+                "Split independent output tiles across more blocks. Preserve reduction order.",
+                "Measure occupancy in Nsight Compute. Rerun unprofiled and compare every token, "
+                "throughput and p95.",
+                _NSIGHT,
+            ),
+            "profiled_configuration": source["name"],
+            "kernel": kernel,
+        }
     top = profile["kernels"][0]
     label = short_kernel_name(top["name"])
     evidence = (
         f"{source['name']} · {label} · {top['calls']:,} calls · "
         f"{top['total_ns'] / 1e6:.2f} ms · {top['time_pct']:.1f}% of summed kernel time."
     )
-    yield {
+    return {
         **_action(
             "cuda_kernels",
             "Inspect the costliest CUDA kernels",
@@ -374,6 +418,11 @@ def _cuda(data: Row, source: Row) -> Iterator[Row]:
         "kernel": top,
         **_tested(data, source, kernel_category(top["name"])),
     }
+
+
+def _cuda(data: Row, source: Row) -> Iterator[Row]:
+    profile = source["nsight"]
+    yield _kernel_check(data, source)
     if chains := profile["fusion_candidates"]:
         seq = next((c for c in chains if c["kind"] == "norm_rope"), chains[0])
         proposal = fusion_experiment(seq, truncated=profile["sequence_limit_reached"])

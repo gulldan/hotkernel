@@ -6,6 +6,7 @@ import math
 import re
 from typing import TYPE_CHECKING, Any
 
+from hotkernel.profiling.geometry import valid_geometry
 from hotkernel.profiling.labels import short_kernel_name
 from hotkernel.profiling.patterns import fusion_kind
 from hotkernel.profiling.timeline import read_timeline
@@ -22,6 +23,14 @@ _MAX_CHAIN_LENGTH = 4
 _KERNEL_FIELDS = ("name", "calls", "total_ns", "time_pct", "avg_ns", "med_ns", "max_ns")
 _CHAIN_FIELDS = ("kind", "stream", "kernels", "repeats", "total_us", "epilogue_us", "lane")
 _FUSED_QK = re.compile(r"(?<![a-z])fused_?qk_?(?:rms)?norm_?rope", re.IGNORECASE)
+
+
+def _kernel(row: Row) -> Row:
+    kernel = {k: row[k] for k in _KERNEL_FIELDS}
+    kernel["symbol"] = short_kernel_name(row["name"])
+    if "geometry" in row:
+        kernel["geometry"] = row["geometry"]
+    return kernel
 
 
 def read_profile(path: Path, output_digest: str) -> Row:
@@ -47,10 +56,7 @@ def read_profile(path: Path, output_digest: str) -> Row:
         "short_calls": patterns["short_kernels"]["calls"],
         "launches": sum(k["calls"] for k in kernels),
         "total_gpu_time_ns": trace["total_gpu_time_ns"],
-        "kernels": [
-            {k: row[k] for k in _KERNEL_FIELDS} | {"symbol": short_kernel_name(row["name"])}
-            for row in kernels[:_MAX_KERNELS]
-        ],
+        "kernels": [_kernel(row) for row in kernels[:_MAX_KERNELS]],
         "sequence_limit_reached": patterns["sequence_limit_reached"],
         "fusion_candidates": [
             {k: row[k] for k in _CHAIN_FIELDS if k in row}
@@ -127,10 +133,11 @@ def valid_profile(row: Row) -> bool:
             and 0 < k["med_ns"] <= k["max_ns"] <= k["total_ns"]
             and math.isclose(k["avg_ns"], k["total_ns"] / k["calls"])
             and k["time_pct"] == round(100 * k["total_ns"] / total, 3)
+            and valid_geometry(k)
         ):
             return False
         previous = k["total_ns"]
-    return True
+    return len({k["geometry"]["sm_count"] for k in kernels if "geometry" in k}) <= 1
 
 
 def trace_source(data: Row, trial: Row) -> Row:

@@ -109,6 +109,73 @@ def _worker(cmd: list[str], *, env: Row, timeout: int) -> Row:
     return {"returncode": 0, "stdout": "private log", "stderr": ""}
 
 
+def _grid_worker(cmd: list[str], *, env: Row, timeout: int) -> Row:
+    result = _worker(cmd, env=env, timeout=timeout)
+    path = Path(cmd[-1]).with_suffix(".nsight") / "trace.sqlite"
+    if path.exists():
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                CREATE TABLE TARGET_INFO_GPU (id, smCount);
+                INSERT INTO TARGET_INFO_GPU VALUES (3, 48);
+                ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD COLUMN gridX INTEGER;
+                ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD COLUMN gridY INTEGER DEFAULT 2;
+                ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD COLUMN gridZ INTEGER DEFAULT 1;
+                ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD COLUMN blockX INTEGER DEFAULT 128;
+                ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD COLUMN blockY INTEGER DEFAULT 1;
+                ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD COLUMN blockZ INTEGER DEFAULT 1;
+                UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET gridX = CASE
+                    WHEN name LIKE '%gemm%' AND correlationId > 0 THEN 24
+                    WHEN name = 'rotary_embedding_kernel' AND correlationId = 2 THEN NULL
+                    WHEN name = 'rms_norm_kernel' AND correlationId = 2 THEN 24
+                    ELSE 8 END;
+            """)
+    return result
+
+
+def test_small_grid_check_uses_all_kernel_time_and_only_measured_launches(
+    replay: Row, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(process, "run", _grid_worker)
+    data = optimize_serving(**replay)
+    gemm, rotary, norm = data["trials"][0]["nsight"]["kernels"]
+    assert gemm["geometry"]["small_grid_calls"] == 1
+    assert norm["geometry"]["small_grid_ns"] == 26_000
+    assert "Test smaller output tiles · rotary_embedding_kernel" in data["summary"]
+    assert explain_result(replay["save"]) == data
+    service = server._mcp_server(offline=True)
+    args = {"result_file": replay["save"], "variant": "baseline"}
+    response = anyio.run(service.call_tool, "suggest_optimizations", args)
+    assert isinstance(response, types.CallToolResult)
+    advice = response.structured_content
+    assert advice is not None
+    check = next(a for a in advice["actions"] if a["kind"] == "cuda_kernels")
+    assert check["kernel"] == rotary
+    assert check["kernel"]["geometry"]["hottest"]["grid"] == [8, 2, 1]
+    assert "2/2 measured launches" in check["evidence"]
+    assert "48 SMs" in check["evidence"]
+    assert "11.4% of summed kernel time" in check["evidence"]
+    assert "independent output tiles" in check["change"]
+    assert "Nsight Compute" in check["verify"]
+    assert "tested" not in check
+    # The remaining small grids are either a single launch or below 10% of kernel time.
+    del rotary["geometry"]
+    Path(replay["save"]).write_text(json.dumps(data), encoding="utf-8")
+    fallback = suggest_optimizations(replay["save"], variant="baseline")
+    assert "Test smaller output tiles" not in fallback["summary"]
+    assert fallback["actions"][0]["kernel"] == gemm
+
+
+@pytest.mark.parametrize(("field", "value"), [("small_grid_calls", 3), ("sm_count", 49)])
+def test_reject_invalid_or_conflicting_grid_evidence(
+    replay: Row, monkeypatch: pytest.MonkeyPatch, field: str, value: int
+) -> None:
+    monkeypatch.setattr(process, "run", _grid_worker)
+    data = optimize_serving(**replay)
+    data["trials"][0]["nsight"]["kernels"][1]["geometry"][field] = value
+    Path(replay["save"]).write_text(json.dumps(data), encoding="utf-8")
+    assert "error" in explain_result(replay["save"])
+
+
 def test_profile_search_through_mcp(replay: Row, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(process, "run", _worker)
     service = server._mcp_server(offline=True)

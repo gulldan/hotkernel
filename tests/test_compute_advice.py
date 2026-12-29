@@ -21,7 +21,7 @@ def _launch(name: str, metrics: dict[str, float], **extra: object) -> Experiment
     )
 
 
-def test_raw_compute_capture_prioritizes_specific_access_and_grid_counters() -> None:
+def test_raw_compute_capture_prioritizes_measured_access_over_partial_waves() -> None:
     path = str(Path(__file__).parent / "fixtures/ncu_raw.csv")
     transpose, gather = normalize(load_result(path), path)["kernels"]
     result = inspect_nsight(path)
@@ -31,10 +31,11 @@ def test_raw_compute_capture_prioritizes_specific_access_and_grid_counters() -> 
     assert "padding" in action["change"]
     assert action["target_us"] is None
     assert "scenario" not in inspect_nsight(path, view="opportunities")["opportunities"][0]
-    grid = compute_advice(gather)
-    assert grid.kind == "grid"
-    assert "0.24 waves" in grid.evidence
-    assert "per input" in grid.verify
+    assert gather["metrics"]["waves_per_sm"] == 0.24
+    gather_check = compute_advice(gather)
+    assert gather_check.kind == "memory"
+    assert "8 of 32 bytes" in gather_check.evidence
+    assert "contiguous" in gather_check.change
 
 
 def test_load_width_disambiguates_sectors_per_request() -> None:

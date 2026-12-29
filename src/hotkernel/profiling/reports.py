@@ -23,6 +23,7 @@ __all__ = [
     "ncu_details_kernels",
     "ncu_raw_kernels",
     "short_kernel_name",
+    "small_grid_candidate",
     "timed_kernels",
     "top_kernels",
 ]
@@ -173,6 +174,8 @@ _NCU_METRICS = {
     "Registers Per Thread": "registers_per_thread",
     "Static Shared Memory Per Block": "static_smem_per_block",
     "Dynamic Shared Memory Per Block": "dynamic_smem_per_block",
+    "Grid Size": "grid_blocks",
+    "# SMs": "sm_count",
     "Waves Per SM": "waves_per_sm",
     "SM Frequency": "sm_frequency",
     "DRAM Frequency": "dram_frequency",
@@ -227,6 +230,9 @@ def _ncu_value(name: str, cell: str | None, unit: str | None) -> float | None:
     if value is None or not math.isfinite(value):
         return None
     u = (unit or "").strip().casefold()
+    if name in ("Grid Size", "launch__grid_size", "# SMs", "launch__sm_count"):
+        units = ("", "sm") if name in ("# SMs", "launch__sm_count") else ("", "block")
+        return value if u in units and value > 0 and value % 1 == 0 else None
     if ".pct" in name and u not in ("", "%", "percent"):
         return None
     if name in ("gpu__time_duration.sum", "Duration"):
@@ -422,6 +428,8 @@ _RAW_METRICS = {
     "sm__maximum_warps_per_active_cycle_pct": "theoretical_occupancy_pct",
     "launch__registers_per_thread": "registers_per_thread",
     "launch__block_size": "threads_per_block",
+    "launch__grid_size": "grid_blocks",
+    "launch__sm_count": "sm_count",
     "launch__waves_per_multiprocessor": "waves_per_sm",
     "lts__t_sector_hit_rate.pct": "l2_hit_rate_pct",
     "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio": "load_bytes_per_sector",
@@ -454,7 +462,8 @@ _MAX_OVER_IDEAL = 2
 _NEXT = {
     None: "state min_bytes in the target and run calibrate(), so memory_share_measured_pct can "
     "tell memory-bound from latency-limited; verify()'s share_of_measured_gbs says the same",
-    "1": "workload too small to fill the GPU: spread independent work over more blocks first",
+    "1": "try smaller independent output tiles. Splitting a reduction adds a merge and can "
+    "change rounding",
     "3": "latency-limited: remove what keeps warps from issuing (top stall, occupancy limiter)",
     "4": "compute-heavy: find the limiting pipeline",
     "5": "memory-heavy: find the memory mechanism that dominates",
@@ -467,6 +476,19 @@ def _first(v: dict[str, float], *names: str) -> float | None:
     return next((v[name] for name in names if name in v), None)
 
 
+def small_grid_candidate(m: dict[str, Any]) -> bool:
+    """Consider more blocks only for a short grid without a measured peak bottleneck."""
+    blocks, sms = m.get("grid_blocks", 0), m.get("sm_count", 0)
+    if not (0 < blocks < sms and blocks % 1 == sms % 1 == 0 and m.get("waves_per_sm", 0) < 1):
+        return False
+    activity = max(m.get("sm_throughput_pct", 0), m.get("memory_throughput_pct", 0))
+    if activity < _LATENCY_PCT and _dram_blind(m):
+        return False
+    return all(
+        (m.get(key) or 0) < _NEAR_LIMIT_PCT for key in (*_PEAK_PCTS, "memory_share_measured_pct")
+    )
+
+
 def _launch_checks(m: dict[str, Any]) -> list[str]:
     """Triage decisions 0 and 1: values out of range, a grid or block too small for the GPU."""
     checks = [
@@ -475,8 +497,12 @@ def _launch_checks(m: dict[str, Any]) -> list[str]:
         if key in m and not 0 <= m[key] <= _FULL_PCT
     ]
     waves = m.get("waves_per_sm")
-    if waves is not None and waves < 1:
-        checks.append(f"1: waves_per_sm {waves:.2f} < 1: grid too small to fill every SM once")
+    blocks, sms = m.get("grid_blocks"), m.get("sm_count")
+    if waves is not None and 0 < waves < 1:
+        coverage = f"{blocks:g} blocks for {sms:g} SMs" if blocks and sms else "SM coverage unknown"
+        checks.append(f"1: waves_per_sm {waves:g} < 1: partial resident wave, {coverage}")
+    elif blocks and sms and blocks < sms:
+        checks.append(f"1: {blocks:g} blocks for {sms:g} SMs")
     threads = m.get("threads_per_block")
     if threads and threads % _WARP:
         checks.append(f"1: {threads:.0f} threads per block is not a multiple of {_WARP}")
@@ -557,9 +583,10 @@ def _memory_checks(m: dict[str, Any]) -> tuple[list[str], list[str]]:
 def _triage(m: dict[str, Any], stalls: list[dict[str, Any]], limiter: str | None) -> dict[str, Any]:
     """Walk NVIDIA's Compute Triage Guide for one launch: its checks, thresholds and decision.
 
-    `decision` is where the guide sends the launch: 1 (grid too small) before anything else, then
-    3, 4, 5 or 4+5 from the SM-vs-memory split of decision 2, or 7 when either is at 80% or more
-    and decision 5 finds nothing to fix. Decision 6 (source lines) is profile(ncu_source=True).
+    Decision 1 needs fewer blocks than SMs and no stronger resource or access evidence.
+    A wave spans all resident blocks, potentially several per SM. Decisions 3, 4, 5 and 4+5
+    follow the SM-vs-memory split. Decision 7 needs a near-limit counter and no access fix.
+    Decision 6 (source lines) is profile(ncu_source=True).
     Without DRAM metrics, ncu's memory % covers L1 and L2 only: memory_share_measured_pct joins
     it, and without that share a launch below 60% gets no decision rather than 3.
     """
@@ -594,7 +621,7 @@ def _triage(m: dict[str, Any], stalls: list[dict[str, Any]], limiter: str | None
     checks += fixes + notes
     if high >= _NEAR_LIMIT_PCT and not fixes:
         decision = "7"
-    if m.get("waves_per_sm", 1) < 1:
+    elif not fixes and small_grid_candidate(m):
         decision = "1"
     return {"decision": decision, "next": _NEXT[decision], "checks": checks}
 

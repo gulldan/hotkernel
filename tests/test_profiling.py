@@ -256,10 +256,10 @@ def test_ncu_raw_page_gives_the_compute_triage(tmp_path: Path) -> None:
     )
     assert "bank_conflict_pct" not in g  # no shared-memory wavefronts at all
     assert gather["occupancy_limiter"] == "registers (5 blocks per SM)"
-    assert gather["triage"]["decision"] == "1"
+    assert gather["triage"]["decision"] == "3"
     checks = "\n".join(gather["triage"]["checks"])
     for expected in (
-        "1: waves_per_sm 0.24 < 1: grid too small",
+        "1: waves_per_sm 0.24 < 1: partial resident wave, SM coverage unknown",
         "2: SM 12% vs memory 21%: both < 60%: latency-limited",
         "2: issue active 6% < 20%",
         "3: theoretical occupancy 50%, limited by registers",
@@ -280,6 +280,20 @@ def test_ncu_raw_page_gives_the_compute_triage(tmp_path: Path) -> None:
     k = nsight.reports.ncu_raw_kernels(str(bare), 1, _TRANSPOSE_MIN_BYTES)["kernels"][0]
     assert "dram_bytes" not in k["metrics"]
     assert "traffic_ratio" not in k["metrics"]
+
+
+def test_short_grid_respects_missing_dram_and_conflicting_waves() -> None:
+    launch = {
+        "grid_blocks": 16,
+        "sm_count": 48,
+        "sm_throughput_pct": 10,
+        "memory_throughput_pct": 20,
+    }
+    assert nsight.reports._triage(launch, [], None)["decision"] is None
+    measured = {**launch, "dram_throughput_pct": 20}
+    assert nsight.reports._triage(measured, [], None)["decision"] == "1"
+    conflicting = {**measured, "waves_per_sm": 2}
+    assert nsight.reports._triage(conflicting, [], None)["decision"] == "3"
 
 
 def test_ncu_triage_reaches_decision_7_only_without_a_fix() -> None:

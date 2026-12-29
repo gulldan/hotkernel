@@ -69,7 +69,8 @@ def test_measured_zero_tensor_activity_is_distinct_from_missing() -> None:
 @pytest.mark.parametrize(
     ("metrics", "expected"),
     [
-        ({"waves_per_sm": 0.4}, "grid"),
+        ({"waves_per_sm": 0.4}, "compute"),
+        ({"waves_per_sm": 0.4, "grid_blocks": 16, "sm_count": 40}, "compute"),
         ({"bank_conflict_pct": 21}, "memory"),
         ({"dram_throughput_pct": 95}, "memory"),
         ({"theoretical_occupancy_pct": 25, "achieved_occupancy_pct": 22}, "occupancy"),
@@ -80,6 +81,24 @@ def test_measured_limit_takes_precedence(metrics: dict[str, float], expected: st
     row = _launch("8.9", **metrics)
     row["occupancy_limiter"] = "registers (1 block per SM)"
     assert compute_advice(row).kind == expected
+
+
+def test_short_grid_needs_launch_counts_and_preserves_reduction_order() -> None:
+    row = _launch("8.9", waves_per_sm=0.33, tensor_pipe_pct=0, sm_throughput_pct=12)
+    missing = compute_advice(row)
+    assert missing.kind == "measure"
+    assert "launch__sm_count" in missing.change
+    row["metrics"].update(grid_blocks=512, sm_count=128)
+    assert compute_advice(row).kind != "grid"
+    row["metrics"]["grid_blocks"] = 42
+    short = compute_advice(row)
+    assert short.kind == "grid"
+    assert short.measurements == {"grid_blocks": 42, "sm_count": 128}
+    assert "independent output tiles" in short.change
+    assert "rounding" in short.change
+    assert "merge" in short.verify
+    row["metrics"]["dram_throughput_pct"] = 92
+    assert compute_advice(row).kind == "memory"
 
 
 def test_stalls_cache_pressure_and_non_gemm_kernels_prevent_precision_advice() -> None:

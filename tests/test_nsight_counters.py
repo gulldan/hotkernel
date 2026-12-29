@@ -68,6 +68,40 @@ def test_custom_metrics_raw_csv(tmp_path: Path) -> None:
     assert kernel["triage"]["decision"] is None
 
 
+def test_partial_wave_is_distinct_from_too_few_blocks(tmp_path: Path) -> None:
+    path = tmp_path / "launch.csv"
+    path.write_text(
+        "ID,Kernel Name,launch__grid_size,launch__sm_count,launch__waves_per_multiprocessor,"
+        f"{_SM},gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed,{_DRAM}\n"
+        ",,,SM,,%,%,%\n"
+        "0,norm,512,128,0.33,7,33,33\n"
+        "1,norm,42,128,0.33,7,33,33\n"
+        "2,norm,42,128,0.33,7,90,90\n"
+        "3,norm,128,128,0.25,7,33,33\n"
+        "4,norm,0.5,128,0.33,7,33,33\n"
+    )
+    launches = top_kernels(str(path), tool="ncu")["kernels"]
+    assert [r["triage"]["decision"] for r in launches] == ["3", "1", "7", "3", "3"]
+    assert "512 blocks for 128 SMs" in launches[0]["triage"]["checks"][0]
+    assert "grid_blocks" not in launches[4]["metrics"]
+
+
+def test_details_launch_statistics_keep_counts_in_base_units(tmp_path: Path) -> None:
+    path = tmp_path / "details.csv"
+    path.write_text(
+        _DETAILS
+        + "0,8,norm,Grid Size,,512\n"
+        + "0,8,norm,# SMs,SM,128\n"
+        + "1,8,norm,Grid Size,Kblock,1\n"
+        + "1,8,norm,# SMs,SM,0\n"
+    )
+    valid, invalid = top_kernels(str(path), tool="ncu")["kernels"]
+    assert valid["metrics"]["grid_blocks"] == 512
+    assert valid["metrics"]["sm_count"] == 128
+    assert "grid_blocks" not in invalid["metrics"]
+    assert "sm_count" not in invalid["metrics"]
+
+
 @pytest.mark.parametrize(("unit", "duration"), [("nsecond", 1250000), ("µs", 1250), ("ms", 1.25)])
 def test_export_units_agree_across_layouts(tmp_path: Path, unit: str, duration: float) -> None:
     raw, details = tmp_path / "wide.csv", tmp_path / "long.csv"

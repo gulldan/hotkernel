@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from hotkernel.profiling.labels import nsight_label, short_kernel_name
-from hotkernel.serving.advice import recommendations, shortlist_warning
+from hotkernel.serving.advice import recommendations, shortlist_warning, small_grid_target
 from hotkernel.serving.latency import below_goodput_passes, limits_label, missed_both
 from hotkernel.serving.measurement import below_target_passes, failed_checks
 from hotkernel.serving.profile import kernel_comparison
@@ -359,6 +359,8 @@ def _execution(trials: list[Result]) -> list[str]:
                 f"Nsight · {trial['name']} · {short_kernel_name(first['name'])} · "
                 f"{first['time_pct']:.1f}% of summed kernel time · {first['calls']:,} calls"
             )
+            if target := small_grid_target(profile):
+                lines.append(f"Test smaller output tiles · {target[1]}")
             if chains := profile["fusion_candidates"]:
                 seq = chains[0]
                 chain = " → ".join(map(nsight_label, seq["kernels"]))
