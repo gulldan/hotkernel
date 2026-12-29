@@ -366,9 +366,23 @@ can still affect floating-point accumulation. HotKernel checks the compiled
 projection against invariant vLLM and compares every output token after replay.
 An FP8 or NVFP4 shortlist remains approximate.
 
+### Score the full vocabulary
+
+Use `experiment="full_vocab"` with `engines=["vllm"]` and `replay="invariant"`
+when every token must remain eligible. This skips FP8 and NVFP4 ranking.
+HotKernel compares arrival order with short prompts first, tests the prompt
+budget and tries reversible weight packing on compatible BF16 projections.
+vLLM scores all output tokens when verifying drafts, too.
+
+The search still checks complete responses after a restart. Compare the
+paired passes in `diagnosis.comparison.paired`. The speedup uses the total
+time for both launches. `minimum_speedup` is the smallest per-pass ratio.
+`faster_ttft_passes` counts passes with lower first-token p95 than the
+corresponding control. The first-token gate uses each launch's pooled p95.
+
 ### Combine packing and suffix drafts
 
-In `decode`, HotKernel can retest a leading packed FP8 or NVFP4 decoder
+In `decode` and `full_vocab`, HotKernel can retest a leading packed decoder
 with one or two draft tokens. The standalone suffix trial must have
 repeated every reference response exactly. The scheduler and token budget
 stay fixed. Each request draws proposals only from its own history.
@@ -497,6 +511,7 @@ answers changed. Score task accuracy separately.
 | `scheduler` | Compare prompt token budgets within one engine. Keep graph sizes, fusion, memory settings and weights fixed. |
 | [`adaptive`](#choose-trials-for-the-gpu) | Choose vLLM trials from GPU capabilities and measured request timing. Requires vLLM alone and invariant replay. |
 | [`decode`](#reduce-first-token-delay-and-test-drafts) | Compare short-prompt priority, selective projections and request-local drafts with invariant vLLM. |
+| [`full_vocab`](#score-the-full-vocabulary) | Tune queues, BF16 projections and draft tokens with full vocabulary scoring. |
 | [`nvfp4`](#compare-fp8-and-nvfp4) | Compare FP8 and NVFP4 token ranking at the same budget and priority on SM 120 or 121 with invariant vLLM. |
 | `nsight` | Profile each warmed control, test supported changes and trace the winner. |
 | `kernels` | Isolate BF16 projections and prompt scheduling. Requires vLLM first and invariant replay. |
@@ -728,7 +743,7 @@ The second run must reproduce the first run's outputs.
 The codes `ttft` and `recheck_ttft` identify a missed first-token improvement
 against the initial and repeated baseline, respectively.
 
-In `adaptive`, `decode` and `nvfp4`, HotKernel also restarts the leading eligible configuration.
+In `adaptive`, `decode`, `full_vocab` and `nvfp4`, HotKernel also restarts the leading eligible configuration.
 If verification fails, it records a `restart` failure and tries the next
 eligible configuration. A trial marked `confirmed` may still lack a restart.
 Always use the top-level `selected` to identify the verified configuration.

@@ -122,6 +122,8 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     not use reference answers to propose tokens. Check the first-token
     and full-response tails for long prompts before accepting a priority policy.
     On SM120/121, decode can refine a winning decode worker with NVFP4 ranking.
+    Use full_vocab to test both queues, reversible packing and request-local
+    drafts while scoring the entire vocabulary in BF16 on every step.
     Adaptive and decode can retest the fastest verified projection with reversible
     BF16 packing. Read architecture.trials[].packing.extra_bytes for the additional
     weight buffers. Large batches retain the original weights and execution path.

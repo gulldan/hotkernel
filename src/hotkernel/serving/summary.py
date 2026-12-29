@@ -8,6 +8,7 @@ from hotkernel.profiling.labels import nsight_label, short_kernel_name
 from hotkernel.serving.advice import recommendations, shortlist_warning, small_grid_target
 from hotkernel.serving.latency import below_goodput_passes, limits_label, missed_both
 from hotkernel.serving.measurement import below_target_passes, failed_checks
+from hotkernel.serving.plan import DECODE_EXPERIMENTS
 from hotkernel.serving.profile import fusion_time_us, kernel_comparison
 
 Result = dict[str, Any]
@@ -428,11 +429,13 @@ def _adaptive(result: Result, facts: Result) -> list[str]:
                 f"Paired passes · {pairs['minimum_speedup']:.3f}\N{MULTIPLICATION SIGN} minimum · "
                 f"lower first-token p95 in {pairs['faster_ttft_passes']}/{pairs['passes']}"
             )
-            if result.get("experiment") == "decode":
+            if result.get("experiment") in DECODE_EXPERIMENTS:
                 policy = row["settings"].get("scheduling_policy")
                 order = "short prompts first" if policy == "priority" else "arrival order"
                 budget = row["settings"]["max_num_batched_tokens"]
                 lines.append(f"Queue · {order} · up to {budget:,} tokens per step")
+            if result.get("experiment") == "full_vocab":
+                lines.append("Full vocabulary · BF16 scoring for every token")
             if (delta := facts["comparison"]["ttft_p95_delta_ms"]) > 0:
                 lines.append(
                     f"First token p95 · +{delta:.1f} ms vs baseline in the initial launch. "

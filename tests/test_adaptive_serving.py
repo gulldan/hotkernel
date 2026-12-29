@@ -325,7 +325,7 @@ def _suffix_inputs(clients: int, worker: str = NVFP4_WORKER) -> list[Record]:
     return [probe, best]
 
 
-@pytest.mark.parametrize("worker", [DECODE_WORKER, NVFP4_WORKER])
+@pytest.mark.parametrize("worker", [DENSE_WORKER, DECODE_WORKER, NVFP4_WORKER])
 @pytest.mark.parametrize(
     ("clients", "budget", "median", "depths"),
     [
@@ -363,7 +363,7 @@ def test_packed_drafts_require_both_exact_suffix_and_a_packed_leader() -> None:
     assert not refine_suffix([probe, best], 15)
     assert not refine_suffix([probe, dict(best, status="rejected")], 16)
     assert not refine_suffix([probe, best, dict(best, speedup=2, settings=_CONTROL.settings)], 16)
-    for worker in (DENSE_WORKER, PREFILL_WORKER, HEAD_WORKER):
+    for worker in (PREFILL_WORKER, HEAD_WORKER):
         assert not refine_suffix(_suffix_inputs(16, worker), 16)
     for override in (
         {"additional_config": {}},
@@ -453,6 +453,47 @@ def _capture(trial: Trial, *, corrupt: bool) -> Record:
         "torch": "test",
         "gpu": "Test GPU",
     }
+
+
+@pytest.mark.parametrize("sm", [80, 89, 90, 100, 120, 121])
+def test_full_vocab_verifies_packed_drafts_without_a_shortlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sm: int
+) -> None:
+    search = replace(_SEARCH, experiment="full_vocab", require_faster_ttft=True)
+    runner = Runner(tmp_path, _WORK, search, tmp_path)
+
+    def capture(trial: Trial, index: int) -> Record:
+        assert index >= 0
+        settings = trial.settings
+        assert settings.get("worker_cls") in (None, DENSE_WORKER)
+        data = _capture(trial, corrupt=False)
+        data["runtime"]["device"] = _DEVICE | {"sm": sm}
+        data["runtime"]["cache_enabled"] = False
+        for key in ("scheduling_policy", "speculative_config"):
+            if key in settings:
+                data["runtime"][key] = settings[key]
+        run = data["runs"][0]
+        sample = run["samples"][0]
+        sample["ids"] = [9, 10, 11, 7]
+        if settings.get("worker_cls"):
+            sample["first"] = 10 if "scheduling_policy" in settings else 15
+            if "additional_config" in settings:
+                depth = settings.get("speculative_config", {}).get("num_speculative_tokens", 0)
+                run["wall"] = (0.4, 0.35, 0.3)[depth]
+        return data
+
+    monkeypatch.setattr(runner, "capture", capture)
+    data = describe_serving(runner.run())
+    validate_serving(data)
+    Draft202012Validator(output_schema(CATALOG["optimize_serving"])).validate(data)
+    assert all(path["head"] == "bf16" for path in data["architecture"]["trials"])
+    assert "Full vocabulary" in data["summary"]
+    winner = next(t for t in data["trials"] if t["name"] == data["selected"])
+    assert winner["settings"]["speculative_config"]["num_speculative_tokens"] == 2
+    assert winner["verification"]["quality"]["matches"] == 2
+    winner["settings"]["worker_cls"] = DECODE_WORKER
+    with pytest.raises(ValueError, match="inconsistent"):
+        validate_serving(data)
 
 
 def test_decode_search_checks_priority_and_time_to_first_token(

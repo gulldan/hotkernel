@@ -73,6 +73,8 @@ _WORKFLOWS = {
         "Use FP8 shortlisting only for greedy replay and reject any changed token. "
         "For request-local drafting and short-prompt priority, use experiment='decode' "
         "with engines=['vllm'], replay='invariant' and require_faster_ttft=True. "
+        "Choose experiment='full_vocab' with the same settings to retain all BF16 logits. "
+        "Check diagnosis.comparison.paired for the weakest pass and first-token wins. "
         "On SM120/121 use experiment='nvfp4' with the same constraints for a focused "
         "FP8 vs NVFP4 ranking comparison. Reject any changed token. "
         "Use experiment='nsight' to capture warmed CUDA kernels and test profile-guided "

@@ -15,7 +15,8 @@ from hotkernel.profiling.patterns import kernel_category
 from hotkernel.serving.prefix import overlaps
 
 ENGINES = ("vllm", "sglang")
-GPU_EXPERIMENTS = ("adaptive", "decode", "nvfp4")
+DECODE_EXPERIMENTS = ("decode", "full_vocab")
+GPU_EXPERIMENTS = ("adaptive", *DECODE_EXPERIMENTS, "nvfp4")
 EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler", "nsight", *GPU_EXPERIMENTS)
 SGLANG_BACKENDS = (
     "auto",

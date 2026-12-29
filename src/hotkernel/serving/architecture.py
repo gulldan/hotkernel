@@ -178,7 +178,8 @@ def _prompt_settings(control: Trial, workload: Workload) -> Record:
 
 
 def _bf16_decode(settings: Record) -> Trial:
-    return Trial("vllm", "Priority + full BF16 head", settings | {"worker_cls": DENSE_WORKER})
+    name = "Priority + full BF16 head" if "scheduling_policy" in settings else "Full BF16 head"
+    return Trial("vllm", name, settings | {"worker_cls": DENSE_WORKER})
 
 
 def _suffix(tokens: int) -> Record:
@@ -190,7 +191,9 @@ def _suffix(tokens: int) -> Record:
     }
 
 
-def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[Trial]:
+def decode_trials(
+    control: Trial, workload: Workload, baseline: Record, *, full_vocab: bool = False
+) -> list[Trial]:
     """Test request-local drafts and queue priority without changing the arrival stream."""
     device = _device(baseline["runtime"])
     if baseline["quality"]["repeatable"] != len(workload.limits):
@@ -200,7 +203,9 @@ def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[
     trials = [Trial("vllm", "Short prompts first", priority)]
     generation = device["cuda"] and baseline["metrics"]["intervals"] > 0
     dense = generation and _dense(device)
-    if dense and device["sm"] >= _FP8_SM:
+    if dense and full_vocab:
+        trials.extend((_bf16_decode(common), _bf16_decode(priority)))
+    elif dense and device["sm"] >= _FP8_SM:
         native = {"worker_cls": DECODE_WORKER}
         trials.extend(
             [
@@ -365,7 +370,7 @@ def _exact_suffix(row: Record) -> bool:
 
 def _packed_decoder(settings: Record, runtime: Record) -> bool:
     return (
-        settings.get("worker_cls") in (DECODE_WORKER, NVFP4_WORKER)
+        settings.get("worker_cls") in (DENSE_WORKER, DECODE_WORKER, NVFP4_WORKER)
         and settings.get("additional_config", {}).get(_PACKING) is True
         and settings.get("enable_prefix_caching") is False
         and runtime.get("cache_enabled") is False
@@ -506,6 +511,13 @@ def architecture_report(trials: list[Record]) -> Record:
 def validate_architecture(data: Record) -> None:
     """Recreate hardware and phase facts when inspecting saved measurements."""
     winner = next((t for t in data["trials"] if t["name"] == data["selected"]), None)
+    if data["experiment"] == "full_vocab" and any(
+        row["settings"].get("worker_cls") not in (None, DENSE_WORKER)
+        or "shortlist" in row.get("runtime", {}).get("projections", {})
+        for row in data["trials"]
+    ):
+        msg = "Inconsistent full-vocabulary scoring."
+        raise ValueError(msg)
     if (
         (winner is not None and "verification" not in winner)
         or data["replay"] != "invariant"

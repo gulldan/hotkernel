@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -16,6 +17,7 @@ if TYPE_CHECKING or _CUDA:
     import torch
     from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
     from hotkernel.workers import hotkernel_dense as dense
     from hotkernel.workers import hotkernel_packing as packing
@@ -181,20 +183,58 @@ def test_verification_rows_must_fit_input_indexing(monkeypatch: pytest.MonkeyPat
         packing.project(x, *packed, warps=4, stages=3)
 
 
-@pytest.mark.parametrize("verify_drafts", [False, True])
-def test_wider_packed_dispatch_requires_draft_verification(*, verify_drafts: bool) -> None:
+def test_only_compatible_workers_verify_packed_suffix_drafts() -> None:
+    suffix = SimpleNamespace(method="suffix", num_speculative_tokens=2)
+    for worker in (dense.DenseWorker, dense.DecodeWorker, dense.NVFP4Worker):
+        assert worker._can_verify_drafts(suffix)
+        assert not worker._can_verify_drafts(SimpleNamespace(method="ngram_gpu"))
+        assert not worker._can_verify_drafts(None)
+    for worker in (dense.PrefillWorker, dense.HeadWorker):
+        assert not worker._can_verify_drafts(suffix)
+
+
+@pytest.mark.parametrize("decode_only", [False, True])
+@pytest.mark.parametrize("depth", [None, 1, 2])
+def test_wider_packed_dispatch_requires_draft_verification(
+    depth: int | None, *, decode_only: bool
+) -> None:
+    worker = dense.DecodeWorker if decode_only else dense.DenseWorker
+    spec = None if depth is None else SimpleNamespace(method="suffix", num_speculative_tokens=depth)
+    verify_drafts = worker._can_verify_drafts(spec)
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     layer = torch.nn.Linear(256, 512, bias=False, device="cuda", dtype=torch.bfloat16)
     layer.quant_method = UnquantizedLinearMethod()
-    assert dense._install(layer, decode_only=True) == 1
+    assert dense._install(layer, decode_only=worker._decode_only) == 1
     stats = dense._install_packed(layer, sms, 1 << 20, verify_drafts=verify_drafts)
     assert stats["packed_layers"] == 1
     x = torch.randn((65, 256), device="cuda", dtype=torch.bfloat16)
     for size in (1, 16, 17, 31, 32, 33, 47, 48, 64, 65):
+        dense._launched.clear()
         dense._packed_launched.clear()
+        dense._prefill_launched.clear()
         result = layer.quant_method.apply(layer, x[:size])
         _equal_bits(result, linear_batch_invariant(x[:size], layer.weight))
-        assert bool(dense._packed_launched) == (size <= (64 if verify_drafts else 16))
+        packed = size <= (16 if depth is None else 64)
+        assert bool(dense._packed_launched) == packed
+        assert bool(dense._launched) == (packed or not decode_only)
+        assert not dense._prefill_launched
+
+
+def test_dense_suffix_keeps_the_full_bf16_vocabulary() -> None:
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    layer = torch.nn.Linear(256, 512, bias=False, device="cuda", dtype=torch.bfloat16)
+    layer.quant_method = UnquantizedLinearMethod()
+    head = torch.nn.Embedding(1024, 256, device="cuda", dtype=torch.bfloat16)
+    head.quant_method = UnquantizedEmbeddingMethod()
+    model = torch.nn.ModuleList([layer, head])
+    assert dense._install(model) == 2
+    stats = dense._install_packed(model, sms, 1 << 20, verify_drafts=True)
+    assert stats["packed_layers"] == 1
+    assert not head.quant_method.packed
+    x = torch.randn((65, 256), device="cuda", dtype=torch.bfloat16)
+    for size in (16, 17, 32, 33, 48, 64, 65):
+        logits = head.quant_method.apply(head, x[:size])
+        _equal_bits(logits, linear_batch_invariant(x[:size], head.weight))
 
 
 def test_projection_rejects_inconsistent_packed_buffers_before_launch() -> None:

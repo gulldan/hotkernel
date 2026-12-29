@@ -36,7 +36,7 @@ function showServing(run, runIndex) {
         return "Packed · suffix " + count(requested.num_speculative_tokens);
       return precision ? "Packed BF16 · " + precision : "Packed BF16";
     }
-    if (run.experiment === "decode" || run.experiment === "nvfp4") {
+    if (["decode", "full_vocab", "nvfp4"].includes(run.experiment)) {
       const spec = trial.settings.speculative_config;
       if (spec) {
         const name = spec.method === "suffix" ? "Suffix draft" : "GPU n-gram draft";
@@ -744,6 +744,7 @@ function showServing(run, runIndex) {
           add(pair, "dd", value);
         }
         choice("Step budget", count(path.prefill_budget) + "\u00a0tokens");
+        if (run.experiment === "full_vocab") choice("Output head", "Full BF16 vocabulary");
         if (trial.settings.scheduling_policy === "priority") choice("Queue", "Short prompts first");
         if (path.projection === "decode_only")
           choice("Native projections", path.draft ? "Above 64 rows" : "Above 16 rows");

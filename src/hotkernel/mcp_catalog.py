@@ -277,8 +277,8 @@ CATALOG = {
     ),
     "optimize_serving": Entry(
         "Tune LLM serving",
-        "Replay vLLM or SGLang. Use adaptive for GPU tuning, decode for priority and drafts, "
-        "or nsight for profiling.",
+        "Replay vLLM or SGLang. Use decode for queues and drafts, full_vocab for BF16 scoring, "
+        "or nsight to profile CUDA.",
         _RUN,
         _SEARCH,
         {"architecture": _SERVING_ARCHITECTURE, "require_faster_ttft": "boolean"},
@@ -327,7 +327,10 @@ def _serving_options(fields: Schema) -> None:
     if "experiment" in fields:
         fields["experiment"].update(
             enum=list(plan.EXPERIMENTS),
-            description="For adaptive, decode or nvfp4 use engines=['vllm'], replay='invariant'.",
+            description=(
+                "For adaptive, decode, full_vocab and nvfp4 use "
+                "engines=['vllm'], replay='invariant'."
+            ),
         )
         fields["seed"].update(minimum=0, maximum=plan.TOKEN_MAX)
         fields["min_speedup"]["exclusiveMinimum"] = 1

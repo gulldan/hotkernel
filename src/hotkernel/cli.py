@@ -262,7 +262,8 @@ def _serving_command(
         choices=EXPERIMENTS,
         default="tune",
         help=(
-            "Use adaptive for GPU trials, decode for priority and drafts or nvfp4 for ranking "
+            "Use adaptive for GPU trials, decode for priority and drafts, full_vocab to keep "
+            "all output scores in BF16 or nvfp4 to compare token ranking "
             "with --engines vllm --replay invariant. Use "
             "nsight for profile-guided trials or scheduler for prefill budgets."
         ),

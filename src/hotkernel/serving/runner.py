@@ -28,7 +28,7 @@ from hotkernel.serving.architecture import (
     refine_suffix,
 )
 from hotkernel.serving.measurement import best_confirmed, measure, verdict
-from hotkernel.serving.plan import GPU_EXPERIMENTS, Trial
+from hotkernel.serving.plan import DECODE_EXPERIMENTS, GPU_EXPERIMENTS, Trial
 from hotkernel.serving.prefix import prefix_budget
 from hotkernel.serving.profile import read_profile
 
@@ -329,6 +329,7 @@ class Runner:
                 plan = {
                     "adaptive": adaptive_trials,
                     "decode": decode_trials,
+                    "full_vocab": partial(decode_trials, full_vocab=True),
                     "nvfp4": nvfp4_trials,
                 }[self.search.experiment]
                 pending.extend(plan(config, self.workload, row))
@@ -359,15 +360,15 @@ class Runner:
 
         margin = self.search.min_speedup if self.search.require_faster_ttft else None
         budget = partial(refine_budget, ttft_margin=margin)
-        refinements = (
-            (fallback_decode, budget, refine_ranking, refine_packing)
-            if self.search.experiment == "decode"
-            else (refine_budget, refine_packing)
-        )
+        refinements = {
+            "adaptive": (refine_budget, refine_packing),
+            "decode": (fallback_decode, budget, refine_ranking, refine_packing),
+            "full_vocab": (budget, refine_packing),
+        }[self.search.experiment]
         for refine in refinements:
             if probe := refine(trials):
                 test(probe)
-        if self.search.experiment == "decode":
+        if self.search.experiment in DECODE_EXPERIMENTS:
             for probe in refine_suffix(trials, self.search.concurrency):
                 test(probe)
 
@@ -383,7 +384,7 @@ class Runner:
         trials = self._trials(configs)
         if trials[0]["status"] == "failed":
             return {"error": "Baseline failed. " + trials[0]["reason"], "trials": trials}
-        if self.search.experiment in ("adaptive", "decode"):
+        if self.search.experiment in ("adaptive", *DECODE_EXPERIMENTS):
             self._refine(trials)
         if any(row["status"] == "confirmed" for row in trials):
             reference = configs[0]

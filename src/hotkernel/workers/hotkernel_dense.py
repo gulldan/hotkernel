@@ -163,7 +163,7 @@ def _packed(
     x: torch.Tensor, weight: torch.Tensor, buffers: list[torch.Tensor], base: int, mode: str
 ) -> torch.Tensor:
     rows = x.shape[0]
-    limit = _VERIFY_ROWS if mode == "verify" else _ROW_TILE
+    limit = _VERIFY_ROWS if mode in ("verify", "verify_dense") else _ROW_TILE
     if not 0 < rows <= limit or rows * max(weight.shape) >= _INDEX_LIMIT:
         if mode in ("decode", "verify"):
             return _decode(x, weight)
@@ -272,8 +272,10 @@ def _try_packing(layer: torch.nn.Module, sms: int, *, verify_drafts: bool) -> in
     method = layer.quant_method
     if method.decode_only:
         method.mode = "verify" if verify_drafts else "decode"
+    elif method.prefill:
+        method.mode = "prefill"
     else:
-        method.mode = "prefill" if method.prefill else "dense"
+        method.mode = "verify_dense" if verify_drafts else "dense"
     method.packed = True
     return sum(int(t.nbytes) for t in packed[:3])
 
@@ -310,6 +312,12 @@ class DenseWorker(Worker):
     _decode_only = False
     _verify_drafts = False
 
+    @classmethod
+    def _can_verify_drafts(cls, spec: object) -> bool:
+        if getattr(spec, "method", None) != "suffix":
+            return False
+        return cls is DenseWorker or cls._decode_only
+
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         """Install only after the engine has loaded and prepared the actual weights."""
         device = torch.cuda.get_device_properties(self.device)
@@ -336,7 +344,7 @@ class DenseWorker(Worker):
         extra = getattr(self.vllm_config, "additional_config", None)
         if isinstance(extra, dict) and extra.get("hotkernel_pack_bf16") is True:
             spec = getattr(self.vllm_config, "speculative_config", None)
-            self._verify_drafts = self._decode_only and getattr(spec, "method", None) == "suffix"
+            self._verify_drafts = self._can_verify_drafts(spec)
             self._prepare_packing(device.multi_processor_count)
 
     def _prepare_packing(self, sms: int) -> None:
