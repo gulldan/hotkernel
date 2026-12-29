@@ -11,6 +11,7 @@ from hotkernel.serving.plan import (
     DENSE_WORKER,
     HEAD_WORKER,
     HEAD_WORKERS,
+    NVFP4_WORKER,
     PREFILL_WORKER,
     PROJECTION_WORKERS,
     Trial,
@@ -22,6 +23,7 @@ Record = dict[str, Any]
 _SHORTLIST = 32
 _MIN_SM = 80
 _FP8_SM = 89
+_NVFP4_SMS = (120, 121)
 _SHARED = 96 * 1024
 _SHORT_ROWS = 16
 _DECODE_SHARE = 0.5
@@ -61,10 +63,16 @@ def check_projection(settings: Record, runtime: Record) -> None:
     stats = runtime.get("projections", {})
     if (
         not valid_projections(stats, prefill=worker == PREFILL_WORKER)
+        or (worker != NVFP4_WORKER and "nvfp4_shapes" in stats)
         or (worker != PREFILL_WORKER and "prefill_shapes" in stats)
         or (worker not in HEAD_WORKERS and ("head_shapes" in stats or "shortlist" in stats))
     ):
         msg = "Missing or invalid CUDA projection counts."
+        raise ValueError(msg)
+    if worker == NVFP4_WORKER and (
+        type(stats.get("nvfp4_shapes")) is not int or stats["nvfp4_shapes"] != 1
+    ):
+        msg = "No active NVFP4 shortlist for the output head."
         raise ValueError(msg)
     if worker in HEAD_WORKERS and (
         type(stats.get("head_shapes")) is not int
@@ -72,7 +80,8 @@ def check_projection(settings: Record, runtime: Record) -> None:
         or type(stats.get("shortlist")) is not int
         or stats["shortlist"] != _SHORTLIST
     ):
-        msg = "No active FP8 shortlist for the output head."
+        label = "NVFP4" if worker == NVFP4_WORKER else "FP8"
+        msg = f"No active {label} shortlist for the output head."
         raise ValueError(msg)
 
 
@@ -114,11 +123,7 @@ def adaptive_trials(control: Trial, workload: Workload, baseline: Record) -> lis
     return [*variants, *probes]
 
 
-def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[Trial]:
-    """Test request-local drafts and queue priority without changing the arrival stream."""
-    device = _device(baseline["runtime"])
-    if baseline["quality"]["repeatable"] != len(workload.limits):
-        return []
+def _prompt_settings(control: Trial, workload: Workload) -> Record:
     _, schedule, _ = projection_trials(control, workload)
     settings = schedule.settings
     cap = control.settings["max_num_batched_tokens"]
@@ -129,10 +134,18 @@ def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[
     graphs = {
         "prefill_cudagraph_capture_token_sizes": sorted({n for n in sizes if n < budget} | {budget})
     }
-    common = settings | {
+    return settings | {
         "max_num_batched_tokens": budget,
         "compilation_config": settings["compilation_config"] | graphs,
     }
+
+
+def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[Trial]:
+    """Test request-local drafts and queue priority without changing the arrival stream."""
+    device = _device(baseline["runtime"])
+    if baseline["quality"]["repeatable"] != len(workload.limits):
+        return []
+    common = _prompt_settings(control, workload)
     priority = common | {"scheduling_policy": "priority"}
     trials = [Trial("vllm", "Short prompts first", priority)]
     if _dense(device) and device["sm"] >= _FP8_SM and baseline["metrics"]["intervals"]:
@@ -166,27 +179,61 @@ def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[
     return trials
 
 
-def refine_budget(trials: list[Record]) -> Trial | None:
-    """Retest the fastest eligible path with one change to prompt admission."""
-    best = best_confirmed(trials)
-    if best is None:
-        return None
-    settings = best["settings"]
+def _resize(settings: Record, phase: str) -> Record:
     current = settings["max_num_batched_tokens"]
-    phase = _priority(best["metrics"])
     # Shorter chunks leave more opportunities to schedule a decode step.
     budget = current // 2 if phase == "decode" else current * 2
     config = settings["compilation_config"]
     sizes = [s for s in config["prefill_cudagraph_capture_token_sizes"] if s <= budget]
     if budget > current:
         sizes.append(budget)
-    candidate = settings | {
+    return settings | {
         "max_num_batched_tokens": budget,
         "compilation_config": config | {"prefill_cudagraph_capture_token_sizes": sizes},
     }
+
+
+def refine_budget(trials: list[Record]) -> Trial | None:
+    """Retest the fastest eligible path with one change to prompt admission."""
+    best = best_confirmed(trials)
+    if best is None:
+        return None
+    candidate = _resize(best["settings"], _priority(best["metrics"]))
+    budget = candidate["max_num_batched_tokens"]
     if any(t["settings"] == candidate for t in trials):
         return None
     return Trial("vllm", f"{best['name']} · budget {budget}", candidate)
+
+
+def _nvfp4(settings: Record) -> Trial:
+    return Trial("vllm", "NVFP4 ranking", settings | {"worker_cls": NVFP4_WORKER})
+
+
+def nvfp4_trials(control: Trial, workload: Workload, baseline: Record) -> list[Trial]:
+    """Compare ranking precision with identical prompt and decode settings."""
+    device = _device(baseline["runtime"])
+    if (
+        not _dense(device)
+        or device["sm"] not in _NVFP4_SMS
+        or not baseline["metrics"]["intervals"]
+        or baseline["quality"]["repeatable"] != len(workload.limits)
+    ):
+        return []
+    settings = _resize(_prompt_settings(control, workload), "decode")
+    settings.update(scheduling_policy="priority", worker_cls=DECODE_WORKER)
+    return [Trial("vllm", "FP8 ranking", settings), _nvfp4(settings)]
+
+
+def refine_ranking(trials: list[Record]) -> Trial | None:
+    """Change only the output head of a passing decode configuration."""
+    best = best_confirmed(trials)
+    if (
+        best is None
+        or best["settings"].get("worker_cls") != DECODE_WORKER
+        or _device(best["runtime"])["sm"] not in _NVFP4_SMS
+    ):
+        return None
+    return _nvfp4(best["settings"])
 
 
 def check_device(settings: Record, runtime: Record, expected: Record | None) -> Record:
@@ -201,7 +248,9 @@ def check_device(settings: Record, runtime: Record, expected: Record | None) -> 
             msg = f"Engine changed the requested {key}."
             raise ValueError(msg)
     if worker in PROJECTION_WORKERS and (
-        not _dense(device) or (worker in HEAD_WORKERS and device["sm"] < _FP8_SM)
+        not _dense(device)
+        or (worker in HEAD_WORKERS and device["sm"] < _FP8_SM)
+        or (worker == NVFP4_WORKER and device["sm"] not in _NVFP4_SMS)
     ):
         msg = "Projection worker is incompatible with the reported device."
         raise ValueError(msg)
@@ -225,9 +274,14 @@ def _describe(row: Record, device: Record) -> Record:
             DENSE_WORKER: "dense",
             HEAD_WORKER: "dense",
             DECODE_WORKER: "decode_only",
+            NVFP4_WORKER: "decode_only",
             PREFILL_WORKER: "grouped",
         }.get(worker, "engine"),
-        "head": "fp8_shortlist_bf16_rescore" if worker in HEAD_WORKERS else "bf16",
+        "head": {
+            HEAD_WORKER: "fp8_shortlist_bf16_rescore",
+            DECODE_WORKER: "fp8_shortlist_bf16_rescore",
+            NVFP4_WORKER: "nvfp4_shortlist_bf16_rescore",
+        }.get(worker, "bf16"),
         "status": row["status"],
     }
     if row["status"] == "failed":

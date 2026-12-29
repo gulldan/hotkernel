@@ -16,6 +16,7 @@ from hotkernel.serving.architecture import (
     check_device,
     check_projection,
     decode_trials,
+    nvfp4_trials,
     refine_budget,
 )
 from hotkernel.serving.plan import (
@@ -23,6 +24,7 @@ from hotkernel.serving.plan import (
     DENSE_WORKER,
     HEAD_WORKER,
     HEAD_WORKERS,
+    NVFP4_WORKER,
     PREFILL_WORKER,
     Search,
     read_workload,
@@ -131,6 +133,32 @@ def test_drafts_are_request_local_and_only_used_for_generation() -> None:
     assert not decode_trials(_CONTROL, _WORK, base)
 
 
+def test_nvfp4_comparison_is_hardware_qualified() -> None:
+    base = _baseline()
+    left, right = nvfp4_trials(_CONTROL, _WORK, base)
+    assert left.settings["worker_cls"] == DECODE_WORKER
+    assert right.settings == left.settings | {"worker_cls": NVFP4_WORKER}
+    runtime = base["runtime"]
+    runtime["scheduling_policy"] = "priority"
+    for sm in (89, 90, 100):
+        runtime["device"]["sm"] = sm
+        assert not nvfp4_trials(_CONTROL, _WORK, base)
+        with pytest.raises(ValueError, match="incompatible"):
+            check_device(right.settings, runtime, None)
+    runtime["device"]["sm"] = 120
+    assert len(nvfp4_trials(_CONTROL, _WORK, base)) == 2
+    stats = {"eligible_layers": 2, "launched_shapes": 1, "head_shapes": 1, "shortlist": 32}
+    runtime["projections"] = stats
+    for value in (None, 0, True, 2):
+        stats["nvfp4_shapes"] = value
+        with pytest.raises(ValueError, match="NVFP4"):
+            check_projection(right.settings, runtime)
+    stats["nvfp4_shapes"] = 1
+    check_projection(right.settings, runtime)
+    with pytest.raises(ValueError, match="projection counts"):
+        check_projection(left.settings, runtime)
+
+
 def test_refuse_missing_shortlist() -> None:
     stats = {"eligible_layers": 2, "launched_shapes": 1, "head_shapes": 0, "shortlist": 32}
     with pytest.raises(ValueError, match="No active FP8"):
@@ -163,6 +191,8 @@ def _capture(trial: Trial, *, corrupt: bool) -> Record:
             counts.update(prefill_shapes=1)
         if worker in HEAD_WORKERS:
             counts.update(head_shapes=1, shortlist=32)
+        if worker == NVFP4_WORKER:
+            counts.update(nvfp4_shapes=1)
         runtime["projections"] = counts
     wall = {HEAD_WORKER: 0.2, PREFILL_WORKER: 0.4, DECODE_WORKER: 0.3, DENSE_WORKER: 0.5}.get(
         worker, 0.6
@@ -201,6 +231,7 @@ def test_decode_search_checks_priority_and_time_to_first_token(
     data = runner.run()
     validate_serving(data)
     assert data["selected"] == "Priority + native prefill"
+    assert any(row["settings"].get("worker_cls") == NVFP4_WORKER for row in data["trials"])
     schema = Draft202012Validator(output_schema(CATALOG["optimize_serving"]))
     schema.validate(describe_serving(data))
     winner = next(t for t in data["trials"] if t["name"] == data["selected"])
@@ -211,6 +242,35 @@ def test_decode_search_checks_priority_and_time_to_first_token(
     winner["runtime"]["scheduling_policy"] = "fcfs"
     with pytest.raises(ValueError, match="inconsistent"):
         validate_serving(data)
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_nvfp4_rejects_a_changed_token_even_on_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, drift: bool
+) -> None:
+    search = replace(_SEARCH, experiment="nvfp4", require_faster_ttft=True)
+    runner = Runner(tmp_path, _WORK, search, tmp_path)
+
+    def capture(trial: Trial, index: int) -> Record:
+        worker = trial.settings.get("worker_cls")
+        corrupt = drift and worker == NVFP4_WORKER and index > 2
+        row = _capture(trial, corrupt=corrupt)
+        if worker:
+            row["runtime"]["scheduling_policy"] = "priority"
+            row["runs"][0]["samples"][0]["first"] = 10
+        if worker == NVFP4_WORKER:
+            row["runs"][0]["wall"] = 0.2
+        return row
+
+    monkeypatch.setattr(runner, "capture", capture)
+    data = runner.run()
+    validate_serving(data)
+    described = describe_serving(data)
+    Draft202012Validator(output_schema(CATALOG["optimize_serving"])).validate(described)
+    assert data["selected"] == ("FP8 ranking" if drift else "NVFP4 ranking")
+    assert data["architecture"]["trials"][2]["head"] == "nvfp4_shortlist_bf16_rescore"
+    assert data["trials"][2]["verification"]["quality"]["matches"] == (0 if drift else 2)
+    assert "NVFP4" in described["summary"]
 
 
 @pytest.mark.parametrize("drift", [False, True])

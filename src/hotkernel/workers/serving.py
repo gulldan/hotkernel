@@ -360,6 +360,7 @@ async def _measure(
         "hotkernel_dense.PrefillWorker",
         "hotkernel_dense.HeadWorker",
         "hotkernel_dense.DecodeWorker",
+        "hotkernel_dense.NVFP4Worker",
     ):
         (stats,) = await runtime.collective_rpc("projection_stats")
         if not stats["launched_shapes"]:

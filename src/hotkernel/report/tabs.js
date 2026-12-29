@@ -15,6 +15,7 @@ const titles = runs.map((r, i) => {
       if (r.experiment === "prefix") return "Prefix test · " + r.requests;
       if (r.experiment === "scheduler") return "Prefill budgets";
       if (r.experiment === "decode") return "Decode search";
+      if (r.experiment === "nvfp4") return "FP8 vs NVFP4";
       if (r.experiment === "adaptive") return "Adaptive vLLM";
       if (r.experiment === "nsight") return "CUDA tuning";
       if (r.experiment === "control")

@@ -176,11 +176,11 @@ def test_stdio_discovery_calls_errors_and_completion(version: str, tmp_path: Pat
             assert tools["report_results"]["annotations"]["destructiveHint"] is False
             assert tools["top_kernels"]["annotations"]["readOnlyHint"] is True
             serving = tools["optimize_serving"]["inputSchema"]
-            assert {"nsight", "adaptive", "decode"} <= set(
+            assert {"nsight", "adaptive", "decode", "nvfp4"} <= set(
                 serving["properties"]["experiment"]["enum"]
             )
             validator = Draft202012Validator(serving)
-            for mode in ("adaptive", "decode"):
+            for mode in ("adaptive", "decode", "nvfp4"):
                 args = {"model": "unused", "workload": "unused", "experiment": mode}
                 plan = {**args, "engines": ["vllm"], "replay": "invariant"}
                 validator.validate(plan)

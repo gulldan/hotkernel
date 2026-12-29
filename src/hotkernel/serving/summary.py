@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from hotkernel.profiling.labels import nsight_label, short_kernel_name
-from hotkernel.serving.advice import recommendations
+from hotkernel.serving.advice import recommendations, shortlist_warning
 from hotkernel.serving.latency import below_goodput_passes, limits_label, missed_both
 from hotkernel.serving.measurement import below_target_passes, failed_checks
 from hotkernel.serving.profile import kernel_comparison
@@ -383,12 +383,12 @@ def _adaptive(result: Result, facts: Result) -> list[str]:
     if not arch:
         return []
     device = arch["device"]
-    lines = [
-        (
-            f"sm_{device['sm']} · {device['sms']} SMs · {arch['priority']} first "
-            "based on client latency"
-        )
-    ]
+    strategy = (
+        "FP8 vs NVFP4 · same priority and token budget"
+        if result.get("experiment") == "nvfp4"
+        else f"{arch['priority']} first based on client latency"
+    )
+    lines = [f"sm_{device['sm']} · {device['sms']} SMs · {strategy}"]
     for row in result["trials"]:
         if row["name"] == result["selected"]:
             check = row["verification"]
@@ -406,11 +406,8 @@ def _adaptive(result: Result, facts: Result) -> list[str]:
                     f"First token p95 · +{delta:.1f} ms vs baseline in the initial launch. "
                     "Set max_ttft_ms to compare requests meeting your latency target."
                 )
-            if size := row["runtime"].get("projections", {}).get("shortlist"):
-                lines.append(
-                    f"Greedy only · FP8 shortlist of {size}, BF16 rescore. "
-                    "The shortlist can miss the winning token on unseen prompts."
-                )
+            if warning := shortlist_warning(row):
+                lines.append(warning)
     return lines
 
 

@@ -273,11 +273,13 @@ unpadded, bias-free output layer with compatible BF16 weights. For batches
 larger than 16 rows it uses the full projection. An incompatible layer or
 an unused kernel cannot qualify an experiment.
 
-**Precision.** The top-level `precision` describes the BF16 reference. Check
-`architecture.trials[].head` for FP8 shortlisting and `trials[].runtime.projections`
-for kernel launches. The shortlist can miss the best token. Use it only for
-greedy replay. Shortlisting changes sampling probabilities. Check task
-accuracy separately on unseen prompts with known answers.
+**Precision.** The top-level `precision` describes the BF16 reference.
+`architecture.trials[].head` names the scoring method. Check
+`trials[].runtime.projections` for the kernels that ran.
+Both FP8 and [NVFP4](#compare-fp8-and-nvfp4) shortlists require greedy decoding.
+They change sampling probabilities. On new prompts, either format can drop
+the best token before BF16 rescoring. Compare replies with the full BF16
+output layer on unseen prompts with known answers.
 
 **Token budget.** HotKernel can run one extra trial with the leading eligible
 configuration. It halves the per-step budget if at least half that trial's
@@ -316,6 +318,33 @@ the current request's history. Shared suffix history and prefix caching
 are disabled. vLLM verifies the proposals, then HotKernel compares the
 completed sequences with a separate invariant run. Unsupported options
 or modified engine settings exclude the trial from selection.
+
+On SM 120 and 121, HotKernel checks the leader after tuning the token budget.
+If the fastest passing trial uses native prefill with FP8 ranking
+(`DecodeWorker`), it runs one more trial with NVFP4 ranking. The scheduler
+and token budget stay fixed.
+
+## Compare FP8 and NVFP4
+
+```python
+optimize_serving(model="/models/assistant", workload="/data/requests.json",
+                 engines=["vllm"], experiment="nvfp4", replay="invariant",
+                 require_faster_ttft=True, concurrency=16, repeats=4)
+```
+
+Use `--experiment nvfp4 --engines vllm --replay invariant --require-faster-ttft`
+on the CLI. This focused search compares the full BF16 vLLM control with
+two candidates. Both use native prefill, prioritize short prompts and halve
+the initial [decode budget](#reduce-first-token-delay-and-test-drafts).
+Only the ranking format changes between them. Each selects 32 tokens for
+BF16 rescoring. HotKernel rechecks the control and restarts the leading
+eligible candidate [before selection](#decide-whether-to-switch).
+
+NVFP4 requires SM 120 or 121, BF16 output weights with both dimensions
+divisible by 128, vLLM FP4 quantization and Triton `dot_scaled` support.
+`trials[].runtime.projections.nvfp4_shapes = 1` confirms that the NVFP4
+ranking kernel ran. Exact matches establish agreement only for the measured
+greedy replies.
 
 ## Profile and test serving changes
 
@@ -406,6 +435,7 @@ answers changed. Score task accuracy separately.
 | `scheduler` | Compare prompt token budgets within one engine. Keep graph sizes, fusion, memory settings and weights fixed. |
 | [`adaptive`](#choose-trials-for-the-gpu) | Choose vLLM trials from GPU capabilities and measured request timing. Requires vLLM alone and invariant replay. |
 | [`decode`](#reduce-first-token-delay-and-test-drafts) | Compare short-prompt priority, selective projections and request-local drafts with invariant vLLM. |
+| [`nvfp4`](#compare-fp8-and-nvfp4) | Compare FP8 and NVFP4 token ranking at the same budget and priority on SM 120 or 121 with invariant vLLM. |
 | `nsight` | Profile each warmed control, test supported changes and trace the winner. |
 | `kernels` | Isolate BF16 projections and prompt scheduling. Requires vLLM first and invariant replay. |
 | `tune` (default) | Test scheduling, CUDA graphs, chunking and fusion. Includes projection trials for invariant vLLM. |
@@ -636,7 +666,7 @@ The second run must reproduce the first run's outputs.
 The codes `ttft` and `recheck_ttft` identify a missed first-token improvement
 against the initial and repeated baseline, respectively.
 
-In `adaptive` and `decode`, HotKernel also restarts the leading eligible configuration.
+In `adaptive`, `decode` and `nvfp4`, HotKernel also restarts the leading eligible configuration.
 If verification fails, it records a `restart` failure and tries the next
 eligible configuration. A trial marked `confirmed` may still lack a restart.
 Always use the top-level `selected` to identify the verified configuration.

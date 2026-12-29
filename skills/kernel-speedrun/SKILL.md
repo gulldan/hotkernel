@@ -50,9 +50,11 @@ Separate the wait for the first token, including queueing, from subsequent gener
 The leading candidate can get one extra trial with a different per-step token budget.
 For the top-level `selected` trial, compare its initial run and fresh-engine
 `verification` against the reference and `trials[0].recheck`. Report both rates.
-Check `architecture.trials[].head` even when `precision` is BF16. An FP8 shortlist
-can exclude the best token before BF16 rescoring. Use it only for greedy replay,
-reject any changed token and retest on held-out inputs.
+Check `architecture.trials[].head` even when `precision` is BF16. On SM 120 or 121
+use `experiment="nvfp4"` with the same invariant vLLM settings to compare FP8 and
+NVFP4 ranking at a fixed token budget. Check `runtime.projections.nvfp4_shapes`.
+Either shortlist can exclude the best token before BF16 rescoring. Use only for
+greedy replay, reject any changed token and retest on held-out inputs.
 Use `experiment="kernels"` with vLLM first to isolate projections and scheduling.
 Check `runtime.projections.launched_shapes` before attributing a gain to CUDA.
 Keep each checkpoint and engine in its own process.

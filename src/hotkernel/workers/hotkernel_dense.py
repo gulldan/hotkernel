@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 from typing_extensions import override
-from vllm import envs
+from vllm import _custom_ops, envs
 from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
@@ -220,7 +220,11 @@ class PrefillWorker(DenseWorker):
 # Only the isolated, greedy, single-rank serving benchmark may discard logits.
 _SHORTLIST = 32
 _FP8_SM = 89
+_NVFP4_DEVICES = ((12, 0), (12, 1))
+_NVFP4_GROUP = 16
+_NVFP4_COLUMNS = 64
 _head_shapes: set[tuple[int, int]] = set()
+_nvfp4_shapes: set[tuple[int, int]] = set()
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
@@ -254,10 +258,98 @@ def _pack_head(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return packed, scales
 
 
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
+def _score_nvfp4(x, xs, w, ws, out, m, n, k: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917  # fmt: skip
+    rows = tl.arange(0, 16)
+    src = tl.where(rows < m, rows, 0)
+    cols = tl.program_id(0) * bn + tl.arange(0, bn)
+    values = tl.arange(0, bk // 2)
+    groups = tl.arange(0, bk // 16)
+    acc = tl.zeros((16, bn), dtype=tl.float32)
+    for i in range(k // bk):
+        offsets = i * (bk // 2) + values
+        scale_offsets = i * (bk // 16) + groups
+        a = tl.load(x + src[:, None] * (k // 2) + offsets[None, :])
+        b = tl.load(w + cols[None, :] * (k // 2) + offsets[:, None])
+        sx = tl.load(xs + src[:, None] * (k // 16) + scale_offsets[None, :])
+        sw = tl.load(ws + cols[:, None] * (k // 16) + scale_offsets[None, :])
+        acc = tl.dot_scaled(a, sx, "e2m1", b, sw, "e2m1", acc=acc)
+    tl.store(out + rows[:, None] * n + cols[None, :], acc, mask=rows[:, None] < m)
+
+
+def _supports_nvfp4(weight: torch.Tensor) -> bool:
+    return bool(
+        weight.shape[1] % _WIDE_TILE == 0
+        and torch.cuda.get_device_capability(weight.device) in _NVFP4_DEVICES
+        and hasattr(_custom_ops, "scaled_fp4_quant")
+        and hasattr(tl, "dot_scaled")
+    )
+
+
+def _pack_nvfp4(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep row-major FP8 scales for the Triton block-scaled matrix product."""
+    if not _eligible(weight) or weight.shape[0] % _WIDE_TILE or not _supports_nvfp4(weight):
+        msg = "NVFP4 requires SM 120 or 121, 128-aligned BF16 weights and FP4 operators."
+        raise ValueError(msg)
+    # The same positive scale multiplies every candidate. Ranking does not need an unscale.
+    data = weight.detach()
+    low, high = torch.aminmax(data)
+    peak = torch.maximum(low.abs(), high.abs()).float().clamp_min_(1e-12)
+    inverse = (6.0 * torch.finfo(torch.float8_e4m3fn).max / peak).reshape(1)
+    return _custom_ops.scaled_fp4_quant(data, inverse, is_sf_swizzled_layout=False)
+
+
+def _head_layout(weight: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor) -> bool:
+    n, k = weight.shape
+    if packed.dtype == torch.uint8:
+        return bool(
+            _supports_nvfp4(weight)
+            and packed.shape == (n, k // 2)
+            and scales.shape == (n, k // _NVFP4_GROUP)
+            and scales.dtype == torch.float8_e4m3fn
+        )
+    return bool(
+        packed.shape == weight.shape
+        and packed.dtype == torch.float8_e4m3fn
+        and scales.shape == (n,)
+        and scales.dtype == torch.float32
+    )
+
+
+def _rank(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    m, k = x.shape
+    n = packed.shape[0]
+    scores = x.new_empty((m, n))
+    if packed.dtype == torch.uint8:
+        # Keep the global activation scale independent of the other requests in the batch.
+        unit = torch.ones((1,), device=x.device, dtype=torch.float32)
+        q, qs = _custom_ops.scaled_fp4_quant(x, unit, is_sf_swizzled_layout=False)
+        _score_nvfp4[(n // _NVFP4_COLUMNS,)](
+            q,
+            qs,
+            packed,
+            scales,
+            scores,
+            m,
+            n,
+            k,
+            _NVFP4_COLUMNS,
+            _WIDE_TILE,
+            num_warps=4,
+            num_stages=3,
+        )
+        _nvfp4_shapes.add((n, k))
+    else:
+        _score[(n // _WIDE_TILE,)](
+            x, packed, scales, scores, m, n, k, _WIDE_TILE, _K, num_warps=4, num_stages=4
+        )
+    return scores
+
+
 def _head(
     x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor
 ) -> torch.Tensor:
-    """Shortlist in FP8, then recompute every retained logit in BF16.
+    """Shortlist in FP8 or NVFP4, then recompute every retained logit in BF16.
 
     The shortlist can miss the true winner. The caller must verify every generated
     token against a separate full-head run and reject even one mismatch.
@@ -268,25 +360,20 @@ def _head(
         or x.ndim != _MATRIX_DIMS
         or x.shape[1] != weight.shape[1]
         or x.dtype != weight.dtype
-        or packed.shape != weight.shape
-        or packed.dtype != torch.float8_e4m3fn
-        or scales.shape != (weight.shape[0],)
-        or scales.dtype != torch.float32
+        or not _head_layout(weight, packed, scales)
         or not packed.is_contiguous()
         or not scales.is_contiguous()
         or not x.device == packed.device == scales.device == weight.device
     ):
-        msg = "Incompatible CUDA tensors for the FP8 output head."
+        precision = "NVFP4" if packed.dtype == torch.uint8 else "FP8"
+        msg = f"Incompatible CUDA tensors for the {precision} output head."
         raise ValueError(msg)
     m, k = x.shape
     n = weight.shape[0]
     # The same vocabulary row can occur in several shortlists. Bound the gathered matrix too.
     if m > _ROW_TILE or m == 0 or m * _SHORTLIST * k >= _INDEX_LIMIT or not x.is_contiguous():
         return _project(x, weight)
-    scores = x.new_empty((m, n))
-    _score[(n // _WIDE_TILE,)](
-        x, packed, scales, scores, m, n, k, _WIDE_TILE, _K, num_warps=4, num_stages=4
-    )
+    scores = _rank(x, packed, scales)
     ids = torch.topk(scores, _SHORTLIST, dim=1, sorted=False).indices
     rows = weight.index_select(0, ids.flatten())
     logits = x.new_empty((m, m * _SHORTLIST))
@@ -335,12 +422,15 @@ class _Head(_Embedding):
 class HeadWorker(DenseWorker):
     """Opt-in experiment for greedy replay only. Never use for probabilities or sampling."""
 
+    _pack = staticmethod(_pack_head)
+
     @override
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead  # noqa: PLC0415
 
         super().load_model(load_dummy_weights=load_dummy_weights)
         _head_shapes.clear()
+        _nvfp4_shapes.clear()
         device = torch.cuda.get_device_properties(self.device)
         head = getattr(self.model_runner.get_model(), "lm_head", None)
         if (
@@ -352,9 +442,9 @@ class HeadWorker(DenseWorker):
             or head.weight.shape[0] % _WIDE_TILE
             or getattr(head, "bias", None) is not None
         ):
-            msg = "No eligible unquantized output head for FP8 shortlisting."
+            msg = "No eligible unquantized output head for shortlisting."
             raise RuntimeError(msg)
-        packed, scales = _pack_head(head.weight)
+        packed, scales = self._pack(head.weight)
         head.register_buffer("hk_packed", packed, persistent=False)
         head.register_buffer("hk_scales", scales, persistent=False)
         head.quant_method = _Head()
@@ -373,3 +463,14 @@ class DecodeWorker(HeadWorker):
     """Combine native prompt processing with small-batch projections and head reranking."""
 
     _decode_only = True
+
+
+class NVFP4Worker(DecodeWorker):
+    """Rank output tokens with block-scaled NVFP4 on SM 120 and 121."""
+
+    _pack = staticmethod(_pack_nvfp4)
+
+    @override
+    def projection_stats(self) -> dict[str, int]:
+        """Count only layouts dispatched through the NVFP4 ranking kernel."""
+        return {**super().projection_stats(), "nvfp4_shapes": len(_nvfp4_shapes)}

@@ -123,7 +123,9 @@ def test_worker_refuses_snapshot_links_outside_cache(
         launch()
 
 
-@pytest.mark.parametrize("worker", ["DenseWorker", "PrefillWorker", "HeadWorker", "DecodeWorker"])
+@pytest.mark.parametrize(
+    "worker", ["DenseWorker", "PrefillWorker", "HeadWorker", "DecodeWorker", "NVFP4Worker"]
+)
 def test_only_projection_trials_mount_the_fixed_worker_module(
     launch: Callable[[], list[str]], tmp_path: Path, worker: str
 ) -> None:

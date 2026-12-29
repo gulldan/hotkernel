@@ -18,24 +18,32 @@ function showServing(run, runIndex) {
   const comparing = complete.length > 1;
   const winner = run.trials.find((t) => t.name === run.selected);
   const paths = new Map(run.architecture?.trials.map((item) => [item.name, item]));
+  function shortlistPrecision(trial, path) {
+    const projections = trial.runtime?.projections;
+    if (path?.head === "nvfp4_shortlist_bf16_rescore" || projections?.nvfp4_shapes === 1)
+      return "NVFP4";
+    if (path?.head === "fp8_shortlist_bf16_rescore" || projections?.shortlist) return "FP8";
+    return null;
+  }
   function trialLabel(trial) {
     const path = paths.get(trial.name);
     if (trial === baseline && path && run.replay === "invariant") return "Invariant vLLM";
-    if (run.experiment === "decode") {
+    const precision = shortlistPrecision(trial, path);
+    if (run.experiment === "decode" || run.experiment === "nvfp4") {
       const spec = trial.settings.speculative_config;
       if (spec) {
         const name = spec.method === "suffix" ? "Suffix draft" : "GPU n-gram draft";
         return name + " · " + count(trial.settings.max_num_batched_tokens);
       }
-      if (path?.head === "fp8_shortlist_bf16_rescore") {
-        const label = path.projection === "decode_only" ? "Native" : "Dense";
+      if (precision && path) {
+        const label = path.projection === "decode_only" ? precision : "Dense " + precision;
         const policy = trial.settings.scheduling_policy === "priority" ? "priority" : "FIFO";
         return label + " · " + policy + " · " + count(path.prefill_budget);
       }
       return trial.name;
     }
-    if (path?.head === "fp8_shortlist_bf16_rescore")
-      return "FP8 → BF16 · " + count(path.prefill_budget) + "\u00a0tokens";
+    if (precision && path)
+      return precision + " → BF16 · " + count(path.prefill_budget) + "\u00a0tokens";
     return trial.name;
   }
   const number = (v, places = 1) =>
@@ -409,10 +417,14 @@ function showServing(run, runIndex) {
       if (run.architecture) {
         const { sm, sms, l2_bytes } = run.architecture.device;
         const phase = run.architecture.priority === "decode" ? "generation" : "prompt processing";
+        const strategy =
+          run.experiment === "nvfp4"
+            ? "FP8 and NVFP4 use the same priority and token budget."
+            : `Client latency guided the search toward ${phase}.`;
         add(
           panel,
           "p",
-          `SM ${sm} · ${sms} multiprocessors · ${number(l2_bytes / 1048576)}\u00a0MiB L2. Client latency guided the search toward ${phase}.`,
+          `SM ${sm} · ${sms} multiprocessors · ${number(l2_bytes / 1048576)}\u00a0MiB L2. ${strategy}`,
         );
       }
       if (imported)
@@ -727,12 +739,12 @@ function showServing(run, runIndex) {
           labels.push(`Up to ${spec.num_speculative_tokens} draft tokens from this request`);
         if (fusion !== null) labels.push("QK + RoPE switch " + (fusion ? "on" : "off"));
         add(info, "p", labels.join(" · "));
-        const size = trial.runtime.projections?.shortlist;
+        const size = trial.runtime?.projections?.shortlist;
         if (size)
           add(
             info,
             "p",
-            `Greedy only. FP8 selects ${size} tokens for BF16 scoring and can miss the best token.`,
+            `Greedy only. ${shortlistPrecision(trial, path)} selects ${size} tokens for BF16 rescoring. The shortlist can miss the best token on new prompts.`,
           );
       }
       if (trial !== baseline && q.stable_prompts > 0 && q.stable_prompts < q.prompts)

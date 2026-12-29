@@ -18,7 +18,9 @@ from hotkernel.serving.architecture import (
     check_device,
     check_projection,
     decode_trials,
+    nvfp4_trials,
     refine_budget,
+    refine_ranking,
 )
 from hotkernel.serving.measurement import best_confirmed, measure, verdict
 from hotkernel.serving.plan import GPU_EXPERIMENTS, Trial
@@ -41,7 +43,8 @@ _FAILURES = {
     "dense projections require": "Use batch invariance on a CUDA GPU with BF16 support",
     "no eligible projections": "No eligible BF16 projections in this model",
     "no active projections": "The worker did not execute the projection kernel",
-    "no eligible unquantized output head": "Model lacks a compatible output head for FP8",
+    "no eligible unquantized output head": "Model lacks a compatible BF16 output head",
+    "nvfp4 requires": "NVFP4 requires an aligned output head and supported FP4 operators",
     "illegal memory access": "CUDA reported an illegal memory access",
     "leave no gpu memory for the kv cache": "SGLang has no memory left for its KV cache",
     "out of memory": "Insufficient memory",
@@ -310,7 +313,11 @@ class Runner:
             if not i and row["status"] == "failed":
                 break
             if not i and self.search.experiment in GPU_EXPERIMENTS:
-                plan = decode_trials if self.search.experiment == "decode" else adaptive_trials
+                plan = {
+                    "adaptive": adaptive_trials,
+                    "decode": decode_trials,
+                    "nvfp4": nvfp4_trials,
+                }[self.search.experiment]
                 pending.extend(plan(config, self.workload, row))
             if (
                 self.search.experiment == "nsight"
@@ -331,6 +338,16 @@ class Runner:
                 pending = deque(t.align_prefill(minimum) for t in pending)
         return trials
 
+    def _refine(self, trials: list[Result]) -> None:
+        refinements = [refine_budget]
+        if self.search.experiment == "decode":
+            refinements.append(refine_ranking)
+        for refine in refinements:
+            if probe := refine(trials):
+                if self.progress is not None:
+                    self.progress(f"Testing {probe.name} on the fastest passing configuration")
+                trials.append(self.trial(probe, len(trials), trials[0]))
+
     def run(self) -> Result:
         """Evaluate a finite set of engine controls and shape-aware alternatives."""
         if self.search.experiment == "nsight":
@@ -343,10 +360,8 @@ class Runner:
         trials = self._trials(configs)
         if trials[0]["status"] == "failed":
             return {"error": "Baseline failed. " + trials[0]["reason"], "trials": trials}
-        if self.search.experiment in GPU_EXPERIMENTS and (probe := refine_budget(trials)):
-            if self.progress is not None:
-                self.progress(f"Testing {probe.name} for the measured latency split")
-            trials.append(self.trial(probe, len(trials), trials[0]))
+        if self.search.experiment in ("adaptive", "decode"):
+            self._refine(trials)
         if any(row["status"] == "confirmed" for row in trials):
             reference = configs[0]
             if self.progress is not None:

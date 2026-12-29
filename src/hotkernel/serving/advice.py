@@ -59,6 +59,18 @@ _REPEAT = {
 }
 
 
+def shortlist_warning(trial: Row) -> str:
+    """Describe the ranking kernel that actually ran, including older FP8 captures."""
+    projections = trial.get("runtime", {}).get("projections", {})
+    if not (size := projections.get("shortlist")):
+        return ""
+    precision = "NVFP4" if projections.get("nvfp4_shapes") == 1 else "FP8"
+    return (
+        f"Greedy only. {precision} selects {size} tokens for BF16 rescoring. "
+        "The shortlist can miss the best token on new prompts."
+    )
+
+
 def _action(
     kind: str, title: str, evidence: str, change: str, verify: str, *sources: tuple[str, str]
 ) -> Row:
@@ -388,15 +400,14 @@ def _decision_checks(data: Row, trial: Row) -> Iterator[Row]:
         yield _replay(data, base)
     elif data.get("selected") == trial["name"]:
         q = trial["quality"]
-        shortlist = trial.get("runtime", {}).get("projections", {}).get("shortlist")
+        warning = shortlist_warning(trial)
         yield _action(
             "validate_candidate",
             "Validate task accuracy",
             f"{q['matches']}/{q['total']} token sequences matched. Task accuracy is unknown.",
             (
-                f"FP8 ranking can miss the best token outside the top {shortlist}. "
-                "Compare greedy replies against the full BF16 head on unseen labeled tasks."
-                if shortlist
+                f"{warning} Compare replies with the full BF16 head on unseen labeled tasks."
+                if warning
                 else "Score this configuration and the baseline on the same held-out labeled tasks."
             ),
             "Check for regressions in each task before deployment.",

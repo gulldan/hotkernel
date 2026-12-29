@@ -111,7 +111,10 @@ def test_prefill_worker_only_groups_larger_inputs() -> None:
     assert dense._prefill_launched == {(2048, 512)}
 
 
-def test_shortlist_rescores_with_original_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("precision", ["FP8", "NVFP4"])
+def test_shortlist_rescores_with_original_weights(
+    monkeypatch: pytest.MonkeyPatch, precision: str
+) -> None:
     import torch  # noqa: PLC0415
 
     from hotkernel.workers import hotkernel_dense as dense  # noqa: PLC0415
@@ -122,13 +125,23 @@ def test_shortlist_rescores_with_original_weights(monkeypatch: pytest.MonkeyPatc
     weight = torch.randn((4224, 256), device="cuda", dtype=torch.bfloat16, generator=generator)
     weight[-1].zero_()
     original = weight.clone()
-    packed, scales = dense._pack_head(weight)
+    nvfp4 = precision == "NVFP4"
+    if nvfp4 and not dense._supports_nvfp4(weight):
+        pytest.skip("NVFP4 requires SM 120 or 121 and the vLLM and Triton FP4 operators")
+    worker = dense.NVFP4Worker if nvfp4 else dense.DecodeWorker
+    packed, scales = worker._pack(weight)
     assert torch.equal(original, weight)
-    assert torch.isfinite(scales).all()
-    assert (scales > 0).all()
+    assert torch.isfinite(scales.float()).all()
+    if nvfp4:
+        assert packed.dtype == torch.uint8
+        assert packed.shape == (len(weight), 128)
+        assert scales.shape == (len(weight), 16)
+    else:
+        assert (scales > 0).all()
     assert torch.isfinite(packed.float()).all()
     dense._head_shapes.clear()
-    for m in (1, 7, 16, 17):
+    dense._nvfp4_shapes.clear()
+    for m in (17, 1, 7, 16):
         x = weight[:m]
         expected = dense._project(x, weight)
         actual = torch.ops.hotkernel_dense.head(x, weight, packed, scales)
@@ -137,16 +150,34 @@ def test_shortlist_rescores_with_original_weights(monkeypatch: pytest.MonkeyPatc
         assert torch.equal(actual[keep].view(torch.int16), expected[keep].view(torch.int16))
         assert torch.equal(actual.argmax(dim=1), expected.argmax(dim=1))
         assert torch.isneginf(actual[~keep]).all()
+        assert bool(dense._nvfp4_shapes) == (nvfp4 and m <= 16)
     assert dense._head_shapes == {weight.shape}
+    assert dense._nvfp4_shapes == ({weight.shape} if nvfp4 else set())
     for inputs, matrix, factors in (
         (weight[:3, :-1], packed, scales),
         (weight[:3], packed[:-1], scales),
         (weight[:3], packed, scales[::2]),
     ):
-        with pytest.raises(ValueError, match="FP8 output head"):
+        with pytest.raises(ValueError, match=f"{precision} output head"):
             dense._head(inputs, weight, matrix, factors)
     # Exercise index overflow without allocating a matrix larger than GPU memory.
     small = weight[:128]
     monkeypatch.setattr(dense, "_INDEX_LIMIT", small.numel() + 1)
     actual = dense._head(small[:16], small, packed[:128], scales[:128])
     assert torch.equal(actual, dense._project(small[:16], small))
+
+
+def test_nvfp4_requires_supported_device_and_both_aligned_dimensions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch  # noqa: PLC0415
+
+    from hotkernel.workers import hotkernel_dense as dense  # noqa: PLC0415
+
+    weight = torch.randn((256, 256), device="cuda", dtype=torch.bfloat16)
+    for invalid in (weight[:192], weight[:, :192].contiguous()):
+        with pytest.raises(ValueError, match="128-aligned"):
+            dense._pack_nvfp4(invalid)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (9, 0))
+    with pytest.raises(ValueError, match="SM 120 or 121"):
+        dense._pack_nvfp4(weight)

@@ -15,7 +15,7 @@ from hotkernel.profiling.patterns import kernel_category
 from hotkernel.serving.prefix import overlaps
 
 ENGINES = ("vllm", "sglang")
-GPU_EXPERIMENTS = ("adaptive", "decode")
+GPU_EXPERIMENTS = ("adaptive", "decode", "nvfp4")
 EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler", "nsight", *GPU_EXPERIMENTS)
 SGLANG_BACKENDS = (
     "auto",
@@ -32,7 +32,8 @@ DENSE_WORKER = "hotkernel_dense.DenseWorker"
 PREFILL_WORKER = "hotkernel_dense.PrefillWorker"
 HEAD_WORKER = "hotkernel_dense.HeadWorker"
 DECODE_WORKER = "hotkernel_dense.DecodeWorker"
-HEAD_WORKERS = (HEAD_WORKER, DECODE_WORKER)
+NVFP4_WORKER = "hotkernel_dense.NVFP4Worker"
+HEAD_WORKERS = (HEAD_WORKER, DECODE_WORKER, NVFP4_WORKER)
 PROJECTION_WORKERS = (DENSE_WORKER, PREFILL_WORKER, *HEAD_WORKERS)
 MAX_CONCURRENCY = 64
 MIN_REPEATS = 2

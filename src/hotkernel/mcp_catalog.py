@@ -69,7 +69,7 @@ _GPU_TRIAL = _object(
         "name": "string",
         "prefill_budget": "integer",
         "projection": {"enum": ["engine", "dense", "grouped", "decode_only"]},
-        "head": {"enum": ["bf16", "fp8_shortlist_bf16_rescore"]},
+        "head": {"enum": ["bf16", "fp8_shortlist_bf16_rescore", "nvfp4_shortlist_bf16_rescore"]},
         "status": {"enum": ["baseline", "confirmed", "rejected", "failed"]},
     },
     {"qk_rope_fusion": ["boolean", "null"], "phases": _PHASES},
@@ -316,7 +316,7 @@ def _serving_options(fields: Schema) -> None:
     if "experiment" in fields:
         fields["experiment"].update(
             enum=list(plan.EXPERIMENTS),
-            description="For adaptive or decode, set engines=['vllm'] and replay='invariant'.",
+            description="For adaptive, decode or nvfp4 use engines=['vllm'], replay='invariant'.",
         )
         fields["seed"].update(minimum=0, maximum=plan.TOKEN_MAX)
         fields["min_speedup"]["exclusiveMinimum"] = 1
