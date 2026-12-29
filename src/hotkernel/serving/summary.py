@@ -36,6 +36,23 @@ def _failures(result: Result, trial: Result, base: Result) -> dict[str, str]:
     )
 
 
+def _paired_passes(base: Result, trial: Result) -> Result:
+    """Pair each restart with its own control, preserving the alternating request order."""
+    controls = base["rounds"] + base["recheck"]["rounds"]
+    attempts = trial["rounds"] + trial["verification"]["rounds"]
+    pairs = list(zip(controls, attempts, strict=True))
+    return {
+        "passes": len(pairs),
+        "faster_ttft_passes": sum(
+            after["ttft_p95_ms"] < before["ttft_p95_ms"] for before, after in pairs
+        ),
+        "minimum_speedup": min(
+            after["requests_per_second"] / before["requests_per_second"] for before, after in pairs
+        ),
+        "speedup": sum(row["wall_s"] for row in controls) / sum(row["wall_s"] for row in attempts),
+    }
+
+
 def _comparison(result: Result, trial: Result) -> Result:
     base = result["trials"][0]
     q = trial["quality"]
@@ -59,6 +76,7 @@ def _comparison(result: Result, trial: Result) -> Result:
         metrics, quality = check["metrics"], check["quality"]
         count = q["total"] + quality["total"]
         duration = trial["metrics"]["wall_s"] + metrics["wall_s"]
+        comparison["paired"] = _paired_passes(base, trial)
         comparison["restart"] = {
             "requests_per_second": metrics["requests_per_second"],
             "p95_ms": metrics["p95_ms"],
@@ -350,7 +368,7 @@ def _comparisons(trials: list[Result], facts: Result) -> list[str]:
     return lines
 
 
-def _execution(trials: list[Result]) -> list[str]:
+def _execution(trials: list[Result], selected: str | None) -> list[str]:
     lines: list[str] = []
     for trial in trials:
         if profile := trial.get("nsight"):
@@ -369,6 +387,7 @@ def _execution(trials: list[Result]) -> list[str]:
     projections = {
         (stats["eligible_layers"], stats["launched_shapes"])
         for row in trials
+        if selected is None or row["name"] == selected
         if (stats := row.get("runtime", {}).get("projections"))
     }
     for layers, shapes in sorted(projections):
@@ -396,13 +415,24 @@ def _adaptive(result: Result, facts: Result) -> list[str]:
             check = row["verification"]
             quality = check["quality"]
             combined = facts["comparison"]["combined"]
+            pairs = facts["comparison"]["paired"]
             lines.append(
                 f"Fresh engine · {_rate(check)} · {quality['matches']}/{quality['total']} exact"
             )
             lines.append(
                 f"Both launches · {combined['requests_per_second']:.2f} req/s · "
-                f"{combined['matches']}/{combined['total']} exact"
+                f"{combined['matches']}/{combined['total']} exact · "
+                f"{pairs['speedup']:.3f}\N{MULTIPLICATION SIGN} baseline throughput"
             )
+            lines.append(
+                f"Paired passes · {pairs['minimum_speedup']:.3f}\N{MULTIPLICATION SIGN} minimum · "
+                f"lower first-token p95 in {pairs['faster_ttft_passes']}/{pairs['passes']}"
+            )
+            if result.get("experiment") == "decode":
+                policy = row["settings"].get("scheduling_policy")
+                order = "short prompts first" if policy == "priority" else "arrival order"
+                budget = row["settings"]["max_num_batched_tokens"]
+                lines.append(f"Queue · {order} · up to {budget:,} tokens per step")
             if (delta := facts["comparison"]["ttft_p95_delta_ms"]) > 0:
                 lines.append(
                     f"First token p95 · +{delta:.1f} ms vs baseline in the initial launch. "
@@ -460,7 +490,7 @@ def _summary(result: Result, facts: Result) -> str:
     lines.extend(_comparisons(trials, facts))
     lines.extend(_first_token(result, facts))
     lines.extend(_adaptive(result, facts))
-    lines.extend(_execution(trials))
+    lines.extend(_execution(trials, result.get("selected")))
     if delta := facts.get("kernel_comparison"):
         lines.append(
             f"CUDA launches · {delta['control']} {delta['launches_before']:,} → "

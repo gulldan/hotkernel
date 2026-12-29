@@ -680,6 +680,9 @@ def test_packed_suffix_rechecks_against_the_original_control(
     assert two["status"] == ("confirmed" if failure == "none" else "rejected")
     assert attempts == (2 if failure in ("none", "restart") else 1)
     assert "Suffix draft" in data["summary"]
+    assert "Queue · " in data["summary"]
+    assert "lower first-token p95 in 4/4" in data["summary"]
+    assert data["summary"].count("CUDA projections") == 1
     assert "NVFP4 selects 32 tokens" in data["summary"]
     _verify_packed_suffix_metadata(data)
 
@@ -713,6 +716,38 @@ def test_restart_must_use_the_same_packed_buffer_budget(
     initial = {"layers": 3, "shapes": 2, "extra_bytes": 6400}
     raw["runtime"]["projections"]["packed_bytes"] += 1600
     assert "coverage changed" in runner._repeat(trial, 1, packing=initial)["error"]
+
+
+def test_paired_summary_compares_the_restart_to_the_repeated_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = Runner(tmp_path, _WORK, _SEARCH, tmp_path)
+    seen = set()
+
+    def capture(trial: Trial, index: int) -> Record:
+        assert index >= 0
+        data = _capture(trial, corrupt=False)
+        base = "worker_cls" not in trial.settings
+        restart = trial.name in seen
+        seen.add(trial.name)
+        first = 30 if restart and base else 20
+        run = data["runs"][0]
+        sample = run["samples"][0]
+        if restart:
+            run["wall"] = 0.8 if base else 0.4
+        data["runs"] = [
+            run | {"samples": [sample | {"first": ttft}]} for ttft in (first, first if base else 25)
+        ]
+        return data
+
+    monkeypatch.setattr(runner, "capture", capture)
+    result = describe_serving(runner.run())
+    validate_serving(result)
+    paired = result["diagnosis"]["comparison"]["paired"]
+    assert paired["passes"] == 4
+    assert paired["faster_ttft_passes"] == 2
+    assert paired["minimum_speedup"] == pytest.approx(2)
+    assert paired["speedup"] == pytest.approx(1.4 / 0.6)
 
 
 @pytest.mark.parametrize("drift", [False, True])

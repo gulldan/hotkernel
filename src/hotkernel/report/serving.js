@@ -939,6 +939,17 @@ function showServing(run, runIndex) {
         matches / total,
         matches < total,
       );
+      const paired = facts.comparison?.paired;
+      if (paired && focus === winner && run.require_faster_ttft) {
+        const { faster_ttft_passes: wins, passes } = paired;
+        detailLine(
+          stats,
+          "Passes with lower first-token p95",
+          ratio(wins, passes),
+          wins / passes,
+          false,
+        );
+      }
     }
     detailLine(
       stats,
