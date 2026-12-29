@@ -115,6 +115,18 @@ _ops.define("prefill(Tensor x, Tensor weight) -> Tensor")
 _ops.impl("prefill", lambda x, weight: _project(x, weight, prefill=True), "CUDA")
 
 
+def _decode(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Leave large prompt matrices on the engine's persistent BF16 kernel."""
+    if x.shape[0] > _ROW_TILE:
+        return linear_batch_invariant(x, weight)
+    return _project(x, weight)
+
+
+_ops.define("decode(Tensor x, Tensor weight) -> Tensor")
+_ops.impl("decode", _decode, "CUDA")
+
+
+@torch.library.register_fake("hotkernel_dense::decode")
 @torch.library.register_fake("hotkernel_dense::project")
 @torch.library.register_fake("hotkernel_dense::prefill")  # ty: ignore[dynamic-function-decorator-return]
 def _fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -132,6 +144,8 @@ def _apply(
         or x.device != layer.weight.device
     ):
         return linear_batch_invariant(x, layer.weight, bias)
+    if layer.quant_method.decode_only:
+        return torch.ops.hotkernel_dense.decode(x, layer.weight)
     if layer.quant_method.prefill:
         return torch.ops.hotkernel_dense.prefill(x, layer.weight)
     return torch.ops.hotkernel_dense.project(x, layer.weight)
@@ -145,7 +159,7 @@ class _Embedding(UnquantizedEmbeddingMethod):
     apply = staticmethod(_apply)
 
 
-def _install(model: torch.nn.Module, *, prefill: bool = False) -> int:
+def _install(model: torch.nn.Module, *, prefill: bool = False, decode_only: bool = False) -> int:
     """Preserve weights, tied lookups and any custom or quantized methods."""
     methods = {UnquantizedLinearMethod: _Linear, UnquantizedEmbeddingMethod: _Embedding}
     count = 0
@@ -154,6 +168,7 @@ def _install(model: torch.nn.Module, *, prefill: bool = False) -> int:
         if replacement is not None and _eligible(getattr(layer, "weight", None)):
             layer.quant_method = replacement()
             layer.quant_method.prefill = prefill
+            layer.quant_method.decode_only = decode_only
             count += 1
     return count
 
@@ -162,6 +177,7 @@ class DenseWorker(Worker):
     """Test compatible projections without consulting checkpoint metadata."""
 
     _prefill = False
+    _decode_only = False
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         """Install only after the engine has loaded and prepared the actual weights."""
@@ -178,7 +194,9 @@ class DenseWorker(Worker):
         super().load_model(load_dummy_weights=False)
         _launched.clear()
         _prefill_launched.clear()
-        self._eligible_layers = _install(self.model_runner.get_model(), prefill=self._prefill)
+        self._eligible_layers = _install(
+            self.model_runner.get_model(), prefill=self._prefill, decode_only=self._decode_only
+        )
         if not self._eligible_layers:
             msg = "No eligible projections for the dense CUDA kernel."
             raise RuntimeError(msg)
@@ -349,3 +367,9 @@ class HeadWorker(DenseWorker):
             "head_shapes": len(_head_shapes),
             "shortlist": _SHORTLIST,
         }
+
+
+class DecodeWorker(HeadWorker):
+    """Combine native prompt processing with small-batch projections and head reranking."""
+
+    _decode_only = True

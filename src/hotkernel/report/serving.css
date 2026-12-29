@@ -616,6 +616,12 @@
   grid-column: 2;
   height: 5px;
 }
+.srv-repeat {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 20px;
+  max-width: none;
+}
 .srv-quality .note {
   font-size: 0.8rem;
   margin: 8px 0 0;

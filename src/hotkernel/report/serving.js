@@ -20,6 +20,20 @@ function showServing(run, runIndex) {
   const paths = new Map(run.architecture?.trials.map((item) => [item.name, item]));
   function trialLabel(trial) {
     const path = paths.get(trial.name);
+    if (trial === baseline && path && run.replay === "invariant") return "Invariant vLLM";
+    if (run.experiment === "decode") {
+      const spec = trial.settings.speculative_config;
+      if (spec) {
+        const name = spec.method === "suffix" ? "Suffix draft" : "GPU n-gram draft";
+        return name + " · " + count(trial.settings.max_num_batched_tokens);
+      }
+      if (path?.head === "fp8_shortlist_bf16_rescore") {
+        const label = path.projection === "decode_only" ? "Native" : "Dense";
+        const policy = trial.settings.scheduling_policy === "priority" ? "priority" : "FIFO";
+        return label + " · " + policy + " · " + count(path.prefill_budget);
+      }
+      return trial.name;
+    }
     if (path?.head === "fp8_shortlist_bf16_rescore")
       return "FP8 → BF16 · " + count(path.prefill_budget) + "\u00a0tokens";
     return trial.name;
@@ -312,7 +326,7 @@ function showServing(run, runIndex) {
       let note = explanation;
       const denominator = key === "repeatable" ? "prompts" : "total";
       if (key === "matches") {
-        note = "Responses identical to " + baseline.name + " for the same prompt and pass.";
+        note = "Responses identical to " + trialLabel(baseline) + " for the same prompt and pass.";
       }
       const value = (g) => (format ? g[key] : g[key] / g[denominator]);
       const descending = format || key === "limit_hits" || key === "empty_outputs";
@@ -326,7 +340,7 @@ function showServing(run, runIndex) {
       const text = (g) => (format ? format(g[key]) : ratio(g[key], g[denominator]));
       keyLabel.replaceChildren();
       if (paired) {
-        add(keyLabel, "span", baseline.name, "srv-ref-label");
+        add(keyLabel, "span", trialLabel(baseline), "srv-ref-label");
         add(keyLabel, "span", trialLabel(trial), "srv-focus-label");
       }
       const equal = groups.every((g) => g.prompts === groups[0].prompts);
@@ -465,7 +479,13 @@ function showServing(run, runIndex) {
       add(
         panel,
         "p",
-        `To pass, a candidate must match every output, handle at least ${fmt((run.min_speedup - 1) * 100)}% more requests per second on every pass and keep p95 at or below ${time(baseline.metrics.p95_ms).replace(" ", "\u00a0")}. A second baseline run checks for drift.`,
+        `To pass, a candidate must match every output, handle at least ${fmt((run.min_speedup - 1) * 100)}% more requests per second on every pass and keep response p95 at or below ${time(baseline.metrics.p95_ms).replace(" ", "\u00a0")}. A second baseline run checks for drift.`,
+      );
+    if (run.require_faster_ttft)
+      add(
+        panel,
+        "p",
+        "First-token p95 must be lower than both baseline runs. The same rule applies after a restart. Each run pools requests across passes.",
       );
     if (budget)
       add(
@@ -558,7 +578,7 @@ function showServing(run, runIndex) {
     } else if (focus !== baseline && facts.baseline_repeatable) {
       add(comparison, "strong", fmt(focus.speedup, 2) + "×");
       comparison.append(" throughput ");
-      add(comparison, "span", "vs " + baseline.name);
+      add(comparison, "span", "vs " + trialLabel(baseline));
     } else {
       comparison.textContent = rate(focus.metrics.requests_per_second);
     }
@@ -614,6 +634,10 @@ function showServing(run, runIndex) {
       floor,
       ceiling,
     }));
+  if (run.require_faster_ttft) {
+    const first = metrics.findIndex((m) => m.label === "First token");
+    if (first > 0) metrics.unshift(...metrics.splice(first, 1));
+  }
   for (const { label } of metrics) add(controls, "button", label);
   const deadline = limits ? add(panel, "div", "", "srv-deadline") : null;
   if (deadline) {
@@ -696,6 +720,11 @@ function showServing(run, runIndex) {
       if (path) {
         const fusion = path.qk_rope_fusion;
         const labels = [count(path.prefill_budget) + "\u00a0tokens per step"];
+        if (trial.settings.scheduling_policy === "priority") labels.push("Short prompts first");
+        if (path.projection === "decode_only") labels.push("Native prompt processing");
+        const spec = trial.settings.speculative_config;
+        if (spec)
+          labels.push(`Up to ${spec.num_speculative_tokens} draft tokens from this request`);
         if (fusion !== null) labels.push("QK + RoPE switch " + (fusion ? "on" : "off"));
         add(info, "p", labels.join(" · "));
         const size = trial.runtime.projections?.shortlist;
@@ -792,14 +821,16 @@ function showServing(run, runIndex) {
     ["Selected after restart", winner?.verification],
   ]) {
     if (!replay) continue;
-    add(
-      panel,
-      "p",
-      "error" in replay
-        ? "The baseline recheck failed. Keep the original settings."
-        : `${label} · ${rate(replay.metrics.requests_per_second)} · p95 ${time(replay.metrics.p95_ms)} · ${ratio(replay.quality.matches, replay.quality.total)} exact matches`,
-      "note",
-    );
+    if ("error" in replay) {
+      add(panel, "p", "The baseline recheck failed. Keep the original settings.", "note");
+      continue;
+    }
+    const { metrics, quality } = replay;
+    const line = add(panel, "p", "", "note srv-repeat");
+    add(line, "span", `${label} · ${rate(metrics.requests_per_second)}`);
+    if (run.require_faster_ttft) add(line, "span", "First-token p95 " + time(metrics.ttft_p95_ms));
+    add(line, "span", "Response p95 " + time(metrics.p95_ms));
+    add(line, "span", ratio(quality.matches, quality.total) + " exact");
   }
 
   const evidence = add(panel, "div", "", "srv-evidence" + (multiple ? " srv-separated" : ""));
@@ -895,7 +926,7 @@ function showServing(run, runIndex) {
   function plot() {
     chartTitle.textContent = multiple ? metric.title + " by pass" : "Individual passes";
     graph.replaceChildren();
-    servingPasses(graph, add, baseline, focus, metric);
+    servingPasses(graph, add, baseline, focus, metric, trialLabel);
     if (!Number.isFinite(metric.read(focus.metrics)))
       add(
         graph,

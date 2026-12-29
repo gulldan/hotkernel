@@ -11,7 +11,7 @@ from hotkernel.results import nonnegative
 from hotkernel.serving.architecture import validate_architecture
 from hotkernel.serving.latency import validate_limits
 from hotkernel.serving.measurement import best_confirmed, valid_projections, verdict
-from hotkernel.serving.plan import EXPERIMENTS
+from hotkernel.serving.plan import EXPERIMENTS, GPU_EXPERIMENTS
 from hotkernel.serving.profile import valid_profile
 
 Record = dict[str, Any]
@@ -107,7 +107,7 @@ def _divergence(quality: Record, data: Record) -> bool:
 
 
 def _stable(quality: Record, data: Record) -> bool:
-    if data.get("experiment") == "adaptive" and "output_sha256" not in quality:
+    if data.get("experiment") in GPU_EXPERIMENTS and "output_sha256" not in quality:
         return False
     if "output_sha256" in quality:
         hashes = quality["output_sha256"]
@@ -184,7 +184,7 @@ def _trial(trial: Record, data: Record) -> bool:
         and (
             "verification" not in trial
             or (
-                data.get("experiment") == "adaptive"
+                data.get("experiment") in GPU_EXPERIMENTS
                 and trial["status"] in {"confirmed", "rejected"}
                 and "recheck" in data["trials"][0]
                 and _repeat(trial["verification"], data)
@@ -221,7 +221,12 @@ def _decision(trial: Record, data: Record) -> bool:
     ):
         return False
     checked = trial.copy()
-    verdict(checked, data["trials"][0], data["min_speedup"])
+    verdict(
+        checked,
+        data["trials"][0],
+        data["min_speedup"],
+        require_faster_ttft=data.get("require_faster_ttft", False),
+    )
     return bool(
         trial["status"] == checked["status"]
         and ("prefix" not in data or trial["reason"] == checked["reason"])
@@ -328,6 +333,8 @@ def _valid(data: Record) -> bool:
         and _count(data["requests"])
         and data["requests"] > 0
         and isinstance(data["workload_sha256"], str)
+        and isinstance(data.get("require_faster_ttft", False), bool)
+        and (not observed or "require_faster_ttft" not in data)
     ):
         return False
     if (observed or "prefix" in data) and not (
@@ -451,7 +458,7 @@ def _profiles(data: Record) -> bool:
 
 
 def _architecture(data: Record) -> bool:
-    if data.get("experiment") != "adaptive":
+    if data.get("experiment") not in GPU_EXPERIMENTS:
         return "architecture" not in data
     if (
         not isinstance(data.get("architecture"), dict)

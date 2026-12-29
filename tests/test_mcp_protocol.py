@@ -176,14 +176,18 @@ def test_stdio_discovery_calls_errors_and_completion(version: str, tmp_path: Pat
             assert tools["report_results"]["annotations"]["destructiveHint"] is False
             assert tools["top_kernels"]["annotations"]["readOnlyHint"] is True
             serving = tools["optimize_serving"]["inputSchema"]
-            assert {"nsight", "adaptive"} <= set(serving["properties"]["experiment"]["enum"])
+            assert {"nsight", "adaptive", "decode"} <= set(
+                serving["properties"]["experiment"]["enum"]
+            )
             validator = Draft202012Validator(serving)
-            args = {"model": "unused", "workload": "unused", "experiment": "adaptive"}
-            plan = {**args, "engines": ["vllm"], "replay": "invariant"}
-            validator.validate(plan)
-            assert not validator.is_valid(args)
-            assert not validator.is_valid({**plan, "engines": ["vllm", "sglang"]})
-            assert not validator.is_valid({**plan, "replay": "continuous"})
+            for mode in ("adaptive", "decode"):
+                args = {"model": "unused", "workload": "unused", "experiment": mode}
+                plan = {**args, "engines": ["vllm"], "replay": "invariant"}
+                validator.validate(plan)
+                validator.validate({**plan, "require_faster_ttft": True})
+                assert not validator.is_valid(args)
+                assert not validator.is_valid({**plan, "engines": ["vllm", "sglang"]})
+                assert not validator.is_valid({**plan, "replay": "continuous"})
             success = tools["optimize_serving"]["outputSchema"]["anyOf"][0]
             architecture = success["properties"]["architecture"]
             assert "architecture" not in success["required"]

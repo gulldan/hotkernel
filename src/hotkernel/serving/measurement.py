@@ -290,7 +290,9 @@ def below_target_passes(candidate: Result, baseline: Result, minimum: float) -> 
     ]
 
 
-def _recheck(candidate: Result, replay: Result, minimum: float) -> dict[str, str]:
+def _recheck(
+    candidate: Result, replay: Result, minimum: float, *, require_faster_ttft: bool
+) -> dict[str, str]:
     if "error" in replay:
         return {"recheck_failed": "Baseline recheck failed"}
     q = replay["quality"]
@@ -300,12 +302,20 @@ def _recheck(candidate: Result, replay: Result, minimum: float) -> dict[str, str
         return {"recheck_throughput": "Below target against the repeated baseline"}
     if below_goodput_passes(candidate, replay, minimum):
         return {"recheck_goodput": "On-time request rate missed the repeated baseline target"}
+    checks = {}
     if candidate["metrics"]["p95_ms"] > replay["metrics"]["p95_ms"]:
-        return {"recheck_latency": "P95 latency exceeded the repeated baseline"}
-    return {}
+        checks["recheck_latency"] = "P95 latency exceeded the repeated baseline"
+    if (
+        require_faster_ttft
+        and candidate["metrics"]["ttft_p95_ms"] >= replay["metrics"]["ttft_p95_ms"]
+    ):
+        checks["recheck_ttft"] = "First-token p95 did not beat the repeated baseline"
+    return checks
 
 
-def _pass_checks(candidate: Result, baseline: Result, minimum: float) -> dict[str, str]:
+def _pass_checks(
+    candidate: Result, baseline: Result, minimum: float, *, require_faster_ttft: bool
+) -> dict[str, str]:
     """Use the same criteria and failure codes for ranking, summaries and reports."""
     checks = {}
     observed = baseline["quality"]
@@ -320,6 +330,11 @@ def _pass_checks(candidate: Result, baseline: Result, minimum: float) -> dict[st
         checks["goodput"] = "On-time request rate missed the target in at least one pass"
     if candidate["metrics"]["p95_ms"] > baseline["metrics"]["p95_ms"]:
         checks["latency"] = "P95 latency increased"
+    if (
+        require_faster_ttft
+        and candidate["metrics"]["ttft_p95_ms"] >= baseline["metrics"]["ttft_p95_ms"]
+    ):
+        checks["ttft"] = "First-token p95 did not beat the baseline"
     settings = candidate["settings"]
     if (settings.get("enable_prefix_caching") or settings.get("disable_radix_cache") is False) and (
         candidate.get("runtime", {}).get("cache_enabled") is not True
@@ -328,20 +343,29 @@ def _pass_checks(candidate: Result, baseline: Result, minimum: float) -> dict[st
     ):
         checks["cache_hits"] = "Cold-start prefix hits were not verified in every pass"
     if not checks and "recheck" in baseline:
-        return _recheck(candidate, baseline["recheck"], minimum)
+        return _recheck(
+            candidate, baseline["recheck"], minimum, require_faster_ttft=require_faster_ttft
+        )
     return checks
 
 
-def failed_checks(candidate: Result, baseline: Result, minimum: float) -> dict[str, str]:
+def failed_checks(
+    candidate: Result, baseline: Result, minimum: float, *, require_faster_ttft: bool = False
+) -> dict[str, str]:
     """Reapply the same gates to the independent restart of an adaptive winner."""
-    checks = _pass_checks(candidate, baseline, minimum)
+    checks = _pass_checks(candidate, baseline, minimum, require_faster_ttft=require_faster_ttft)
     if "verification" not in candidate:
         return checks
     restart = candidate["verification"]
     if "error" in restart:
         checks["restart"] = "Could not verify the candidate in a fresh engine"
         return checks
-    again = _pass_checks({**restart, "settings": candidate["settings"]}, baseline, minimum)
+    again = _pass_checks(
+        {**restart, "settings": candidate["settings"]},
+        baseline,
+        minimum,
+        require_faster_ttft=require_faster_ttft,
+    )
     if again:
         checks["restart"] = "Fresh engine failed. " + ". ".join(again.values())
     elif not checks:
@@ -352,11 +376,13 @@ def failed_checks(candidate: Result, baseline: Result, minimum: float) -> dict[s
     return checks
 
 
-def verdict(candidate: Result, baseline: Result, minimum: float) -> None:
+def verdict(
+    candidate: Result, baseline: Result, minimum: float, *, require_faster_ttft: bool = False
+) -> None:
     """Check that throughput gains meet response and tail-latency requirements."""
     base, metrics = baseline["metrics"], candidate["metrics"]
     candidate["speedup"] = metrics["requests_per_second"] / base["requests_per_second"]
-    checks = failed_checks(candidate, baseline, minimum)
+    checks = failed_checks(candidate, baseline, minimum, require_faster_ttft=require_faster_ttft)
     candidate["status"] = "rejected" if checks else "confirmed"
     candidate["reason"] = (
         ". ".join(checks.values()) if checks else "Exact responses and faster in every pass"

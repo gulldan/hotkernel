@@ -270,6 +270,11 @@ def _serving_command(
     parser.add_argument(
         "--min-speedup", type=float, default=1.03, help="Required requests/s ratio in every pass."
     )
+    parser.add_argument(
+        "--require-faster-ttft",
+        action="store_true",
+        help="Require first-token p95 below both baseline launches.",
+    )
 
     retrieval = command(
         "optimize-retrieval",

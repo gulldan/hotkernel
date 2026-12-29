@@ -27,6 +27,15 @@ def _model_label(model: str) -> str:
             return parts[-1]
 
 
+def _failures(result: Result, trial: Result, base: Result) -> dict[str, str]:
+    return failed_checks(
+        trial,
+        base,
+        result["min_speedup"],
+        require_faster_ttft=result.get("require_faster_ttft", False),
+    )
+
+
 def _comparison(result: Result, trial: Result) -> Result:
     base = result["trials"][0]
     q = trial["quality"]
@@ -35,6 +44,7 @@ def _comparison(result: Result, trial: Result) -> Result:
         "status": trial["status"],
         "requests_per_second": trial["metrics"]["requests_per_second"],
         "speedup": trial["speedup"],
+        "ttft_p95_ms": trial["metrics"]["ttft_p95_ms"],
         "ttft_p95_delta_ms": trial["metrics"]["ttft_p95_ms"] - base["metrics"]["ttft_p95_ms"],
         "p95_delta_ms": trial["metrics"]["p95_ms"] - base["metrics"]["p95_ms"],
         "matches": q["matches"],
@@ -52,6 +62,7 @@ def _comparison(result: Result, trial: Result) -> Result:
         comparison["restart"] = {
             "requests_per_second": metrics["requests_per_second"],
             "p95_ms": metrics["p95_ms"],
+            "ttft_p95_ms": metrics["ttft_p95_ms"],
             "matches": quality["matches"],
             "total": quality["total"],
         }
@@ -69,7 +80,7 @@ def _comparison(result: Result, trial: Result) -> Result:
     if result["status"] == "observed":
         return comparison
     minimum = result["min_speedup"]
-    checks = failed_checks(trial, base, minimum)
+    checks = _failures(result, trial, base)
     comparison["failed_checks"] = list(checks)
     comparison["below_target_passes"] = below_target_passes(trial, base, minimum)
     if "recheck_throughput" in checks:
@@ -163,6 +174,8 @@ def _retry(checks: list[str], comparison: Result) -> str:
         "recheck_failed": "Resolve the failed baseline run before repeating the comparison.",
         "recheck_changed": "Check why the baseline outputs changed on the final run.",
         "recheck_latency": "Inspect slow requests against the repeated baseline.",
+        "recheck_ttft": "Compare first-token p95 with the repeated baseline.",
+        "ttft": "Inspect queueing and prompt processing before the first token.",
         "outputs": "Inspect the changed replies before testing further speed improvements.",
         "latency": "Inspect slow requests before increasing throughput.",
         "cache_hits": "Verify cache resets and observed prefix hits on every pass.",
@@ -210,7 +223,7 @@ def _focus(result: Result, measured: list[Result]) -> Result | None:
     candidates = measured[1:]
     if "recheck" in base and result["status"] != "observed":
         initial = {k: v for k, v in base.items() if k != "recheck"}
-        qualified = [t for t in candidates if not failed_checks(t, initial, result["min_speedup"])]
+        qualified = [t for t in candidates if not _failures(result, t, initial)]
         candidates = qualified or candidates
     return max(candidates, key=lambda t: t["speedup"], default=None)
 
@@ -249,6 +262,7 @@ def diagnosis(result: Result) -> Result:
         fastest=fastest["name"],
         baseline_requests_per_second=base["metrics"]["requests_per_second"],
         baseline_p95_ms=base["metrics"]["p95_ms"],
+        baseline_ttft_p95_ms=base["metrics"]["ttft_p95_ms"],
         baseline_limit_hits=base["metrics"]["limit_hits"],
         baseline_repeatable=q["repeatable"] == q["prompts"],
         baseline_variable_prompts=q["prompts"] - q["repeatable"],
@@ -400,6 +414,23 @@ def _adaptive(result: Result, facts: Result) -> list[str]:
     return lines
 
 
+def _first_token(result: Result, facts: Result) -> list[str]:
+    if not result.get("require_faster_ttft"):
+        return []
+    trials = result["trials"]
+    base = trials[0]
+    timings = {"baseline": base}
+    if "metrics" in base.get("recheck", {}):
+        timings["recheck"] = base["recheck"]
+    if comparison := facts.get("comparison"):
+        trial = next(t for t in trials if t["name"] == comparison["name"])
+        timings["candidate"] = trial
+        if "metrics" in trial.get("verification", {}):
+            timings["restart"] = trial["verification"]
+    values = [f"{name} {t['metrics']['ttft_p95_ms']:.2f} ms" for name, t in timings.items()]
+    return ["Lower first-token p95 required · " + " · ".join(values)]
+
+
 def _summary(result: Result, facts: Result) -> str:
     trials = result["trials"]
     if not trials:
@@ -418,6 +449,7 @@ def _summary(result: Result, facts: Result) -> str:
     if "variation" in facts:
         lines.append(facts["variation"])
     lines.extend(_comparisons(trials, facts))
+    lines.extend(_first_token(result, facts))
     lines.extend(_adaptive(result, facts))
     lines.extend(_execution(trials))
     if delta := facts.get("kernel_comparison"):

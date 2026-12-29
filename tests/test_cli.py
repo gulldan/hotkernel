@@ -47,6 +47,7 @@ def test_adaptive_serving_cli() -> None:
             "vllm",
             "--experiment",
             "adaptive",
+            "--require-faster-ttft",
             "--replay",
             "invariant",
         ]
@@ -54,6 +55,7 @@ def test_adaptive_serving_cli() -> None:
     assert args.tool is cli.optimize_serving
     assert args.engines == ["vllm"]
     assert args.experiment == "adaptive"
+    assert args.require_faster_ttft is True
     assert args.replay == "invariant"
 
 

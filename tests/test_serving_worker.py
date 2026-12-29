@@ -156,7 +156,10 @@ def test_incomplete_generation_rejected(ids: list[int], reason: str) -> None:
         serving._validate_stop(ids, reason, 2, 7)
 
 
-def test_vllm_uses_stream_timing_and_verifies_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("policy", [{}, {"scheduling_policy": "priority"}])
+def test_vllm_uses_stream_timing_and_verifies_prompt(
+    monkeypatch: pytest.MonkeyPatch, policy: Record
+) -> None:
     args, runtime = Mock(), Mock()
     factory = Mock()
     factory.from_engine_args.return_value = runtime
@@ -172,9 +175,12 @@ def test_vllm_uses_stream_timing_and_verifies_prompt(monkeypatch: pytest.MonkeyP
         outputs=[SimpleNamespace(token_ids=(9, 7), finish_reason="stop")],
     )
 
-    async def generate(prompt: Record, params: Record, rid: str) -> AsyncIterator[SimpleNamespace]:
+    async def generate(
+        prompt: Record, params: Record, rid: str, **options: int
+    ) -> AsyncIterator[SimpleNamespace]:
         assert rid == final.request_id
         assert prompt["prompt_token_ids"] == _PROMPT["prompt"]
+        assert options == ({"priority": len(prompt["prompt_token_ids"])} if policy else {})
         assert params["seed"] == 91
         assert params["stop_token_ids"] == [7]
         assert params["max_tokens"] == _PROMPT["limit"]
@@ -185,7 +191,11 @@ def test_vllm_uses_stream_timing_and_verifies_prompt(monkeypatch: pytest.MonkeyP
         yield final
 
     runtime.generate = generate
-    _, query = serving._vllm("/local", 7, {"max_num_seqs": 16}, 91)
+    spec = {"method": "ngram_gpu"}
+    settings = {"max_num_seqs": 16, "speculative_config": spec, **policy}
+    _, query = serving._vllm("/local", 7, settings, 91)
+    args.call_args.kwargs["speculative_config"]["target_model_config"] = object()
+    assert spec == {"method": "ngram_gpu"}
     assert args.call_args.kwargs["seed"] == 91
     assert args.call_args.kwargs["max_num_seqs"] == 16
     assert not args.call_args.kwargs["trust_remote_code"]

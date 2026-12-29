@@ -291,6 +291,32 @@ reference and `trials[0].recheck`. Read `diagnosis.comparison.restart` for
 the second launch and `diagnosis.comparison.combined` for total requests
 divided by total replay time. Compare ordinary continuous vLLM separately.
 
+## Reduce first-token delay and test drafts
+
+```python
+optimize_serving(model="/models/assistant", workload="/data/requests.json",
+                 engines=["vllm"], experiment="decode", replay="invariant",
+                 require_faster_ttft=True, concurrency=16, repeats=4)
+```
+
+The client sends the same requests in the same order. The engine can admit
+shorter waiting prompts first. Their token counts are the priorities. Queue
+time counts toward first-token latency. Inspect long prompts separately
+because a priority queue may delay them.
+
+The per-step budget fits the 95th percentile prompt length and one decode
+slot per client, rounded up to 256 tokens and clamped to 512–4,096. On
+compatible GPUs the search compares native vLLM prompt projections with
+HotKernel CUDA projections, using the same greedy FP8 shortlist. Native
+prefill keeps matrices over 16 rows on the engine's BF16 kernel.
+
+Two independent trials use the full BF16 output layer. GPU n-grams propose
+up to three tokens and suffix matching proposes up to four. Both use only
+the current request's history. Shared suffix history and prefix caching
+are disabled. vLLM verifies the proposals, then HotKernel compares the
+completed sequences with a separate invariant run. Unsupported options
+or modified engine settings exclude the trial from selection.
+
 ## Profile and test serving changes
 
 Run on an idle GPU with `nsys` installed. Use the same checkpoint, tokenized
@@ -379,6 +405,7 @@ answers changed. Score task accuracy separately.
 | `prefix` | Compare each reference with prefix caching enabled. Skip the cache variant if no prompts share a start. |
 | `scheduler` | Compare prompt token budgets within one engine. Keep graph sizes, fusion, memory settings and weights fixed. |
 | [`adaptive`](#choose-trials-for-the-gpu) | Choose vLLM trials from GPU capabilities and measured request timing. Requires vLLM alone and invariant replay. |
+| [`decode`](#reduce-first-token-delay-and-test-drafts) | Compare short-prompt priority, selective projections and request-local drafts with invariant vLLM. |
 | `nsight` | Profile each warmed control, test supported changes and trace the winner. |
 | `kernels` | Isolate BF16 projections and prompt scheduling. Requires vLLM first and invariant replay. |
 | `tune` (default) | Test scheduling, CUDA graphs, chunking and fusion. Includes projection trials for invariant vLLM. |
@@ -598,12 +625,18 @@ Recommend `selected` only when `status="confirmed"`. Every applicable condition 
   `below_goodput_passes` and `below_goodput_recheck_passes` for failures. Among
   qualifying trials the highest pooled on-time rate wins, then raw speedup.
 * The time to complete 95% of requests, pooled across passes, stays the same or falls.
+* With `require_faster_ttft=True` in MCP or `--require-faster-ttft` in the CLI,
+  first-token p95 must also fall. HotKernel pools requests within each launch.
+  A tie fails. This check works independently of the optional `max_ttft_ms`
+  deadline for individual requests.
 
 If a candidate passes, HotKernel repeats the baseline after the search to check
 for performance drift. A recommendation must pass against both baseline runs.
 The second run must reproduce the first run's outputs.
+The codes `ttft` and `recheck_ttft` identify a missed first-token improvement
+against the initial and repeated baseline, respectively.
 
-In `adaptive`, HotKernel also restarts the leading eligible configuration.
+In `adaptive` and `decode`, HotKernel also restarts the leading eligible configuration.
 If verification fails, it records a `restart` failure and tries the next
 eligible configuration. A trial marked `confirmed` may still lack a restart.
 Always use the top-level `selected` to identify the verified configuration.

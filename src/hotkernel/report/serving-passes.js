@@ -1,5 +1,5 @@
 // Each point is a whole replay. The aggregate label uses the pooled measurements.
-function servingPasses(parent, add, baseline, trial, metric) {
+function servingPasses(parent, add, baseline, trial, metric, trialLabel) {
   const series = trial === baseline ? [baseline] : [trial, baseline];
   const { read } = metric;
   const format = (v) => (Number.isFinite(v) ? metric.format(v) : "—");
@@ -10,7 +10,7 @@ function servingPasses(parent, add, baseline, trial, metric) {
   const legend = series.map((t) => {
     const item = add(keys, "div");
     item.className = t === baseline && series.length > 1 ? "srv-reference" : "";
-    add(item, "span", t.name);
+    add(item, "span", trialLabel(t)).title = t.name;
     return add(item, "strong");
   });
   const label = add(keys, "span", "", "srv-inspect");

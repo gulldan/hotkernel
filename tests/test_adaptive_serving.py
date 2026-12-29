@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -14,9 +15,18 @@ from hotkernel.serving.architecture import (
     adaptive_trials,
     check_device,
     check_projection,
+    decode_trials,
     refine_budget,
 )
-from hotkernel.serving.plan import DENSE_WORKER, HEAD_WORKER, PREFILL_WORKER, Search, read_workload
+from hotkernel.serving.plan import (
+    DECODE_WORKER,
+    DENSE_WORKER,
+    HEAD_WORKER,
+    HEAD_WORKERS,
+    PREFILL_WORKER,
+    Search,
+    read_workload,
+)
 from hotkernel.serving.runner import Runner
 from hotkernel.serving.summary import describe_serving
 
@@ -96,6 +106,31 @@ def test_isolate_fusion_and_refine_prompt_budget(
     )
 
 
+def test_drafts_are_request_local_and_only_used_for_generation() -> None:
+    base = _baseline()
+    trials = decode_trials(_CONTROL, _WORK, base)
+    drafts = {
+        spec["method"]: spec for t in trials if (spec := t.settings.get("speculative_config"))
+    }
+    assert set(drafts) == {"ngram_gpu", "suffix"}
+    assert drafts["suffix"]["suffix_decoding_max_cached_requests"] == 0
+    assert drafts["suffix"]["suffix_decoding_corpus_tokens"] == 0
+    assert not any(t.settings["enable_prefix_caching"] for t in trials)
+    for trial in trials:
+        settings = trial.settings
+        assert settings["max_num_batched_tokens"] == 512
+        assert max(settings["compilation_config"]["prefill_cudagraph_capture_token_sizes"]) == 512
+        if settings.get("scheduling_policy") or settings.get("speculative_config"):
+            with pytest.raises(ValueError, match="Engine changed"):
+                check_device(settings, base["runtime"], _DEVICE)
+    base["runtime"]["device"]["sm"] = 80
+    assert not any(t.settings.get("worker_cls") for t in decode_trials(_CONTROL, _WORK, base))
+    base["metrics"]["intervals"] = 0
+    assert len(decode_trials(_CONTROL, _WORK, base)) == 1
+    base["quality"]["repeatable"] = 0
+    assert not decode_trials(_CONTROL, _WORK, base)
+
+
 def test_refuse_missing_shortlist() -> None:
     stats = {"eligible_layers": 2, "launched_shapes": 1, "head_shapes": 0, "shortlist": 32}
     with pytest.raises(ValueError, match="No active FP8"):
@@ -126,10 +161,12 @@ def _capture(trial: Trial, *, corrupt: bool) -> Record:
         counts = {"eligible_layers": 4, "launched_shapes": 2}
         if worker == PREFILL_WORKER:
             counts.update(prefill_shapes=1)
-        if worker == HEAD_WORKER:
+        if worker in HEAD_WORKERS:
             counts.update(head_shapes=1, shortlist=32)
         runtime["projections"] = counts
-    wall = {HEAD_WORKER: 0.2, PREFILL_WORKER: 0.4, DENSE_WORKER: 0.5}.get(worker, 0.6)
+    wall = {HEAD_WORKER: 0.2, PREFILL_WORKER: 0.4, DECODE_WORKER: 0.3, DENSE_WORKER: 0.5}.get(
+        worker, 0.6
+    )
     sample = {"id": "q", "first": 20, "elapsed": 100, "ids": [8 if corrupt else 9, 7]}
     run = {"peak": 1, "wall": wall, "samples": [sample]}
     return {
@@ -139,6 +176,41 @@ def _capture(trial: Trial, *, corrupt: bool) -> Record:
         "torch": "test",
         "gpu": "Test GPU",
     }
+
+
+def test_decode_search_checks_priority_and_time_to_first_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    search = replace(_SEARCH, experiment="decode", require_faster_ttft=True)
+    runner = Runner(tmp_path, _WORK, search, tmp_path)
+
+    def capture(trial: Trial, index: int) -> Record:
+        assert index >= 0
+        row = _capture(trial, corrupt="speculative_config" in trial.settings)
+        for key in ("scheduling_policy", "speculative_config"):
+            if key in trial.settings:
+                row["runtime"][key] = trial.settings[key]
+        if (
+            trial.settings.get("worker_cls") == DECODE_WORKER
+            and "scheduling_policy" in trial.settings
+        ):
+            row["runs"][0]["samples"][0]["first"] = 10
+        return row
+
+    monkeypatch.setattr(runner, "capture", capture)
+    data = runner.run()
+    validate_serving(data)
+    assert data["selected"] == "Priority + native prefill"
+    schema = Draft202012Validator(output_schema(CATALOG["optimize_serving"]))
+    schema.validate(describe_serving(data))
+    winner = next(t for t in data["trials"] if t["name"] == data["selected"])
+    assert winner["verification"]["metrics"]["ttft_p95_ms"] == 10
+    assert all(
+        t["status"] == "rejected" for t in data["trials"] if "speculative_config" in t["settings"]
+    )
+    winner["runtime"]["scheduling_policy"] = "fcfs"
+    with pytest.raises(ValueError, match="inconsistent"):
+        validate_serving(data)
 
 
 @pytest.mark.parametrize("drift", [False, True])

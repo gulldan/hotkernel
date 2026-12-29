@@ -15,7 +15,8 @@ from hotkernel.profiling.patterns import kernel_category
 from hotkernel.serving.prefix import overlaps
 
 ENGINES = ("vllm", "sglang")
-EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler", "nsight", "adaptive")
+GPU_EXPERIMENTS = ("adaptive", "decode")
+EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler", "nsight", *GPU_EXPERIMENTS)
 SGLANG_BACKENDS = (
     "auto",
     "flashinfer",
@@ -30,7 +31,9 @@ REPLAY_MODES = ("continuous", "fixed", "invariant")
 DENSE_WORKER = "hotkernel_dense.DenseWorker"
 PREFILL_WORKER = "hotkernel_dense.PrefillWorker"
 HEAD_WORKER = "hotkernel_dense.HeadWorker"
-PROJECTION_WORKERS = (DENSE_WORKER, PREFILL_WORKER, HEAD_WORKER)
+DECODE_WORKER = "hotkernel_dense.DecodeWorker"
+HEAD_WORKERS = (HEAD_WORKER, DECODE_WORKER)
+PROJECTION_WORKERS = (DENSE_WORKER, PREFILL_WORKER, *HEAD_WORKERS)
 MAX_CONCURRENCY = 64
 MIN_REPEATS = 2
 MAX_REPEATS = 10
@@ -219,6 +222,7 @@ class Search:
     seed: int = 42
     sglang_backend: str = "auto"
     sglang_memory_fraction: float | None = None
+    require_faster_ttft: bool = False
 
     def __post_init__(self) -> None:
         """Validate the common limits before starting any process."""
@@ -260,16 +264,21 @@ class Search:
             raise ValueError(msg)
 
     def _validate_experiment(self) -> None:
+        if not isinstance(self.require_faster_ttft, bool):
+            msg = "Use a boolean for require_faster_ttft."
+            raise TypeError(msg)
         if self.experiment not in EXPERIMENTS:
             msg = f"Choose one of {', '.join(EXPERIMENTS)} for experiment."
             raise ValueError(msg)
         if self.replay not in REPLAY_MODES or not _token(self.seed):
             msg = "Choose continuous, fixed or invariant replay and a nonnegative 31-bit seed."
             raise ValueError(msg)
-        if self.experiment == "adaptive" and (
+        if self.experiment in GPU_EXPERIMENTS and (
             self.engines != ("vllm",) or self.replay != "invariant"
         ):
-            msg = "The adaptive experiment requires engines=['vllm'] and invariant replay."
+            msg = (
+                f"The {self.experiment} experiment requires engines=['vllm'] and invariant replay."
+            )
             raise ValueError(msg)
         if self.experiment == "kernels" and (
             self.engines[0] != "vllm" or self.replay != "invariant"

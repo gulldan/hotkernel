@@ -92,6 +92,7 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     sglang_memory_fraction: float | None = None,
     kv_cache_mib: int | None = 1024,
     min_speedup: float = 1.03,
+    require_faster_ttft: bool = False,
     timeout: int = 600,
     save: str | None = None,
     evidence_dir: str | None = None,
@@ -115,6 +116,11 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     Adaptive can test prompt budgets, BF16 projections, fusion and an FP8
     shortlist with BF16 rescoring. Shortlisting can miss the best token.
     Use only for greedy replay and reject any changed token.
+    With the same restrictions, experiment=decode compares short-prompt
+    priority, native prompt processing, small-batch CUDA projections and
+    speculative decoding from each request's own token history. It does
+    not use reference answers to propose tokens. Check the first-token
+    and full-response tails for long prompts before accepting a priority policy.
     With vLLM and replay=invariant, tune also tests compatible BF16 CUDA
     projections. Use experiment=kernels with vLLM first to isolate projections,
     scheduling and both together.
@@ -130,7 +136,9 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     Set max_model_len for the tested window including the response budget.
     Require stable reference outputs, identical full responses, min_speedup
     in requests/s on every pass and no P95 regression. Recheck the baseline after a
-    provisional win. With max_ttft_ms or max_response_ms also require min_speedup
+    provisional win. Set require_faster_ttft=True to require a strictly lower
+    first-token p95 than both baseline launches, including on candidate restart.
+    With max_ttft_ms or max_response_ms also require min_speedup
     in on-time requests/s in every pass. Rank passing trials by that rate.
     Read diagnosis.comparison for failed checks and pass numbers.
     Use selected only with status=confirmed. Score task accuracy separately.
@@ -153,6 +161,7 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
             seed,
             sglang_backend,
             sglang_memory_fraction,
+            require_faster_ttft=require_faster_ttft,
         )
         path = Path(model).expanduser().resolve(strict=True)
         if not path.is_dir() or not (path / "config.json").is_file():

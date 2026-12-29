@@ -101,6 +101,7 @@ def command(worker: Path, request: Path, output: Path) -> list[str]:
         "hotkernel_dense.DenseWorker",
         "hotkernel_dense.PrefillWorker",
         "hotkernel_dense.HeadWorker",
+        "hotkernel_dense.DecodeWorker",
     ):
         module = Path(__file__).resolve().parents[1] / "src/hotkernel/workers/hotkernel_dense.py"
         plugin = [

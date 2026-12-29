@@ -85,8 +85,25 @@ def test_invalid_prefill_evidence_even_on_unspecified_path(value: object) -> Non
     assert not valid_projections(counts, prefill=True)
 
 
-def _adaptive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str = "") -> Record:
-    search = Search(("vllm",), 1, 2, 128, 0.2, 1.03, 30, experiment="adaptive", replay="invariant")
+def _adaptive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str = "",
+    *,
+    first_ms: tuple[int, int, int, int] | None = None,
+) -> Record:
+    search = Search(
+        ("vllm",),
+        1,
+        2,
+        128,
+        0.2,
+        1.03,
+        30,
+        experiment="adaptive",
+        replay="invariant",
+        require_faster_ttft=first_ms is not None,
+    )
     runner = Runner(tmp_path, _WORK, search, tmp_path)
     device = {"cuda": True, "sm": 80, "sms": 32, "shared_bytes": 65536, "l2_bytes": 4194304}
     control = search.trials(_WORK)[0]
@@ -103,7 +120,8 @@ def _adaptive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str = ""
             raise ValueError(msg)
         wall = 0.2 if baseline or (again and failure == "slow") else 0.1
         token = 8 if again and not baseline and failure == "drift" else 9
-        sample = {"id": "q", "first": 10, "elapsed": 50, "ids": [token, 7]}
+        first = 10 if first_ms is None else first_ms[(0 if baseline else 2) + int(again)]
+        sample = {"id": "q", "first": first, "elapsed": 50, "ids": [token, 7]}
         run = {"wall": wall, "samples": [sample], "peak": 1}
         return {
             "version": "test",
@@ -117,6 +135,53 @@ def _adaptive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str = ""
     result = runner.run()
     validate_serving(result)
     return result
+
+
+@pytest.mark.parametrize(
+    ("timings", "failures"),
+    [
+        ((10, 8, 10, 7), ["ttft"]),
+        ((10, 8, 12, 7), ["ttft"]),
+        ((10, 8, 8, 7), ["recheck_ttft"]),
+        ((10, 8, 7, 9), ["restart"]),
+        ((10, 8, 7, 6), []),
+    ],
+)
+def test_require_faster_first_token_on_each_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timings: tuple[int, int, int, int],
+    failures: list[str],
+) -> None:
+    result = _adaptive(tmp_path, monkeypatch, first_ms=timings)
+    assert result["require_faster_ttft"] is True
+    described = describe_serving(result)
+    comparison = described["diagnosis"]["comparison"]
+    assert comparison["failed_checks"] == failures
+    assert "Lower first-token p95 required" in described["summary"]
+    assert comparison["ttft_p95_ms"] == timings[2]
+    if failures:
+        assert result["selected"] is None
+        assert "First-token p95" in result["trials"][1]["reason"]
+        with pytest.raises(ValueError, match="inconsistent"):
+            validate_serving(result | {"require_faster_ttft": False})
+    else:
+        assert result["selected"] == comparison["name"]
+        assert comparison["restart"]["ttft_p95_ms"] == timings[3]
+        assert "restart 6.00 ms" in described["summary"]
+    assert "report" in render_report([result], str(tmp_path / "first-token.html"))
+
+
+def test_legacy_first_token_policy_and_invalid_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = _adaptive(tmp_path, monkeypatch)
+    assert result.pop("require_faster_ttft") is False
+    validate_serving(result)
+    assert result["selected"] is not None
+    for flag in [True, 0, "false", None]:
+        with pytest.raises(ValueError, match="inconsistent"):
+            validate_serving(result | {"require_faster_ttft": flag})
 
 
 @pytest.mark.parametrize("failure", ["all", "recheck", "restart", "slow", "drift"])

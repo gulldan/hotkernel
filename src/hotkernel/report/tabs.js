@@ -14,6 +14,7 @@ const titles = runs.map((r, i) => {
       }
       if (r.experiment === "prefix") return "Prefix test · " + r.requests;
       if (r.experiment === "scheduler") return "Prefill budgets";
+      if (r.experiment === "decode") return "Decode search";
       if (r.experiment === "adaptive") return "Adaptive vLLM";
       if (r.experiment === "nsight") return "CUDA tuning";
       if (r.experiment === "control")
@@ -54,6 +55,10 @@ const uniqueTitles = titles.map((title, index) => {
     }
   }
   const n = titles.slice(0, index + 1).filter((t) => t === title).length;
+  if (kinds[index] === "serving" && runs[index].experiment === "control") {
+    const engine = runs[index].trials[0].engine === "sglang" ? "SGLang" : "vLLM";
+    return engine + " control " + n;
+  }
   return (kinds[index] === "optimization" ? "Optimization" : title) + " · Run " + n;
 });
 const tabs = byId("tabs"),

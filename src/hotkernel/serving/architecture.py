@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from hotkernel.serving.measurement import best_confirmed, phase_metrics, valid_projections
 from hotkernel.serving.plan import (
+    DECODE_WORKER,
     DENSE_WORKER,
     HEAD_WORKER,
+    HEAD_WORKERS,
     PREFILL_WORKER,
     PROJECTION_WORKERS,
     Trial,
@@ -59,11 +62,11 @@ def check_projection(settings: Record, runtime: Record) -> None:
     if (
         not valid_projections(stats, prefill=worker == PREFILL_WORKER)
         or (worker != PREFILL_WORKER and "prefill_shapes" in stats)
-        or (worker != HEAD_WORKER and ("head_shapes" in stats or "shortlist" in stats))
+        or (worker not in HEAD_WORKERS and ("head_shapes" in stats or "shortlist" in stats))
     ):
         msg = "Missing or invalid CUDA projection counts."
         raise ValueError(msg)
-    if worker == HEAD_WORKER and (
+    if worker in HEAD_WORKERS and (
         type(stats.get("head_shapes")) is not int
         or stats["head_shapes"] != 1
         or type(stats.get("shortlist")) is not int
@@ -111,6 +114,58 @@ def adaptive_trials(control: Trial, workload: Workload, baseline: Record) -> lis
     return [*variants, *probes]
 
 
+def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[Trial]:
+    """Test request-local drafts and queue priority without changing the arrival stream."""
+    device = _device(baseline["runtime"])
+    if baseline["quality"]["repeatable"] != len(workload.limits):
+        return []
+    _, schedule, _ = projection_trials(control, workload)
+    settings = schedule.settings
+    cap = control.settings["max_num_batched_tokens"]
+    # Leave a slot for each active decode while admitting most prompts in one step.
+    width = workload.context_stats()["input_p95"] + settings["max_num_seqs"]
+    budget = min(cap, max(512, math.ceil(width / 256) * 256))
+    sizes = settings["compilation_config"]["prefill_cudagraph_capture_token_sizes"]
+    graphs = {
+        "prefill_cudagraph_capture_token_sizes": sorted({n for n in sizes if n < budget} | {budget})
+    }
+    common = settings | {
+        "max_num_batched_tokens": budget,
+        "compilation_config": settings["compilation_config"] | graphs,
+    }
+    priority = common | {"scheduling_policy": "priority"}
+    trials = [Trial("vllm", "Short prompts first", priority)]
+    if _dense(device) and device["sm"] >= _FP8_SM and baseline["metrics"]["intervals"]:
+        native = {"worker_cls": DECODE_WORKER}
+        trials.extend(
+            [
+                Trial("vllm", "Native prefill", common | native),
+                Trial("vllm", "Priority + native prefill", priority | native),
+                Trial("vllm", "Priority + dense CUDA", priority | {"worker_cls": HEAD_WORKER}),
+            ]
+        )
+    if baseline["metrics"]["intervals"] and device["cuda"]:
+        proposals = (
+            {
+                "method": "ngram_gpu",
+                "num_speculative_tokens": 3,
+                "prompt_lookup_min": 2,
+                "prompt_lookup_max": 5,
+            },
+            {
+                "method": "suffix",
+                "num_speculative_tokens": 4,
+                "suffix_decoding_max_cached_requests": 0,
+                "suffix_decoding_corpus_tokens": 0,
+            },
+        )
+        trials.extend(
+            Trial("vllm", f"Draft · {spec['method']}", priority | {"speculative_config": spec})
+            for spec in proposals
+        )
+    return trials
+
+
 def refine_budget(trials: list[Record]) -> Trial | None:
     """Retest the fastest eligible path with one change to prompt admission."""
     best = best_confirmed(trials)
@@ -141,8 +196,12 @@ def check_device(settings: Record, runtime: Record, expected: Record | None) -> 
         msg = "Serving device capabilities changed between trials."
         raise ValueError(msg)
     worker = settings.get("worker_cls")
+    for key in ("scheduling_policy", "speculative_config"):
+        if settings.get(key) != runtime.get(key):
+            msg = f"Engine changed the requested {key}."
+            raise ValueError(msg)
     if worker in PROJECTION_WORKERS and (
-        not _dense(device) or (worker == HEAD_WORKER and device["sm"] < _FP8_SM)
+        not _dense(device) or (worker in HEAD_WORKERS and device["sm"] < _FP8_SM)
     ):
         msg = "Projection worker is incompatible with the reported device."
         raise ValueError(msg)
@@ -165,9 +224,10 @@ def _describe(row: Record, device: Record) -> Record:
         "projection": {
             DENSE_WORKER: "dense",
             HEAD_WORKER: "dense",
+            DECODE_WORKER: "decode_only",
             PREFILL_WORKER: "grouped",
         }.get(worker, "engine"),
-        "head": "fp8_shortlist_bf16_rescore" if worker == HEAD_WORKER else "bf16",
+        "head": "fp8_shortlist_bf16_rescore" if worker in HEAD_WORKERS else "bf16",
         "status": row["status"],
     }
     if row["status"] == "failed":

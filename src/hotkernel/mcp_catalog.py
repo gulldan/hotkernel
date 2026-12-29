@@ -68,7 +68,7 @@ _GPU_TRIAL = _object(
     {
         "name": "string",
         "prefill_budget": "integer",
-        "projection": {"enum": ["engine", "dense", "grouped"]},
+        "projection": {"enum": ["engine", "dense", "grouped", "decode_only"]},
         "head": {"enum": ["bf16", "fp8_shortlist_bf16_rescore"]},
         "status": {"enum": ["baseline", "confirmed", "rejected", "failed"]},
     },
@@ -266,11 +266,11 @@ CATALOG = {
     ),
     "optimize_serving": Entry(
         "Tune LLM serving",
-        "Replay vLLM or SGLang traffic. Use adaptive for GPU-specific vLLM trials or "
-        "nsight to profile and retest hotspots.",
+        "Replay vLLM or SGLang. Use adaptive for GPU tuning, decode for priority and drafts, "
+        "or nsight for profiling.",
         _RUN,
         _SEARCH,
-        {"architecture": _SERVING_ARCHITECTURE},
+        {"architecture": _SERVING_ARCHITECTURE, "require_faster_ttft": "boolean"},
     ),
     "record": Entry(
         "Record a verification",
@@ -316,10 +316,13 @@ def _serving_options(fields: Schema) -> None:
     if "experiment" in fields:
         fields["experiment"].update(
             enum=list(plan.EXPERIMENTS),
-            description="For adaptive, set engines=['vllm'] and replay='invariant'.",
+            description="For adaptive or decode, set engines=['vllm'] and replay='invariant'.",
         )
         fields["seed"].update(minimum=0, maximum=plan.TOKEN_MAX)
         fields["min_speedup"]["exclusiveMinimum"] = 1
+        fields["require_faster_ttft"]["description"] = (
+            "Require first-token p95 below both baseline launches, including on restart."
+        )
 
 
 def _common_inputs(name: str, fields: Schema) -> None:
@@ -354,7 +357,7 @@ def constrain_inputs(tool: Tool) -> None:
     if tool.name == "optimize_serving":
         tool.parameters["if"] = {
             "required": ["experiment"],
-            "properties": {"experiment": {"const": "adaptive"}},
+            "properties": {"experiment": {"enum": list(plan.GPU_EXPERIMENTS)}},
         }
         tool.parameters["then"] = {
             "required": ["engines", "replay"],

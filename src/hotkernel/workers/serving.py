@@ -12,6 +12,7 @@ import shutil
 import sys
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
@@ -119,7 +120,7 @@ def _vllm(model: str, eos: int, settings: Record, seed: int = 42) -> tuple[Any, 
         generation_config="vllm",
         disable_log_stats=True,
         trust_remote_code=False,
-        **settings,
+        **deepcopy(settings),
     )
     runtime = AsyncLLM.from_engine_args(args)
 
@@ -136,7 +137,14 @@ def _vllm(model: str, eos: int, settings: Record, seed: int = 42) -> tuple[Any, 
         )
         timings = _Stream()
         final = None
-        async for chunk in runtime.generate({"prompt_token_ids": q["prompt"]}, params, rid):
+        priority = (
+            {"priority": len(q["prompt"])}
+            if settings.get("scheduling_policy") == "priority"
+            else {}
+        )
+        async for chunk in runtime.generate(
+            {"prompt_token_ids": q["prompt"]}, params, rid, **priority
+        ):
             if chunk.outputs:
                 timings.mark(len(chunk.outputs[0].token_ids))
             final = chunk
@@ -351,6 +359,7 @@ async def _measure(
         "hotkernel_dense.DenseWorker",
         "hotkernel_dense.PrefillWorker",
         "hotkernel_dense.HeadWorker",
+        "hotkernel_dense.DecodeWorker",
     ):
         (stats,) = await runtime.collective_rpc("projection_stats")
         if not stats["launched_shapes"]:
@@ -371,6 +380,13 @@ async def _measure(
         config = runtime.vllm_config.compilation_config
         fusion = getattr(getattr(config, "pass_config", None), "enable_qk_norm_rope_fusion", None)
         metadata["qk_rope_fusion"] = fusion if isinstance(fusion, bool) else None
+        if "scheduling_policy" in plan["settings"]:
+            metadata["scheduling_policy"] = runtime.vllm_config.scheduler_config.policy
+        if "speculative_config" in plan["settings"]:
+            spec = runtime.vllm_config.speculative_config
+            metadata["speculative_config"] = {
+                key: getattr(spec, key, None) for key in plan["settings"]["speculative_config"]
+            }
     return runs, metadata
 
 

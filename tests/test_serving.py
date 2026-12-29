@@ -97,6 +97,22 @@ def worker(monkeypatch: pytest.MonkeyPatch) -> Mock:
     return mock
 
 
+def test_mcp_can_reject_higher_throughput_with_unchanged_ttft(
+    options: Record, worker: Mock
+) -> None:
+    service = server._mcp_server(offline=True)
+    params = options | {"experiment": "control", "require_faster_ttft": True}
+    response = anyio.run(service.call_tool, "optimize_serving", params)
+    assert isinstance(response, types.CallToolResult)
+    assert not response.is_error
+    data = response.structured_content
+    assert data is not None
+    assert data["require_faster_ttft"] is True
+    assert data["selected"] is None
+    assert data["diagnosis"]["comparison"]["failed_checks"] == ["ttft"]
+    assert worker.call_count == 2
+
+
 def test_mcp_replay_and_private_evidence(options: Record, worker: Mock, tmp_path: Path) -> None:
     service = server._mcp_server(offline=True)
     saved = tmp_path / "trial.json"
@@ -244,6 +260,7 @@ def test_retain_reference(options: Record, worker: Mock, case: str) -> None:
         {"engines": ["unknown"]},
         {"min_speedup": 1},
         {"min_speedup": float("nan")},
+        {"require_faster_ttft": 1},
         {"max_ttft_ms": float("nan")},
         {"max_response_ms": float("inf")},
         {"max_ttft_ms": False},

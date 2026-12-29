@@ -39,6 +39,10 @@ or `experiment="tune"` to test scheduling and fusion. When the service has deadl
 `max_ttft_ms` and/or `max_response_ms` unchanged on each run. Check both raw and on-time
 requests/s on every pass and the baseline recheck. Never invent limits from the results.
 For vLLM with `replay="invariant"`, `tune` also tests BF16 CUDA projections.
+To test admission priority and speculative decoding, use `experiment="decode"`,
+`engines=["vllm"]` and `replay="invariant"`. Set `require_faster_ttft=True` when
+first-token p95 must fall. Compare long prompts separately. Verify rates and
+latencies against ordinary vLLM in separate control runs at the same load.
 For GPU-specific trials, use `experiment="adaptive"`, `engines=["vllm"]` and
 `replay="invariant"`. Read `architecture.device`, `architecture.priority`
 and `architecture.trials[].phases` for the evidence behind the choices.

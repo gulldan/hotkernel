@@ -17,10 +17,11 @@ from hotkernel.serving.architecture import (
     architecture_report,
     check_device,
     check_projection,
+    decode_trials,
     refine_budget,
 )
 from hotkernel.serving.measurement import best_confirmed, measure, verdict
-from hotkernel.serving.plan import Trial
+from hotkernel.serving.plan import GPU_EXPERIMENTS, Trial
 from hotkernel.serving.prefix import prefix_budget
 from hotkernel.serving.profile import read_profile
 
@@ -124,7 +125,7 @@ class Runner:
             "concurrency": self.search.concurrency,
             "repeats": self.search.repeats,
             "timeout_s": self.search.timeout,
-            **({"adaptive": True} if self.search.experiment == "adaptive" else {}),
+            **({"adaptive": True} if self.search.experiment in GPU_EXPERIMENTS else {}),
         }
         if batches is not None:
             plan["batches"] = batches
@@ -210,6 +211,14 @@ class Runner:
         path = self.directory / f"{index:02d}-{config.engine}-profile.nsight" / "trace.sqlite"
         row["nsight"] = read_profile(path, digest)
 
+    def _verdict(self, trial: Result, baseline: Result) -> None:
+        verdict(
+            trial,
+            baseline,
+            self.search.min_speedup,
+            require_faster_ttft=self.search.require_faster_ttft,
+        )
+
     def trial(self, trial: Trial, index: int, baseline: Result | None) -> Result:
         """Retain failures and keep them out of the ranking."""
         row = asdict(trial)
@@ -231,7 +240,7 @@ class Runner:
                 self.reference = responses
                 row.update(status="baseline", speedup=1.0, reason="Reference configuration")
             else:
-                verdict(row, baseline, self.search.min_speedup)
+                self._verdict(row, baseline)
         except _ChunkLimitError as exc:
             return {
                 **asdict(trial),
@@ -263,15 +272,15 @@ class Runner:
         baseline["recheck"] = self._repeat(config, len(trials))
         for row in trials:
             if row["status"] == "confirmed":
-                verdict(row, baseline, self.search.min_speedup)
-        if self.search.experiment == "adaptive":
+                self._verdict(row, baseline)
+        if self.search.experiment in GPU_EXPERIMENTS:
             index = len(trials) + 1
             while (best := best_confirmed(trials)) is not None:
                 chosen = Trial(best["engine"], best["name"], best["settings"])
                 if self.progress is not None:
                     self.progress(f"Verifying {chosen.name} in a fresh engine")
                 best["verification"] = self._repeat(chosen, index)
-                verdict(best, baseline, self.search.min_speedup)
+                self._verdict(best, baseline)
                 if best["status"] == "confirmed":
                     break
                 index += 1
@@ -279,7 +288,7 @@ class Runner:
     def _announce(self, trial: Trial, index: int, remaining: int) -> None:
         if self.progress is None:
             return
-        if self.search.experiment == "adaptive" and not index:
+        if self.search.experiment in GPU_EXPERIMENTS and not index:
             self.progress(f"Measuring {trial.name} to choose GPU trials")
         else:
             self.progress(f"Testing {trial.name} ({index + 1}/{index + 1 + remaining})")
@@ -300,8 +309,9 @@ class Runner:
                 self.progress(f"{config.name}  {outcome}")
             if not i and row["status"] == "failed":
                 break
-            if not i and self.search.experiment == "adaptive":
-                pending.extend(adaptive_trials(config, self.workload, row))
+            if not i and self.search.experiment in GPU_EXPERIMENTS:
+                plan = decode_trials if self.search.experiment == "decode" else adaptive_trials
+                pending.extend(plan(config, self.workload, row))
             if (
                 self.search.experiment == "nsight"
                 and config in configs
@@ -333,7 +343,7 @@ class Runner:
         trials = self._trials(configs)
         if trials[0]["status"] == "failed":
             return {"error": "Baseline failed. " + trials[0]["reason"], "trials": trials}
-        if self.search.experiment == "adaptive" and (probe := refine_budget(trials)):
+        if self.search.experiment in GPU_EXPERIMENTS and (probe := refine_budget(trials)):
             if self.progress is not None:
                 self.progress(f"Testing {probe.name} for the measured latency split")
             trials.append(self.trial(probe, len(trials), trials[0]))
@@ -351,7 +361,7 @@ class Runner:
             "kind": "serving",
             **(
                 {"architecture": architecture_report(trials)}
-                if self.search.experiment == "adaptive"
+                if self.search.experiment in GPU_EXPERIMENTS
                 else {}
             ),
             **({"latency_limits": self.limits} if self.limits is not None else {}),
@@ -369,6 +379,7 @@ class Runner:
             "context": self.workload.context_stats() | {"configured": self.search.context},
             "repeats": self.search.repeats,
             "min_speedup": self.search.min_speedup,
+            "require_faster_ttft": self.search.require_faster_ttft,
             "workload_sha256": self.workload.digest,
             "prefix": prefix_budget(
                 self.workload,

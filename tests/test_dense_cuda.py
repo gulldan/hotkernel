@@ -32,6 +32,8 @@ def test_projection_matches_every_bf16_bit(n: int, k: int) -> None:
         expected = matmul_persistent(x, weight.t())
         actual = torch.ops.hotkernel_dense.project(x, weight)
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), (m, n, k)
+        selective = torch.ops.hotkernel_dense.decode(x, weight)
+        assert torch.equal(selective.view(torch.int16), expected.view(torch.int16)), (m, n, k)
         grouped = torch.ops.hotkernel_dense.prefill(x, weight)
         assert torch.equal(grouped.view(torch.int16), expected.view(torch.int16)), (m, n, k)
         assert ((n, k) in dense._prefill_launched) == (m > 16)
