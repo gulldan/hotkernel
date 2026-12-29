@@ -3,6 +3,7 @@
 import torch
 import triton
 import triton.language as tl
+from packaging.version import Version
 from typing_extensions import override
 from vllm import _custom_ops, envs
 from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
@@ -219,6 +220,9 @@ class PrefillWorker(DenseWorker):
 
 # Only the isolated, greedy, single-rank serving benchmark may discard logits.
 _SHORTLIST = 32
+# Triton 3.5 introduced automatic padding for single-row BF16 dot products on CUDA.
+_RESCORE_ROWS = 1 if Version(triton.__version__) >= Version("3.5") else _ROW_TILE
+_RESCORE_COLS = 16
 _FP8_SM = 89
 _NVFP4_DEVICES = ((12, 0), (12, 1))
 _NVFP4_GROUP = 16
@@ -346,6 +350,27 @@ def _rank(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor) -> torch.
     return scores
 
 
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
+def _rescore(x, weight, ids, out, n, k, shortlist: tl.constexpr, bm: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
+    """Gather this request's candidates and write only their exact logits."""
+    row = tl.program_id(0)
+    pos = tl.program_id(1) * bn + tl.arange(0, bn)
+    token = tl.load(ids + row * shortlist + pos).to(tl.int32)
+    offsets = tl.arange(0, bk)
+    a = x + row * k + offsets
+    b = weight + token[:, None] * k + offsets[None, :]
+    # Preserve the BF16 reduction order in _linear, including its FP32 accumulator.
+    acc = tl.zeros((bm, bn), tl.float32)
+    for i in range(k // bk):
+        inputs = tl.load(a + i * bk)
+        candidates = tl.load(b + i * bk)
+        block = tl.broadcast_to(inputs[None, :], (bm, bk))
+        acc = tl.dot(block, tl.trans(candidates), acc)
+    lanes = tl.arange(0, bm)
+    destinations = tl.where(lanes == 0, row, 0)[:, None] * n + token[None, :]
+    tl.store(out + destinations, acc, mask=lanes[:, None] == 0)
+
+
 def _head(
     x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor
 ) -> torch.Tensor:
@@ -370,30 +395,28 @@ def _head(
         raise ValueError(msg)
     m, k = x.shape
     n = weight.shape[0]
-    # The same vocabulary row can occur in several shortlists. Bound the gathered matrix too.
-    if m > _ROW_TILE or m == 0 or m * _SHORTLIST * k >= _INDEX_LIMIT or not x.is_contiguous():
+    # With m <= 16, the validated n*k bound also covers m*n, m*k and m*shortlist.
+    if m > _ROW_TILE or m == 0 or not x.is_contiguous():
         return _project(x, weight)
     scores = _rank(x, packed, scales)
-    ids = torch.topk(scores, _SHORTLIST, dim=1, sorted=False).indices
-    rows = weight.index_select(0, ids.flatten())
-    logits = x.new_empty((m, m * _SHORTLIST))
-    _linear[(m, 1)](
+    ids = torch.topk(scores, _SHORTLIST, dim=1, sorted=False).indices.contiguous()
+    scores.fill_(-torch.inf)
+    _rescore[(m, _SHORTLIST // _RESCORE_COLS)](
         x,
-        rows,
-        logits,
-        m,
-        m * _SHORTLIST,
+        weight,
+        ids,
+        scores,
+        n,
         k,
-        _ROW_TILE,
         _SHORTLIST,
+        _RESCORE_ROWS,
+        _RESCORE_COLS,
         _K,
-        1,
-        num_warps=4,
-        num_stages=5,
+        num_warps=1 if _RESCORE_ROWS == 1 else 4,
+        num_stages=4 if _RESCORE_ROWS == 1 else 5,
     )
-    exact = logits.view(m, m, _SHORTLIST).diagonal(dim1=0, dim2=1).T
     _head_shapes.add((n, k))
-    return scores.fill_(-torch.inf).scatter_(1, ids, exact)
+    return scores
 
 
 _ops.define("head(Tensor x, Tensor weight, Tensor packed, Tensor scales) -> Tensor")

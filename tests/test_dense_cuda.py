@@ -112,9 +112,7 @@ def test_prefill_worker_only_groups_larger_inputs() -> None:
 
 
 @pytest.mark.parametrize("precision", ["FP8", "NVFP4"])
-def test_shortlist_rescores_with_original_weights(
-    monkeypatch: pytest.MonkeyPatch, precision: str
-) -> None:
+def test_shortlist_rescores_with_original_weights(precision: str) -> None:
     import torch  # noqa: PLC0415
 
     from hotkernel.workers import hotkernel_dense as dense  # noqa: PLC0415
@@ -160,11 +158,39 @@ def test_shortlist_rescores_with_original_weights(
     ):
         with pytest.raises(ValueError, match=f"{precision} output head"):
             dense._head(inputs, weight, matrix, factors)
-    # Exercise index overflow without allocating a matrix larger than GPU memory.
-    small = weight[:128]
+
+
+def test_shortlist_keeps_shared_candidates_in_their_own_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch  # noqa: PLC0415
+
+    from hotkernel.workers import hotkernel_dense as dense  # noqa: PLC0415
+
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 decoding requires SM 89 or later")
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    small = torch.randn((128, 256), device="cuda", dtype=torch.bfloat16, generator=generator)
+    inputs = small[:16].clone()
+    inputs[0].zero_()
+    inputs[1].copy_(inputs[-1])
+    factors = dense._pack_head(small)
+    expected = dense._project(inputs, small)
     monkeypatch.setattr(dense, "_INDEX_LIMIT", small.numel() + 1)
-    actual = dense._head(small[:16], small, packed[:128], scales[:128])
-    assert torch.equal(actual, dense._project(small[:16], small))
+    actual = dense._head(inputs, small, *factors)
+    keep = torch.isfinite(actual)
+    assert (keep.sum(dim=1) == dense._SHORTLIST).all()
+    assert torch.equal(actual[keep].view(torch.int16), expected[keep].view(torch.int16))
+    assert torch.isneginf(actual[~keep]).all()
+    monkeypatch.setattr(dense, "_RESCORE_ROWS", 16)
+    padded = dense._head(inputs, small, *factors)
+    assert torch.equal(actual.view(torch.int16), padded.view(torch.int16))
+    strided = inputs.repeat_interleave(2, dim=0)[::2]
+    full = dense._head(strided, small, *factors)
+    assert torch.equal(full.view(torch.int16), expected.view(torch.int16))
+    monkeypatch.setattr(dense, "_INDEX_LIMIT", small.numel())
+    with pytest.raises(ValueError, match="output head"):
+        dense._head(inputs, small, *factors)
 
 
 def test_nvfp4_requires_supported_device_and_both_aligned_dimensions(
