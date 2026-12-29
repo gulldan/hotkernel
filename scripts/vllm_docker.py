@@ -70,6 +70,8 @@ def _nsight(output: Path) -> list[str]:
         msg = "Nsight Systems executable not found in a Linux target directory."
         raise RuntimeError(msg)
     host = target.with_name(target.name.replace("target-", "host-", 1))
+    if target.name == "target-linux-sbsa-armv8" and not host.is_dir():
+        host = target.with_name("host-linux-armv8")
     root = "/opt/hotkernel/nsight"
     return [
         *_mount(target, f"{root}/{target.name}"),
