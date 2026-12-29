@@ -848,6 +848,63 @@ def test_paired_summary_compares_the_restart_to_the_repeated_control(
     assert paired["faster_ttft_passes"] == 2
     assert paired["minimum_speedup"] == pytest.approx(2)
     assert paired["speedup"] == pytest.approx(1.4 / 0.6)
+    assert "long_prompts" not in paired
+
+
+def test_long_prompt_delay_includes_ties_and_pairs_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queries = [
+        {"id": str(i), "prompt": [1] * length, "limit": 4}
+        for i, length in enumerate((10, 20, 30, 100, 100))
+    ]
+    work = read_workload(json.dumps({"eos": 7, "queries": queries}).encode(), 4096, 1, offline=True)
+    runner = Runner(tmp_path, work, _SEARCH, tmp_path)
+    seen = set()
+
+    def capture(trial: Trial, index: int) -> Record:
+        assert index >= 0
+        data = _capture(trial, corrupt=False)
+        restart = trial.name in seen
+        seen.add(trial.name)
+        base = "worker_cls" not in trial.settings
+        first = 50 if restart and base else 20
+        run = data["runs"][0]
+        sample = run["samples"][0]
+        runs = []
+        for latency in (first, first if base else 40):
+            samples = [
+                sample | {"id": key, "first": latency if size == 100 else 5}
+                for key, size in work.lengths.items()
+            ]
+            runs.append(run | {"samples": samples if not runs else samples[::-1]})
+        data["runs"] = runs
+        return data
+
+    monkeypatch.setattr(runner, "capture", capture)
+    result = describe_serving(runner.run())
+    validate_serving(result)
+    paired = result["diagnosis"]["comparison"]["paired"]
+    assert paired["long_prompts"] == {
+        "prompts": 2,
+        "input_min": 100,
+        "faster_ttft_passes": 2,
+        "worst_delta_ms": 20,
+    }
+    row = next(t for t in result["trials"] if t["name"] == result["selected"])
+    tail = row["verification"].pop("long_prompts")
+    with pytest.raises(ValueError, match="inconsistent"):
+        validate_serving(result)
+    for change in (
+        {"input_min": 20},
+        {"prompts": 1},
+        {"ttft_p95_by_pass_ms": [1, -1]},
+        {"ttft_p95_by_pass_ms": [1, 1000]},
+        {"ttft_p95_by_pass_ms": [1]},
+    ):
+        row["verification"]["long_prompts"] = tail | change
+        with pytest.raises(ValueError, match="inconsistent"):
+            validate_serving(result)
 
 
 @pytest.mark.parametrize("drift", [False, True])

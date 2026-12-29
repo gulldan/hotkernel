@@ -768,6 +768,15 @@ If verification fails, it records a `restart` failure and tries the next
 eligible configuration. A trial marked `confirmed` may still lack a restart.
 Always use the top-level `selected` to identify the verified configuration.
 
+**Check the longest inputs.** A queue that favors short prompts can improve
+overall latency while delaying long requests. HotKernel tracks prompts at or
+above the 95th percentile of input length, including ties. It reports this
+group when the cutoff exceeds the median and covers at least two prompts.
+`diagnosis.comparison.paired.long_prompts` counts passes with a lower
+first-token p95 for this group. The restart is paired with the second baseline.
+A positive `worst_delta_ms` means at least one paired pass slowed down.
+This diagnostic leaves the selection criteria unchanged.
+
 A response that reaches its token limit without an end token counts as a limit hit.
 Exact agreement covers only the generated tokens. Concurrent batches can change
 even greedy outputs. The report also counts how many prompts with stable baseline

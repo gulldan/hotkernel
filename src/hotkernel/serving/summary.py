@@ -42,7 +42,7 @@ def _paired_passes(base: Result, trial: Result) -> Result:
     controls = base["rounds"] + base["recheck"]["rounds"]
     attempts = trial["rounds"] + trial["verification"]["rounds"]
     pairs = list(zip(controls, attempts, strict=True))
-    return {
+    summary: Result = {
         "passes": len(pairs),
         "faster_ttft_passes": sum(
             after["ttft_p95_ms"] < before["ttft_p95_ms"] for before, after in pairs
@@ -52,6 +52,18 @@ def _paired_passes(base: Result, trial: Result) -> Result:
         ),
         "speedup": sum(row["wall_s"] for row in controls) / sum(row["wall_s"] for row in attempts),
     }
+    if tail := base.get("long_prompts"):
+        key = "ttft_p95_by_pass_ms"
+        before = tail[key] + base["recheck"]["long_prompts"][key]
+        after = trial["long_prompts"][key] + trial["verification"]["long_prompts"][key]
+        changes = [b - a for a, b in zip(before, after, strict=True)]
+        summary["long_prompts"] = {
+            "input_min": tail["input_min"],
+            "prompts": tail["prompts"],
+            "faster_ttft_passes": sum(delta < 0 for delta in changes),
+            "worst_delta_ms": max(changes),
+        }
+    return summary
 
 
 def _comparison(result: Result, trial: Result) -> Result:
@@ -450,6 +462,12 @@ def _adaptive(result: Result, facts: Result) -> list[str]:
                 f"Paired passes · {pairs['minimum_speedup']:.3f}\N{MULTIPLICATION SIGN} minimum · "
                 f"lower first-token p95 in {pairs['faster_ttft_passes']}/{pairs['passes']}"
             )
+            if tail := pairs.get("long_prompts"):
+                lines.append(
+                    f"Long inputs · {tail['prompts']:,} prompts ≥ {tail['input_min']:,} tokens · "
+                    f"lower first-token p95 in {tail['faster_ttft_passes']}/{pairs['passes']} · "
+                    f"worst change {tail['worst_delta_ms']:+.1f} ms"
+                )
             if result.get("experiment") in DECODE_EXPERIMENTS:
                 policy = row["settings"].get("scheduling_policy")
                 order = "short prompts first" if policy == "priority" else "arrival order"

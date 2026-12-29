@@ -238,6 +238,24 @@ def _divergence(responses: list[Tokens], reference: list[Tokens]) -> Result:
     }
 
 
+def _long_prompts(runs: list[Result], workload: Workload) -> Result | None:
+    """Track a fixed set of request IDs even when their completion order changes."""
+    context = workload.context_stats()
+    minimum = math.ceil(context["input_p95"])
+    if minimum <= context["input_p50"]:
+        return None
+    ids = {key for key, length in workload.lengths.items() if length >= minimum}
+    if len(ids) <= 1:
+        return None
+    return {
+        "input_min": minimum,
+        "prompts": len(ids),
+        "ttft_p95_by_pass_ms": [
+            _p95([s["first"] for s in run["samples"] if s["id"] in ids]) for run in runs
+        ],
+    }
+
+
 def measure(  # noqa: PLR0913 -- explicit replay contract and optional client limits
     raw: Result,
     workload: Workload,
@@ -264,6 +282,8 @@ def measure(  # noqa: PLR0913 -- explicit replay contract and optional client li
     }
     if workload.groups:
         stats["categories"] = _categories(runs, workload, responses, reference or responses, limits)
+    if (tail := _long_prompts(runs, workload)) is not None:
+        stats["long_prompts"] = tail
     return stats, responses
 
 

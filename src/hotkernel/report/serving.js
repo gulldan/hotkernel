@@ -958,6 +958,17 @@ function showServing(run, runIndex) {
           wins / passes,
           false,
         );
+        const tail = paired.long_prompts;
+        if (tail) {
+          const faster = tail.faster_ttft_passes;
+          detailLine(
+            stats,
+            "Lower first-token p95 at ≥ " + count(tail.input_min) + "\u00a0tokens",
+            ratio(faster, passes),
+            faster / passes,
+            tail.worst_delta_ms > 0,
+          );
+        }
       }
     }
     detailLine(

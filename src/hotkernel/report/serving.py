@@ -15,6 +15,7 @@ from hotkernel.serving.plan import EXPERIMENTS, GPU_EXPERIMENTS
 from hotkernel.serving.profile import valid_profile
 
 Record = dict[str, Any]
+_MS_PER_SECOND = 1000
 
 
 def _count(value: object) -> bool:
@@ -134,12 +135,34 @@ def _stable(quality: Record, data: Record) -> bool:
     )
 
 
+def _long_prompts(trial: Record, data: Record) -> bool:
+    base = data["trials"][0]
+    if "long_prompts" not in base:
+        return "long_prompts" not in trial
+    tail = trial["long_prompts"]
+    context = data["context"]
+    values = tail["ttft_p95_by_pass_ms"]
+    return bool(
+        _count(tail["input_min"])
+        and context["input_p50"] < tail["input_min"] == math.ceil(context["input_p95"])
+        and _count(tail["prompts"])
+        and 1 < tail["prompts"] == base["long_prompts"]["prompts"] <= data["requests"] // 2
+        and isinstance(values, list)
+        and len(values) == data["repeats"]
+        and all(
+            nonnegative(v) and 0 < v <= run["wall_s"] * _MS_PER_SECOND
+            for v, run in zip(values, trial["rounds"], strict=True)
+        )
+    )
+
+
 def _measurements(trial: Record, data: Record) -> bool:
     requests, repeats = data["requests"], data["repeats"]
     total = requests * repeats
     metrics, quality = trial["metrics"], trial["quality"]
     return bool(
         _metrics(metrics, total)
+        and _long_prompts(trial, data)
         and isinstance(trial["rounds"], list)
         and len(trial["rounds"]) == repeats
         and all(_metrics(row, requests) for row in trial["rounds"])
