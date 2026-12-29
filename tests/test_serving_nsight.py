@@ -176,6 +176,40 @@ def test_reject_invalid_or_conflicting_grid_evidence(
     assert "error" in explain_result(replay["save"])
 
 
+def test_fusion_advice_compares_measured_tails_across_kinds(
+    replay: Row, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(process, "run", _worker)
+    data = optimize_serving(**replay)
+    profile = data["trials"][0]["nsight"]
+    norm = profile["fusion_candidates"][0]
+    epilogue = {
+        "kind": "epilogue",
+        "kernels": ["gemm", "gelu"],
+        "stream": 8,
+        "repeats": 3,
+        "total_us": 192,
+    }
+    profile["fusion_candidates"] = [epilogue, norm]
+
+    def advice() -> Row:
+        Path(replay["save"]).write_text(json.dumps(data), encoding="utf-8")
+        result = suggest_optimizations(replay["save"], variant="baseline")
+        return next(a for a in result["actions"] if a["kind"] == "fusion")
+
+    assert advice()["chain"] == norm
+    epilogue["epilogue_us"] = 1
+    assert advice()["chain"] == norm
+    epilogue["epilogue_us"] = 90
+    tip = advice()
+    assert tip["chain"] == epilogue
+    assert "Epilogue · 34.09% of summed kernel time" in tip["evidence"]
+    assert "tested" not in tip
+    norm["epilogue_us"] = 1
+    Path(replay["save"]).write_text(json.dumps(data), encoding="utf-8")
+    assert "error" in explain_result(replay["save"])
+
+
 def test_profile_search_through_mcp(replay: Row, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(process, "run", _worker)
     service = server._mcp_server(offline=True)

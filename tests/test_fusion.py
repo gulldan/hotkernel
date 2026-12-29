@@ -131,6 +131,22 @@ def test_no_epilogue_cost_inferred_from_incomplete_evidence() -> None:
     assert "took" not in tip.evidence
 
 
+def test_fusion_rank_excludes_producer_time_and_preserves_full_chain() -> None:
+    stats = Patterns()
+    for start in (0, 200_000):
+        stats.add(start, start + 100_000, "kernel", 1, "gemm")
+        stats.add(start + 100_000, start + 101_000, "kernel", 1, "bias")
+        stats.add(start + 101_000, start + 102_000, "kernel", 1, "gelu")
+        stats.add(start + 110_000, start + 115_000, "kernel", 2, "sigmoid")
+        stats.add(start + 115_000, start + 120_000, "kernel", 2, "mul")
+    pointwise, epilogue = stats.summary()["fusion_candidates"]
+    assert pointwise["kernels"] == ["sigmoid", "mul"]
+    assert pointwise["total_us"] == 20
+    assert epilogue["kernels"] == ["gemm", "bias", "gelu"]
+    assert epilogue["total_us"] == 204
+    assert epilogue["epilogue_us"] == 4
+
+
 def test_add_does_not_assume_a_bias_vector() -> None:
     tip = _advice("gemm", "CUDAFunctor_add<float>")
     assert "torch.addmm" in tip["change"]

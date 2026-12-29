@@ -293,7 +293,15 @@ class Patterns:
             kind = fusion_kind(key[2]) if fusion else None
             if not fusion or kind is not None:
                 candidates.append((key, seq, kind))
-        candidates.sort(key=lambda it: (-it[1].duration, -it[1].repeats, it[0][2]))
+        # A long GEMM does not make its bias addition an expensive fusion target.
+        candidates.sort(
+            key=lambda it: (
+                -it[1].tail_ns if it[2] == "epilogue" else -it[1].duration,
+                -it[1].duration,
+                -it[1].repeats,
+                it[0][2],
+            )
+        )
         rows: list[_Result] = []
         selected: list[_Key] = []
         for (scope, graph, names), seq, kind in candidates:

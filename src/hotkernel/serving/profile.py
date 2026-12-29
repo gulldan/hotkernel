@@ -65,6 +65,11 @@ def read_profile(path: Path, output_digest: str) -> Row:
     }
 
 
+def fusion_time_us(row: Row) -> float:
+    """Rank the work targeted by fusion, excluding the matrix or convolution producer."""
+    return float(row.get("epilogue_us", 0) if row["kind"] == "epilogue" else row["total_us"])
+
+
 def _valid_chain(row: Row, total: int) -> bool:
     names = row["kernels"]
     return bool(
@@ -78,7 +83,14 @@ def _valid_chain(row: Row, total: int) -> bool:
         and row["repeats"] > 1
         and nonnegative(row["total_us"])
         and 0 < row["total_us"] <= total / 1000
-        and ("epilogue_us" not in row or 0 < row["epilogue_us"] < row["total_us"])
+        and (
+            "epilogue_us" not in row
+            or (
+                row["kind"] == "epilogue"
+                and nonnegative(row["epilogue_us"])
+                and 0 < row["epilogue_us"] < row["total_us"]
+            )
+        )
     )
 
 

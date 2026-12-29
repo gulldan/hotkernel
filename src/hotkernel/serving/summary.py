@@ -8,7 +8,7 @@ from hotkernel.profiling.labels import nsight_label, short_kernel_name
 from hotkernel.serving.advice import recommendations, shortlist_warning, small_grid_target
 from hotkernel.serving.latency import below_goodput_passes, limits_label, missed_both
 from hotkernel.serving.measurement import below_target_passes, failed_checks
-from hotkernel.serving.profile import kernel_comparison
+from hotkernel.serving.profile import fusion_time_us, kernel_comparison
 
 Result = dict[str, Any]
 _HALF = 0.5
@@ -362,7 +362,7 @@ def _execution(trials: list[Result]) -> list[str]:
             if target := small_grid_target(profile):
                 lines.append(f"Test smaller output tiles · {target[1]}")
             if chains := profile["fusion_candidates"]:
-                seq = chains[0]
+                seq = max(chains, key=fusion_time_us)
                 chain = " → ".join(map(nsight_label, seq["kernels"]))
                 bound = "at least " if profile["sequence_limit_reached"] else ""
                 lines.append(f"Check fusion · {chain} · {bound}{seq['repeats']:,} repetitions")

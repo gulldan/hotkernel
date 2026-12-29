@@ -408,8 +408,10 @@ Missing kernels, mixed devices or a replay mismatch stop the search.
 | Prompt lengths and concurrency | Vary the prefill token budget separately |
 
 Open **CUDA kernels** to see the five largest shares of summed kernel time.
-Expand a symbol for its full name. **Fusion** shows a possible chain. Confirm
-data dependencies and intermediate consumers before changing code. A requested
+Expand a symbol for its full name. **Fusion** ranks chains by measured kernel
+time. For a matmul or convolution, only the following operations count toward
+the rank. This time is not a speedup estimate. Confirm data dependencies
+and intermediate consumers before changing code. A requested
 compiler pass alone cannot establish that the engine fused a layer.
 
 Only unprofiled passes count toward speedup. A provisional winner must match

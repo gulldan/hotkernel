@@ -12,7 +12,7 @@ from hotkernel.profiling.patterns import kernel_category
 from hotkernel.profiling.pipeline import fusion_experiment
 from hotkernel.serving.latency import limits_label, missed_both
 from hotkernel.serving.plan import DENSE_WORKER
-from hotkernel.serving.profile import trace_source
+from hotkernel.serving.profile import fusion_time_us, trace_source
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -424,14 +424,18 @@ def _cuda(data: Row, source: Row) -> Iterator[Row]:
     profile = source["nsight"]
     yield _kernel_check(data, source)
     if chains := profile["fusion_candidates"]:
-        seq = next((c for c in chains if c["kind"] == "norm_rope"), chains[0])
+        seq = max(chains, key=fusion_time_us)
         proposal = fusion_experiment(seq, truncated=profile["sequence_limit_reached"])
-        share = 100_000 * seq["total_us"] / profile["total_gpu_time_ns"]
+        share = 100_000 * fusion_time_us(seq) / profile["total_gpu_time_ns"]
+        evidence = f"{source['name']} · {proposal.evidence}"
+        if share:
+            scope = "Epilogue" if seq["kind"] == "epilogue" else "Chain"
+            evidence += f" {scope} · {share:.2f}% of summed kernel time."
         yield {
             **_action(
                 "fusion",
                 proposal.title,
-                f"{source['name']} · {proposal.evidence} {share:.1f}% of summed kernel time.",
+                evidence,
                 proposal.change,
                 proposal.verify,
                 _NSIGHT,
