@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from jsonschema import Draft202012Validator
 
+from hotkernel.explain import explain_result
 from hotkernel.mcp_catalog import CATALOG, output_schema
 from hotkernel.report.serving import validate_serving
 from hotkernel.serving.architecture import (
@@ -18,6 +19,7 @@ from hotkernel.serving.architecture import (
     decode_trials,
     nvfp4_trials,
     refine_budget,
+    refine_packing,
 )
 from hotkernel.serving.plan import (
     DECODE_WORKER,
@@ -49,6 +51,8 @@ _WORK = read_workload(
 _SEARCH = Search(("vllm",), 1, 2, 4096, 0.5, 1.03, 120, experiment="adaptive", replay="invariant")
 (_CONTROL,) = _SEARCH.trials(_WORK)
 _DEVICE = {"cuda": True, "sm": 121, "sms": 48, "shared_bytes": 101376, "l2_bytes": 25165824}
+_PACKING = {"additional_config": {"hotkernel_pack_bf16": True}}
+_PACKED_COUNTS = {"packed_layers": 3, "packed_shapes": 2, "packed_bytes": 6400}
 
 
 def _baseline() -> Record:
@@ -169,6 +173,61 @@ def test_refuse_missing_shortlist() -> None:
         check_projection({}, {"projections": stats})
 
 
+@pytest.mark.parametrize(
+    "worker", [DENSE_WORKER, PREFILL_WORKER, HEAD_WORKER, NVFP4_WORKER, DECODE_WORKER]
+)
+def test_packing_preserves_the_best_confirmed_worker_and_scheduler(worker: str) -> None:
+    settings = _CONTROL.settings | {"worker_cls": worker, "scheduling_policy": "priority"}
+    best = dict(_baseline(), status="confirmed", name="Winner", speedup=1.2, settings=settings)
+    rejected = dict(best, status="rejected", speedup=2.0)
+    assert refine_packing([rejected]) is None
+    trial = refine_packing([rejected, best])
+    assert trial is not None
+    assert trial.settings == settings | _PACKING
+    assert "additional_config" not in settings
+    for blocked in (
+        _CONTROL.settings,
+        settings | {"worker_cls": "external"},
+        settings | {"additional_config": {}},
+        settings | {"additional_config": {"custom": True}},
+        trial.settings,
+    ):
+        assert refine_packing([best, dict(best, settings=blocked, speedup=1.3)]) is None
+    for intervals in (0, -1):
+        assert refine_packing([dict(best, metrics={"intervals": intervals})]) is None
+
+
+def test_require_consistent_packing_counters_only_when_enabled() -> None:
+    settings = {"worker_cls": DENSE_WORKER}
+    plain = {"eligible_layers": 4, "launched_shapes": 2}
+    packed = plain | _PACKED_COUNTS
+    check_projection(settings | _PACKING, {"projections": packed})
+    check_projection(settings, {"projections": plain})
+    with pytest.raises(ValueError, match="packed BF16"):
+        check_projection(_PACKING, {})
+    for key, value in _PACKED_COUNTS.items():
+        with pytest.raises(ValueError, match="packed BF16"):
+            check_projection(settings, {"projections": plain | {key: value}})
+        incomplete = {k: v for k, v in packed.items() if k != key}
+        with pytest.raises(ValueError, match="packed BF16"):
+            check_projection(settings | _PACKING, {"projections": incomplete})
+    for invalid in (
+        {"packed_layers": 0},
+        {"packed_layers": 3.0},
+        {"packed_layers": 5, "packed_bytes": 8000},
+        {"packed_layers": 1},
+        {"packed_shapes": 0},
+        {"packed_shapes": True},
+        {"packed_shapes": 3},
+        {"packed_bytes": 4700},
+        {"packed_bytes": 4800},
+        {"packed_bytes": 6500},
+        {"packed_bytes": 6400.0},
+    ):
+        with pytest.raises(ValueError, match="packed BF16"):
+            check_projection(settings | _PACKING, {"projections": packed | invalid})
+
+
 def test_refuse_inconsistent_device_and_fusion() -> None:
     runtime = _baseline()["runtime"]
     assert check_device(_CONTROL.settings, runtime, None) == _DEVICE
@@ -193,6 +252,8 @@ def _capture(trial: Trial, *, corrupt: bool) -> Record:
             counts.update(head_shapes=1, shortlist=32)
         if worker == NVFP4_WORKER:
             counts.update(nvfp4_shapes=1)
+        if trial.settings.get("additional_config") == _PACKING["additional_config"]:
+            counts.update(_PACKED_COUNTS)
         runtime["projections"] = counts
     wall = {HEAD_WORKER: 0.2, PREFILL_WORKER: 0.4, DECODE_WORKER: 0.3, DENSE_WORKER: 0.5}.get(
         worker, 0.6
@@ -273,6 +334,87 @@ def test_nvfp4_rejects_a_changed_token_even_on_restart(
     assert "NVFP4" in described["summary"]
 
 
+@pytest.mark.parametrize(
+    ("experiment", "worker"), [("adaptive", HEAD_WORKER), ("decode", NVFP4_WORKER)]
+)
+@pytest.mark.parametrize("drift", [False, True])
+def test_packing_finalist_requires_every_token_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, experiment: str, worker: str, *, drift: bool
+) -> None:
+    runner = Runner(tmp_path, _WORK, replace(_SEARCH, experiment=experiment), tmp_path)
+    launches = 0
+
+    def capture(trial: Trial, index: int) -> Record:
+        nonlocal launches
+        row = _capture(trial, corrupt=False)
+        settings = trial.settings
+        for key in ("scheduling_policy", "speculative_config"):
+            if key in settings:
+                row["runtime"][key] = settings[key]
+        run = row["runs"][0]
+        if settings.get("worker_cls") == DECODE_WORKER:
+            run["wall"] = 0.18
+        if settings.get("worker_cls") == NVFP4_WORKER:
+            run["wall"] = 0.16
+        # Only the packed trial beats the faster baseline recheck.
+        if index and settings == _CONTROL.settings:
+            run["wall"] = 0.15
+        if "additional_config" in settings:
+            launches += 1
+            run["wall"] = 0.125
+            if drift and launches == 2:
+                row["runs"][1] = run | {"samples": [run["samples"][0] | {"ids": [8, 7]}]}
+        return row
+
+    monkeypatch.setattr(runner, "capture", capture)
+    data = describe_serving(runner.run())
+    validate_serving(data)
+    packed = data["trials"][-1]
+    assert launches == 2
+    assert packed["settings"]["worker_cls"] == worker
+    assert packed["quality"]["matches"] == 2
+    assert packed["verification"]["quality"]["matches"] == (1 if drift else 2)
+    assert packed["status"] == ("rejected" if drift else "confirmed")
+    assert data["selected"] == (None if drift else packed["name"])
+    assert data["status"] == ("keep_baseline" if drift else "confirmed")
+    if drift:
+        assert "Fresh engine" in packed["reason"]
+    trials = data["architecture"]["trials"]
+    assert all("packing" not in t for t in trials[:-1])
+    assert trials[-1]["packing"] == {"layers": 3, "shapes": 2, "extra_bytes": 6400}
+    assert packed["verification"]["packing"] == trials[-1]["packing"]
+    schema = Draft202012Validator(output_schema(CATALOG["optimize_serving"]))
+    schema.validate(data)
+    path = tmp_path / "packed.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert explain_result(str(path)) == data
+    _reject_packing_edits(path)
+    del trials[-1]["packing"]["extra_bytes"]
+    assert not schema.is_valid(data)
+
+
+def _reject_packing_edits(path: Path) -> None:
+    inconsistent = json.loads(path.read_bytes())
+    inconsistent["trials"][-1]["runtime"]["projections"]["packed_bytes"] += 1600
+    path.write_text(json.dumps(inconsistent), encoding="utf-8")
+    assert "error" in explain_result(str(path))
+    inconsistent["architecture"]["trials"][-1]["packing"]["extra_bytes"] += 1600
+    path.write_text(json.dumps(inconsistent), encoding="utf-8")
+    assert "error" in explain_result(str(path))
+
+
+def test_restart_must_use_the_same_packed_buffer_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = Runner(tmp_path, _WORK, _SEARCH, tmp_path)
+    trial = replace(_CONTROL, settings=_CONTROL.settings | _PACKING | {"worker_cls": DENSE_WORKER})
+    raw = _capture(trial, corrupt=False)
+    monkeypatch.setattr(runner, "capture", lambda *_: raw)
+    initial = {"layers": 3, "shapes": 2, "extra_bytes": 6400}
+    raw["runtime"]["projections"]["packed_bytes"] += 1600
+    assert "coverage changed" in runner._repeat(trial, 1, packing=initial)["error"]
+
+
 @pytest.mark.parametrize("drift", [False, True])
 def test_verify_top_choice_or_retry_next(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, drift: bool
@@ -302,7 +444,8 @@ def test_verify_top_choice_or_retry_next(
     assert winner["settings"]["worker_cls"] == (PREFILL_WORKER if drift else HEAD_WORKER)
     assert winner["verification"]["quality"]["matches"] == 2
     heads = [t for t in result["trials"] if t["settings"].get("worker_cls") == HEAD_WORKER]
-    assert len(heads) == 2
+    assert len(heads) == 3
+    assert heads[2]["settings"] == heads[0]["settings"] | _PACKING
     assert (
         heads[1]["settings"]["max_num_batched_tokens"]
         == heads[0]["settings"]["max_num_batched_tokens"] // 2

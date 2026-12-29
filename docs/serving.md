@@ -324,6 +324,30 @@ If the fastest passing trial uses native prefill with FP8 ranking
 (`DecodeWorker`), it runs one more trial with NVFP4 ranking. The scheduler
 and token budget stay fixed.
 
+### Reversible BF16 packing
+
+In `adaptive` and `decode`, HotKernel retests a winning projection with the same
+scheduler and output head. For up to 16 input rows, a CUDA kernel restores the
+original BF16 bits in registers before multiplication. Each group of 64 weights
+uses 100 bytes instead of 128. The sign and mantissa are unchanged. Four-bit
+codes select one of 12 consecutive exponents or four group-specific exceptions.
+Layers that need more exceptions or fail the bitwise projection check keep
+their original path.
+
+The original weights remain available for longer prompts. The packed copy
+adds 78.125% of the weight size of each packed layer. Check
+`architecture.trials[].packing` for the layer count, distinct shapes dispatched
+and extra buffer bytes. Shape counts include warmup and graph capture. Use a
+warmed Systems trace to verify `_packed_linear` during the measured pass.
+Buffer size excludes temporary workspace and allocator overhead.
+The worker reserves any explicit KV budget and caps extra buffers at half the
+remaining headroom. Shared weights, biased layers and LoRA are excluded.
+
+The weight conversion is lossless. A change of compiler, GPU or tile shape
+can still affect floating-point accumulation. HotKernel checks the compiled
+projection against invariant vLLM and compares every output token after replay.
+An FP8 or NVFP4 shortlist remains approximate.
+
 ## Compare FP8 and NVFP4
 
 ```python

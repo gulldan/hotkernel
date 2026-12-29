@@ -410,6 +410,12 @@ def _adaptive(result: Result, facts: Result) -> list[str]:
                 )
             if warning := shortlist_warning(row):
                 lines.append(warning)
+            projections = row["runtime"].get("projections", {})
+            if layers := projections.get("packed_layers"):
+                lines.append(
+                    f"Packed BF16 · {layers} layers · "
+                    f"{projections['packed_bytes'] / 2**20:.1f} MiB additional GPU memory"
+                )
     return lines
 
 

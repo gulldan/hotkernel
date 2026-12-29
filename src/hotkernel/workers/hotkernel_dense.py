@@ -1,5 +1,10 @@
 """Batch-independent BF16 projections for an isolated vLLM worker."""
 
+from collections import Counter
+from functools import cache
+from importlib import import_module
+from types import ModuleType
+
 import torch
 import triton
 import triton.language as tl
@@ -23,6 +28,7 @@ _MIN_SHARED = 96 * 1024
 _BF16_CAPABILITY = 8
 _launched: set[tuple[int, int]] = set()
 _prefill_launched: set[tuple[int, int]] = set()
+_packed_launched: set[tuple[int, int]] = set()
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
@@ -134,6 +140,54 @@ def _fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return x.new_empty((x.shape[0], weight.shape[0]))
 
 
+def _packed_tile(n: int, sms: int) -> tuple[int, int, int]:
+    """Limit register pressure from the in-register BF16 decoder."""
+    _, width, warps, stages = _tile(_ROW_TILE, n, sms)
+    return (64, 4, 3) if width == _WIDE_TILE else (width, warps, stages)
+
+
+@cache
+def _packing_module() -> ModuleType:
+    """Support both package imports and the isolated vLLM worker directory."""
+    return (
+        import_module(".hotkernel_packing", __package__)
+        if __package__ not in (None, "")
+        else import_module("hotkernel_packing")
+    )
+
+
+def _packed(
+    x: torch.Tensor, weight: torch.Tensor, buffers: list[torch.Tensor], base: int, mode: str
+) -> torch.Tensor:
+    if not 0 < x.shape[0] <= _ROW_TILE:
+        if mode == "decode":
+            return _decode(x, weight)
+        return _project(x, weight, prefill=mode == "prefill")
+    mantissas, codes, exceptions = buffers
+    n = weight.shape[0]
+    if n != mantissas.shape[0] * mantissas.shape[2] or weight.shape[1] != x.shape[1]:
+        msg = "Packed projection dimensions differ from the original weight."
+        raise ValueError(msg)
+    _, warps, stages = _packed_tile(
+        n, torch.cuda.get_device_properties(x.device).multi_processor_count
+    )
+    result = _packing_module().project(
+        x, mantissas, codes, exceptions, base, warps=warps, stages=stages
+    )
+    _packed_launched.add((n, x.shape[1]))
+    _launched.add((n, x.shape[1]))
+    return result
+
+
+_ops.define("packed(Tensor x, Tensor weight, Tensor[] buffers, int base, str mode) -> Tensor")
+_ops.impl("packed", _packed, "CUDA")
+
+
+@torch.library.register_fake("hotkernel_dense::packed")  # ty: ignore[dynamic-function-decorator-return]
+def _fake_packed(x: torch.Tensor, weight: torch.Tensor, *_: object) -> torch.Tensor:
+    return _fake(x, weight)
+
+
 def _apply(
     layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -145,6 +199,14 @@ def _apply(
         or x.device != layer.weight.device
     ):
         return linear_batch_invariant(x, layer.weight, bias)
+    if layer.quant_method.packed:
+        return torch.ops.hotkernel_dense.packed(
+            x,
+            layer.weight,
+            [layer.hk_mantissas, layer.hk_codes, layer.hk_exceptions],
+            layer.hk_base,
+            layer.quant_method.mode,
+        )
     if layer.quant_method.decode_only:
         return torch.ops.hotkernel_dense.decode(x, layer.weight)
     if layer.quant_method.prefill:
@@ -154,10 +216,12 @@ def _apply(
 
 class _Linear(UnquantizedLinearMethod):
     apply = staticmethod(_apply)
+    packed = False
 
 
 class _Embedding(UnquantizedEmbeddingMethod):
     apply = staticmethod(_apply)
+    packed = False
 
 
 def _install(model: torch.nn.Module, *, prefill: bool = False, decode_only: bool = False) -> int:
@@ -172,6 +236,55 @@ def _install(model: torch.nn.Module, *, prefill: bool = False, decode_only: bool
             layer.quant_method.decode_only = decode_only
             count += 1
     return count
+
+
+def _try_packing(layer: torch.nn.Module, sms: int) -> int:
+    weight = layer.weight
+    columns, warps, stages = _packed_tile(weight.shape[0], sms)
+    module = _packing_module()
+    packed = module.pack(weight, columns)
+    if packed is None:
+        return 0
+    # Equal weight bits do not guarantee the same MMA layout or reduction order.
+    generator = torch.Generator(device=weight.device).manual_seed(42)
+    probe = torch.randn(
+        (_ROW_TILE, weight.shape[1]), device=weight.device, dtype=weight.dtype, generator=generator
+    )
+    for rows in (1, _ROW_TILE - 1, _ROW_TILE):
+        expected = linear_batch_invariant(probe[:rows], weight)
+        actual = module.project(probe[:rows], *packed, warps=warps, stages=stages)
+        if not torch.equal(actual.view(torch.int16), expected.view(torch.int16)):
+            return 0
+    for name, tensor in zip(("hk_mantissas", "hk_codes", "hk_exceptions"), packed[:3], strict=True):
+        layer.register_buffer(name, tensor, persistent=False)
+    layer.hk_base = packed[3]
+    method = layer.quant_method
+    method.mode = "decode" if method.decode_only else "prefill" if method.prefill else "dense"
+    method.packed = True
+    return sum(int(t.nbytes) for t in packed[:3])
+
+
+@torch.inference_mode()  # ty: ignore[dynamic-function-decorator-return] -- optional CUDA environment
+def _install_packed(model: torch.nn.Module, sms: int, budget: int) -> dict[str, int]:
+    """Cache reversible weights only for independent, bias-free linear projections."""
+    owners = Counter(
+        p.untyped_storage().data_ptr()
+        for _, p in model.named_parameters(remove_duplicate=False)
+        if p.is_cuda
+    )
+    layers = used = 0
+    for layer in model.modules():
+        if (
+            type(getattr(layer, "quant_method", None)) is not _Linear
+            or getattr(layer, "bias", None) is not None
+            or owners[layer.weight.untyped_storage().data_ptr()] != 1
+            or layer.weight.numel() // _K * 100 > budget - used
+        ):
+            continue
+        if size := _try_packing(layer, sms):
+            layers += 1
+            used += size
+    return {"packed_layers": layers, "packed_bytes": used}
 
 
 class DenseWorker(Worker):
@@ -195,16 +308,39 @@ class DenseWorker(Worker):
         super().load_model(load_dummy_weights=False)
         _launched.clear()
         _prefill_launched.clear()
+        _packed_launched.clear()
         self._eligible_layers = _install(
             self.model_runner.get_model(), prefill=self._prefill, decode_only=self._decode_only
         )
         if not self._eligible_layers:
             msg = "No eligible projections for the dense CUDA kernel."
             raise RuntimeError(msg)
+        self._packing: dict[str, int] = {}
+        extra = getattr(self.vllm_config, "additional_config", None)
+        if isinstance(extra, dict) and extra.get("hotkernel_pack_bf16") is True:
+            self._prepare_packing(device.multi_processor_count)
+
+    def _prepare_packing(self, sms: int) -> None:
+        free, total = torch.cuda.mem_get_info(self.device)
+        cfg = self.vllm_config.cache_config
+        cap = int(total * cfg.gpu_memory_utilization) - torch.cuda.memory_allocated(self.device)
+        # Reserve KV storage and leave half the remaining headroom for graphs and workspace.
+        budget = (min(free, cap) - (getattr(cfg, "kv_cache_memory_bytes", None) or 0)) // 2
+        if budget > 0 and getattr(self.vllm_config, "lora_config", None) is None:
+            self._packing = _install_packed(self.model_runner.get_model(), sms, budget)
+        if not self._packing.get("packed_layers"):
+            msg = "No eligible packed BF16 projections."
+            raise RuntimeError(msg)
 
     def projection_stats(self) -> dict[str, int]:
         """Report weight layouts actually dispatched, including graph capture."""
-        return {"eligible_layers": self._eligible_layers, "launched_shapes": len(_launched)}
+        stats: dict[str, int] = {
+            "eligible_layers": self._eligible_layers,
+            "launched_shapes": len(_launched),
+        }
+        if self._packing:
+            stats.update(self._packing, packed_shapes=len(_packed_launched))
+        return stats
 
 
 class PrefillWorker(DenseWorker):

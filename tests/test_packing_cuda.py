@@ -1,0 +1,207 @@
+"""Exercise lossless BF16 packing and the CUDA projection against invariant vLLM."""
+
+from __future__ import annotations
+
+import os
+from typing import TYPE_CHECKING
+
+import pytest
+
+_CUDA = os.getenv("HOTKERNEL_TEST_DENSE_CUDA") == "1"
+pytestmark = pytest.mark.skipif(
+    not _CUDA, reason="Requires a CUDA BF16 device and the vLLM worker environment"
+)
+
+if TYPE_CHECKING or _CUDA:
+    import torch
+    from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
+
+    from hotkernel.workers import hotkernel_packing as packing
+
+
+def _equal_bits(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype == torch.bfloat16
+    assert actual.device == expected.device
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("columns", [16, 32, 64])
+def test_packed_layout_preserves_all_bf16_patterns(columns: int) -> None:
+    bits = torch.arange(65536, device="cuda", dtype=torch.int32).short().reshape(256, 256)
+    weight = bits.clone().view(torch.bfloat16)
+    packed = packing.pack(weight, columns)
+    assert packed is not None
+    mantissas, codes, exceptions, base = packed
+    assert type(base) is int
+    assert 0 <= base <= 244
+    for tensor, dtype, width in (
+        (mantissas, torch.int16, 32),
+        (codes, torch.int16, 16),
+        (exceptions, torch.int32, 1),
+    ):
+        assert tensor.shape == (256 // columns, 4, columns, width)
+        assert tensor.dtype == dtype
+        assert tensor.device == weight.device
+        assert tensor.is_contiguous()
+    assert sum(t.nbytes for t in (mantissas, codes, exceptions)) == 100 * weight.numel() // 64
+    _equal_bits(packing.unpack(*packed), bits.view(torch.bfloat16))
+    _equal_bits(weight, bits.view(torch.bfloat16))
+
+
+def test_exception_slots_count_distinct_exponents_across_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(packing, "_CHUNK_ELEMENTS", 16 * 64)
+    exponents = (120 + torch.arange(80 * 192, device="cuda") % 12).reshape(80, 192)
+    exponents[:16].fill_(120)
+    rare = (0, 1, 190, 254)
+    exponents[-1, -8:] = torch.tensor(rare * 2, device="cuda")
+    weight = (exponents << 7).short().view(torch.bfloat16)
+    packed = packing.pack(weight, 16)
+    assert packed is not None
+    _, _, exceptions, base = packed
+    assert base == 120
+    word = int(exceptions[-1, -1, -1, 0])
+    assert {(word >> shift) & 255 for shift in (0, 8, 16, 24)} == set(rare)
+    _equal_bits(packing.unpack(*packed), weight)
+    exponents[-1, -9] = 22
+    assert packing.pack((exponents << 7).short().view(torch.bfloat16), 16) is None
+
+
+@pytest.mark.parametrize(
+    ("columns", "warps", "stages", "n", "k"),
+    [(16, 2, 4, 80, 192), (32, 4, 5, 1024, 4608), (64, 4, 3, 9216, 1024), (64, 8, 5, 2048, 1024)],
+)
+def test_projection_matches_invariant_vllm_for_every_prefix(
+    columns: int, warps: int, stages: int, n: int, k: int
+) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(314)
+    options = {"dtype": torch.bfloat16, "device": "cuda", "generator": generator}
+    weight = torch.randn((n, k), **options).clamp_(-4, 4)
+    weight[weight.abs() < 2**-9] = 0
+    # Signed zeros, subnormals and four distinct uncommon exponents in one group.
+    weight.view(torch.int16)[0, :8] = torch.tensor(
+        [0, -32768, 1, -32767, 128, -32640, 99 << 7, 132 << 7],
+        dtype=torch.int16,
+        device="cuda",
+    )
+    inputs = torch.randn((16, k), **options)
+    reference = linear_batch_invariant(inputs, weight)
+    packed = packing.pack(weight, columns)
+    assert packed is not None
+    for m in range(1, 17):
+        expected = linear_batch_invariant(inputs[:m], weight)
+        _equal_bits(expected, reference[:m])
+        actual = packing.project(inputs[:m], *packed, warps=warps, stages=stages)
+        _equal_bits(actual, expected)
+
+
+def _offset(tensor: torch.Tensor) -> torch.Tensor:
+    shifted = tensor.new_empty(tensor.numel() + 1)[1:].view_as(tensor)
+    assert shifted.is_contiguous()
+    assert shifted.storage_offset() == 1
+    return shifted.copy_(tensor)
+
+
+def test_projection_accepts_contiguous_views_at_element_offsets() -> None:
+    generator = torch.Generator(device="cuda").manual_seed(81)
+    x = torch.randn((7, 320), dtype=torch.bfloat16, device="cuda", generator=generator)
+    weight = torch.randn((192, 320), dtype=torch.bfloat16, device="cuda", generator=generator)
+    packed = packing.pack(_offset(weight), 32)
+    assert packed is not None
+    mantissas, codes, exceptions, base = packed
+    shifted = _offset(mantissas), _offset(codes), _offset(exceptions), base
+    _equal_bits(packing.unpack(*shifted), weight)
+    actual = packing.project(_offset(x), *shifted, warps=4, stages=4)
+    _equal_bits(actual, linear_batch_invariant(x, weight))
+
+
+def test_cuda_graph_replay_reads_changed_inputs_and_writes_every_output() -> None:
+    with torch.cuda.stream(torch.cuda.Stream()):
+        generator = torch.Generator(device="cuda").manual_seed(100)
+        options = {"dtype": torch.bfloat16, "device": "cuda", "generator": generator}
+        weight = torch.randn((512, 768), **options)
+        original = torch.randn((16, 768), **options)
+        changed = torch.randn((16, 768), **options)
+        x = original.clone()
+        packed = packing.pack(weight, 64)
+        assert packed is not None
+        for _ in range(3):
+            packing.project(x, *packed, warps=4, stages=3)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            out = packing.project(x, *packed, warps=4, stages=3)
+        for data in (original, changed, original):
+            x.copy_(data)
+            out.fill_(float("nan"))
+            graph.replay()
+            _equal_bits(out, linear_batch_invariant(data, weight))
+
+
+def test_pack_rejects_incompatible_weights_and_tiles() -> None:
+    weight = torch.ones((128, 256), device="cuda", dtype=torch.bfloat16)
+    for invalid in (
+        weight.float(),
+        weight.T,
+        weight[:0],
+        weight[:, :0],
+        weight[:-1],
+        weight[:, :-1].contiguous(),
+        weight.unsqueeze(0),
+    ):
+        with pytest.raises(ValueError, match="BF16"):
+            packing.pack(invalid, 16)
+    for columns in (0, 8, 128):
+        with pytest.raises(ValueError, match="aligned"):
+            packing.pack(weight, columns)
+
+
+def test_index_limit_guards_encoding_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    weight = torch.ones((64, 128), dtype=torch.bfloat16, device="cuda")
+    packed = packing.pack(weight, 16)
+    assert packed is not None
+    monkeypatch.setattr(packing, "_INDEX_LIMIT", weight.numel())
+    with pytest.raises(ValueError, match="indexing"):
+        packing.pack(weight, 16)
+    with pytest.raises(ValueError, match="indexing"):
+        packing.project(weight[:1], *packed, warps=2, stages=4)
+
+
+def test_projection_rejects_inconsistent_packed_buffers_before_launch() -> None:
+    x = torch.ones((16, 256), device="cuda", dtype=torch.bfloat16)
+    packed = packing.pack(x.repeat(8, 1), 32)
+    assert packed is not None
+    mantissas, codes, exceptions, base = packed
+    strided = codes.repeat_interleave(2, dim=-1)[..., ::2]
+    for invalid in (
+        (mantissas.float(), codes, exceptions, base),
+        (mantissas, codes.byte(), exceptions, base),
+        (mantissas, codes, exceptions.short(), base),
+        (mantissas[:1], codes, exceptions, base),
+        (mantissas, codes[:, :1].contiguous(), exceptions, base),
+        (mantissas, codes, exceptions.squeeze(-1), base),
+        (mantissas, strided, exceptions, base),
+        (mantissas, codes.cpu(), exceptions, base),
+        (mantissas, codes, exceptions, -1),
+        (mantissas, codes, exceptions, 245),
+        (mantissas, codes, exceptions, True),
+    ):
+        with pytest.raises(ValueError, match="packed"):
+            packing.unpack(*invalid)
+        with pytest.raises(ValueError, match="packed"):
+            packing.project(x, *invalid, warps=4, stages=4)
+    for inputs in (
+        x.float(),
+        x.cpu(),
+        x[:0],
+        x.repeat(2, 1),
+        x[::2],
+        x[:, :-64].contiguous(),
+        x[0],
+    ):
+        with pytest.raises(ValueError, match="input rows"):
+            packing.project(inputs, *packed, warps=4, stages=4)
+    for warps, stages in ((0, 4), (3, 4), (16, 4), (4, 0), (4, 6)):
+        with pytest.raises(ValueError, match="launch configuration"):
+            packing.project(x, *packed, warps=warps, stages=stages)

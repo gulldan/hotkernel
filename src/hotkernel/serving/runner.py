@@ -19,7 +19,9 @@ from hotkernel.serving.architecture import (
     check_projection,
     decode_trials,
     nvfp4_trials,
+    packing_evidence,
     refine_budget,
+    refine_packing,
     refine_ranking,
 )
 from hotkernel.serving.measurement import best_confirmed, measure, verdict
@@ -43,6 +45,7 @@ _FAILURES = {
     "dense projections require": "Use batch invariance on a CUDA GPU with BF16 support",
     "no eligible projections": "No eligible BF16 projections in this model",
     "no active projections": "The worker did not execute the projection kernel",
+    "no eligible packed bf16": "No eligible packed BF16 layers within the memory budget",
     "no eligible unquantized output head": "Model lacks a compatible BF16 output head",
     "nvfp4 requires": "NVFP4 requires an aligned output head and supported FP4 operators",
     "illegal memory access": "CUDA reported an illegal memory access",
@@ -255,9 +258,12 @@ class Runner:
             return {**asdict(trial), "status": "failed", "reason": str(exc)}
         return row
 
-    def _repeat(self, config: Trial, index: int) -> Result:
+    def _repeat(self, config: Trial, index: int, *, packing: Result | None = None) -> Result:
         try:
             raw = self.capture(config, index)
+            if packing_evidence(raw.get("runtime", {})) != packing:
+                msg = "Packed BF16 coverage changed after restart."
+                raise ValueError(msg)
             stats, _ = measure(
                 raw,
                 self.workload,
@@ -268,6 +274,8 @@ class Runner:
             )
         except INPUT_ERRORS as exc:
             return {"error": str(exc)}
+        if packing is not None:
+            stats["packing"] = packing
         return stats
 
     def _recheck(self, config: Trial, trials: list[Result]) -> None:
@@ -282,7 +290,9 @@ class Runner:
                 chosen = Trial(best["engine"], best["name"], best["settings"])
                 if self.progress is not None:
                     self.progress(f"Verifying {chosen.name} in a fresh engine")
-                best["verification"] = self._repeat(chosen, index)
+                best["verification"] = self._repeat(
+                    chosen, index, packing=packing_evidence(best["runtime"])
+                )
                 self._verdict(best, baseline)
                 if best["status"] == "confirmed":
                     break
@@ -342,6 +352,7 @@ class Runner:
         refinements = [refine_budget]
         if self.search.experiment == "decode":
             refinements.append(refine_ranking)
+        refinements.append(refine_packing)
         for refine in refinements:
             if probe := refine(trials):
                 if self.progress is not None:

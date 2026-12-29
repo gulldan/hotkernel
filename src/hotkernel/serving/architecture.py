@@ -27,6 +27,8 @@ _NVFP4_SMS = (120, 121)
 _SHARED = 96 * 1024
 _SHORT_ROWS = 16
 _DECODE_SHARE = 0.5
+_PACKING = "hotkernel_pack_bf16"
+_PACKED_TILE_BYTES = 16 * 100  # At least 16 output columns, each with 64 BF16 weights.
 
 
 def _device(runtime: Record) -> Record:
@@ -52,10 +54,41 @@ def _priority(metrics: Record) -> str:
     return "decode" if 1 - metrics["first_share"] >= _DECODE_SHARE else "prefill"
 
 
+def _check_packing(settings: Record, stats: Record) -> None:
+    enabled = settings.get("additional_config", {}).get(_PACKING, False)
+    fields = ("packed_layers", "packed_shapes", "packed_bytes")
+    if enabled is False and not any(k in stats for k in fields):
+        return
+    if (
+        enabled is not True
+        or not all(type(stats.get(k)) is int for k in fields)
+        or not 0 < stats["packed_shapes"] <= stats["launched_shapes"]
+        or not stats["packed_shapes"] <= stats["packed_layers"] <= stats["eligible_layers"]
+        or stats["packed_bytes"] % _PACKED_TILE_BYTES
+        or stats["packed_bytes"]
+        < (stats["packed_layers"] + stats["packed_shapes"] - 1) * _PACKED_TILE_BYTES
+    ):
+        msg = "Missing or inconsistent packed BF16 execution evidence."
+        raise ValueError(msg)
+
+
+def packing_evidence(runtime: Record) -> Record | None:
+    """Return the buffer footprint and observed layouts for a verified worker."""
+    stats = runtime.get("projections", {})
+    if "packed_layers" not in stats:
+        return None
+    return {
+        "layers": stats["packed_layers"],
+        "shapes": stats["packed_shapes"],
+        "extra_bytes": stats["packed_bytes"],
+    }
+
+
 def check_projection(settings: Record, runtime: Record) -> None:
     """Require execution evidence, not just a requested worker class."""
     worker = settings.get("worker_cls")
     if worker is None and "projections" not in runtime:
+        _check_packing(settings, {})
         return
     if worker not in PROJECTION_WORKERS:
         msg = "Unrecognized CUDA projection worker."
@@ -69,6 +102,7 @@ def check_projection(settings: Record, runtime: Record) -> None:
     ):
         msg = "Missing or invalid CUDA projection counts."
         raise ValueError(msg)
+    _check_packing(settings, stats)
     if worker == NVFP4_WORKER and (
         type(stats.get("nvfp4_shapes")) is not int or stats["nvfp4_shapes"] != 1
     ):
@@ -236,6 +270,20 @@ def refine_ranking(trials: list[Record]) -> Trial | None:
     return _nvfp4(best["settings"])
 
 
+def refine_packing(trials: list[Record]) -> Trial | None:
+    """Change weight storage alone, retaining the winning scheduler and output head."""
+    best = best_confirmed(trials)
+    if (
+        best is None
+        or best["settings"].get("worker_cls") not in PROJECTION_WORKERS
+        or "additional_config" in best["settings"]
+        or best["metrics"]["intervals"] <= 0
+    ):
+        return None
+    settings = best["settings"] | {"additional_config": {_PACKING: True}}
+    return Trial("vllm", f"{best['name']} · packed BF16", settings)
+
+
 def check_device(settings: Record, runtime: Record, expected: Record | None) -> Record:
     """Verify the GPU and compiler policy on every launch, including rechecks."""
     device = _device(runtime)
@@ -289,6 +337,13 @@ def _describe(row: Record, device: Record) -> Record:
     runtime = row["runtime"]
     check_device(settings, runtime, device)
     check_projection(settings, runtime)
+    packing = packing_evidence(runtime)
+    if packing is not None:
+        item["packing"] = packing
+    repeat = row.get("verification")
+    if repeat is not None and "error" not in repeat and repeat.get("packing") != packing:
+        msg = "Packed BF16 coverage changed after restart."
+        raise ValueError(msg)
     item.update(qk_rope_fusion=runtime["qk_rope_fusion"], phases=phase_metrics(row["metrics"]))
     return item
 

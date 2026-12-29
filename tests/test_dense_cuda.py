@@ -12,6 +12,49 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize(("decode", "prefill"), [(True, False), (False, False), (False, True)])
+def test_packed_dispatch_keeps_native_weights_and_respects_budget(
+    *, decode: bool, prefill: bool
+) -> None:
+    import torch  # noqa: PLC0415
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod  # noqa: PLC0415
+
+    from hotkernel.workers import hotkernel_dense as dense  # noqa: PLC0415
+
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    layers = torch.nn.ModuleList()
+    for _ in range(5):
+        layer = torch.nn.Linear(256, 512, bias=False, device="cuda", dtype=torch.bfloat16)
+        layer.quant_method = UnquantizedLinearMethod()
+        layers.append(layer)
+    layers[1].weight = layers[0].weight
+    layers[2].bias = torch.nn.Parameter(layers[2].weight[:, 0].clone())
+    state = layers.state_dict()
+    assert dense._install(layers, prefill=prefill, decode_only=decode) == 5
+    budget = layers[3].weight.numel() // 64 * 100
+    assert dense._install_packed(layers, sms, budget - 1)["packed_layers"] == 0
+    stats = dense._install_packed(layers, sms, budget)
+    assert stats == {"packed_layers": 1, "packed_bytes": budget}
+    assert [layer.quant_method.packed for layer in layers] == [False, False, False, True, False]
+    assert state.keys() == layers.state_dict().keys()
+    layer = layers[3]
+    x = torch.randn((64, 256), device="cuda", dtype=torch.bfloat16)
+    for inputs, bias, packed in (
+        (x[:1], None, True),
+        (x[:15], None, True),
+        (x[:16], None, True),
+        (x[:17], None, False),
+        (x, None, False),
+        (x[:16:2], None, False),
+        (x[:16], layers[2].bias, False),
+    ):
+        dense._packed_launched.clear()
+        actual = layer.quant_method.apply(layer, inputs, bias)
+        expected = dense.linear_batch_invariant(inputs, layer.weight, bias)
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        assert bool(dense._packed_launched) is packed
+
+
 @pytest.mark.parametrize(
     ("n", "k"),
     [(80, 192), (352, 768), (768, 1536), (1536, 640), (2816, 2048), (8192, 1024), (32768, 768)],

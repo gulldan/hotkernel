@@ -72,7 +72,11 @@ _GPU_TRIAL = _object(
         "head": {"enum": ["bf16", "fp8_shortlist_bf16_rescore", "nvfp4_shortlist_bf16_rescore"]},
         "status": {"enum": ["baseline", "confirmed", "rejected", "failed"]},
     },
-    {"qk_rope_fusion": ["boolean", "null"], "phases": _PHASES},
+    {
+        "qk_rope_fusion": ["boolean", "null"],
+        "phases": _PHASES,
+        "packing": _object({"layers": "integer", "shapes": "integer", "extra_bytes": "integer"}),
+    },
 )
 _SERVING_ARCHITECTURE = _object(
     {

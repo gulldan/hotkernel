@@ -138,6 +138,11 @@ def test_only_projection_trials_mount_the_fixed_worker_module(
     source = _SCRIPT.parents[1] / "src/hotkernel/workers/hotkernel_dense.py"
     assert f"type=bind,src={source},dst=/opt/hotkernel/hotkernel_dense.py,readonly" in argv
     assert "--env=PYTHONPATH=/opt/hotkernel" in argv
+    assert not any("hotkernel_packing" in entry for entry in argv)
+    plan["settings"]["additional_config"] = {"hotkernel_pack_bf16": True}
+    request.write_text(json.dumps(plan), encoding="utf-8")
+    packed = source.with_name("hotkernel_packing.py")
+    assert f"type=bind,src={packed},dst=/opt/hotkernel/hotkernel_packing.py,readonly" in launch()
 
     plan["settings"] = {"worker_cls": "hotkernel_dense.Unknown"}
     request.write_text(json.dumps(plan), encoding="utf-8")

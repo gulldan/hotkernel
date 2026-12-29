@@ -122,6 +122,9 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     not use reference answers to propose tokens. Check the first-token
     and full-response tails for long prompts before accepting a priority policy.
     On SM120/121, decode can refine a winning decode worker with NVFP4 ranking.
+    Adaptive and decode can retest the fastest verified projection with reversible
+    BF16 packing. Read architecture.trials[].packing.extra_bytes for the additional
+    weight buffers. Large batches retain the original weights and execution path.
     Use experiment=nvfp4 to isolate FP8 vs NVFP4 with the same priority and budget.
     Both rescore the shortlist in BF16 and require full output verification.
     With vLLM and replay=invariant, tune also tests compatible BF16 CUDA

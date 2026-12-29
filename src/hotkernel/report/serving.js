@@ -29,6 +29,8 @@ function showServing(run, runIndex) {
     const path = paths.get(trial.name);
     if (trial === baseline && path && run.replay === "invariant") return "Invariant vLLM";
     const precision = shortlistPrecision(trial, path);
+    if (trial.settings.additional_config?.hotkernel_pack_bf16)
+      return precision ? "Packed BF16 · " + precision + " head" : "Packed BF16";
     if (run.experiment === "decode" || run.experiment === "nvfp4") {
       const spec = trial.settings.speculative_config;
       if (spec) {
@@ -734,6 +736,11 @@ function showServing(run, runIndex) {
         const labels = [count(path.prefill_budget) + "\u00a0tokens per step"];
         if (trial.settings.scheduling_policy === "priority") labels.push("Short prompts first");
         if (path.projection === "decode_only") labels.push("Native prompt processing");
+        if (path.packing) {
+          labels.push(
+            `Packed BF16 in ${count(path.packing.layers)} layers · ${fmt(path.packing.extra_bytes / 2 ** 20, 1)}\u00a0MiB extra`,
+          );
+        }
         const spec = trial.settings.speculative_config;
         if (spec)
           labels.push(`Up to ${spec.num_speculative_tokens} draft tokens from this request`);
