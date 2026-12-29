@@ -269,8 +269,8 @@ the remaining time includes stream completion.
 
 The CUDA trials require SM 80 or later and at least 96 KiB of shared memory
 per block. The FP8 trial also requires SM 89 or later and a single-rank,
-unpadded, bias-free output layer with compatible BF16 weights. For batches
-larger than 16 rows it uses the full projection. An incompatible layer or
+unpadded, bias-free output layer with compatible BF16 weights. Adaptive
+trials use the full projection beyond 16 rows. An incompatible layer or
 an unused kernel cannot qualify an experiment.
 
 **Precision.** The top-level `precision` describes the BF16 reference.
@@ -357,6 +357,24 @@ The weight conversion is lossless. A change of compiler, GPU or tile shape
 can still affect floating-point accumulation. HotKernel checks the compiled
 projection against invariant vLLM and compares every output token after replay.
 An FP8 or NVFP4 shortlist remains approximate.
+
+### Combine packing and suffix drafts
+
+In `decode`, HotKernel can retest a leading packed FP8 or NVFP4 decoder
+with one or two draft tokens. The standalone suffix trial must have
+repeated every reference response exactly. The scheduler and token budget
+stay fixed. Each request draws proposals only from its own history.
+
+For a draft of length *k*, the median response must exceed *k* output tokens.
+Verifying a full batch needs `concurrency × (1 + k)` rows. This must fit both
+the step budget and the 64-row limit. With 16 clients, the two tests need
+32 and 48 rows. The worker can use packed projections and a shortlist
+through 64 rows on this path.
+
+Read `architecture.trials[].draft.max_tokens` alongside `packing` and `head`.
+This is the proposal limit. Accepted token counts can vary. A combined
+trial must pass the same exact-output, throughput, latency and restart
+checks against the original BF16 control.
 
 ## Compare FP8 and NVFP4
 

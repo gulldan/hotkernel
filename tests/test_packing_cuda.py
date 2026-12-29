@@ -15,7 +15,9 @@ pytestmark = pytest.mark.skipif(
 if TYPE_CHECKING or _CUDA:
     import torch
     from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+    from hotkernel.workers import hotkernel_dense as dense
     from hotkernel.workers import hotkernel_packing as packing
 
 
@@ -86,14 +88,15 @@ def test_projection_matches_invariant_vllm_for_every_prefix(
         dtype=torch.int16,
         device="cuda",
     )
-    inputs = torch.randn((16, k), **options)
+    inputs = torch.randn((64, k), **options)
     reference = linear_batch_invariant(inputs, weight)
     packed = packing.pack(weight, columns)
     assert packed is not None
-    for m in range(1, 17):
+    for m in range(1, 65):
         expected = linear_batch_invariant(inputs[:m], weight)
         _equal_bits(expected, reference[:m])
-        actual = packing.project(inputs[:m], *packed, warps=warps, stages=stages)
+        w, s = (warps, stages) if m <= 16 else (4, 3)
+        actual = packing.project(inputs[:m], *packed, warps=w, stages=s)
         _equal_bits(actual, expected)
 
 
@@ -117,13 +120,14 @@ def test_projection_accepts_contiguous_views_at_element_offsets() -> None:
     _equal_bits(actual, linear_batch_invariant(x, weight))
 
 
-def test_cuda_graph_replay_reads_changed_inputs_and_writes_every_output() -> None:
+@pytest.mark.parametrize("rows", [16, 31, 48, 64])
+def test_cuda_graph_replay_reads_changed_inputs_and_writes_every_output(rows: int) -> None:
     with torch.cuda.stream(torch.cuda.Stream()):
         generator = torch.Generator(device="cuda").manual_seed(100)
         options = {"dtype": torch.bfloat16, "device": "cuda", "generator": generator}
         weight = torch.randn((512, 768), **options)
-        original = torch.randn((16, 768), **options)
-        changed = torch.randn((16, 768), **options)
+        original = torch.randn((rows, 768), **options)
+        changed = torch.randn((rows, 768), **options)
         x = original.clone()
         packed = packing.pack(weight, 64)
         assert packed is not None
@@ -168,6 +172,31 @@ def test_index_limit_guards_encoding_and_dispatch(monkeypatch: pytest.MonkeyPatc
         packing.project(weight[:1], *packed, warps=2, stages=4)
 
 
+def test_verification_rows_must_fit_input_indexing(monkeypatch: pytest.MonkeyPatch) -> None:
+    x = torch.ones((64, 256), dtype=torch.bfloat16, device="cuda")
+    packed = packing.pack(x[:16], 16)
+    assert packed is not None
+    monkeypatch.setattr(packing, "_INDEX_LIMIT", x.numel())
+    with pytest.raises(ValueError, match="indexing"):
+        packing.project(x, *packed, warps=4, stages=3)
+
+
+@pytest.mark.parametrize("verify_drafts", [False, True])
+def test_wider_packed_dispatch_requires_draft_verification(*, verify_drafts: bool) -> None:
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    layer = torch.nn.Linear(256, 512, bias=False, device="cuda", dtype=torch.bfloat16)
+    layer.quant_method = UnquantizedLinearMethod()
+    assert dense._install(layer, decode_only=True) == 1
+    stats = dense._install_packed(layer, sms, 1 << 20, verify_drafts=verify_drafts)
+    assert stats["packed_layers"] == 1
+    x = torch.randn((65, 256), device="cuda", dtype=torch.bfloat16)
+    for size in (1, 16, 17, 31, 32, 33, 47, 48, 64, 65):
+        dense._packed_launched.clear()
+        result = layer.quant_method.apply(layer, x[:size])
+        _equal_bits(result, linear_batch_invariant(x[:size], layer.weight))
+        assert bool(dense._packed_launched) == (size <= (64 if verify_drafts else 16))
+
+
 def test_projection_rejects_inconsistent_packed_buffers_before_launch() -> None:
     x = torch.ones((16, 256), device="cuda", dtype=torch.bfloat16)
     packed = packing.pack(x.repeat(8, 1), 32)
@@ -195,7 +224,7 @@ def test_projection_rejects_inconsistent_packed_buffers_before_launch() -> None:
         x.float(),
         x.cpu(),
         x[:0],
-        x.repeat(2, 1),
+        x.repeat(5, 1)[:65],
         x[::2],
         x[:, :-64].contiguous(),
         x[0],

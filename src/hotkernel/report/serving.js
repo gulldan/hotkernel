@@ -29,8 +29,10 @@ function showServing(run, runIndex) {
     const path = paths.get(trial.name);
     if (trial === baseline && path && run.replay === "invariant") return "Invariant vLLM";
     const precision = shortlistPrecision(trial, path);
-    if (trial.settings.additional_config?.hotkernel_pack_bf16)
+    if (trial.settings.additional_config?.hotkernel_pack_bf16) {
+      if (path?.draft) return "Packed · suffix " + count(path.draft.max_tokens);
       return precision ? "Packed BF16 · " + precision : "Packed BF16";
+    }
     if (run.experiment === "decode" || run.experiment === "nvfp4") {
       const spec = trial.settings.speculative_config;
       if (spec) {
@@ -748,7 +750,14 @@ function showServing(run, runIndex) {
           );
         }
         const spec = trial.settings.speculative_config;
-        if (spec) choice("Draft", `Up to ${spec.num_speculative_tokens} tokens from this request`);
+        if (spec) {
+          const tokens = spec.num_speculative_tokens;
+          const limit = tokens === 1 ? "1 token" : `Up to ${count(tokens)} tokens`;
+          choice(
+            spec.method === "suffix" ? "Suffix draft" : "N-gram draft",
+            limit + " from this request",
+          );
+        }
         if (path.qk_rope_fusion !== null)
           choice("QK + RoPE switch", path.qk_rope_fusion ? "On" : "Off");
         const size = trial.runtime?.projections?.shortlist;

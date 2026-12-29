@@ -26,6 +26,8 @@ _FP8_SM = 89
 _NVFP4_SMS = (120, 121)
 _SHARED = 96 * 1024
 _SHORT_ROWS = 16
+_MAX_DRAFT_ROWS = 64
+_SUFFIX_DEPTHS = (1, 2)
 _DECODE_SHARE = 0.5
 _PACKING = "hotkernel_pack_bf16"
 _PACKED_TILE_BYTES = 16 * 100  # At least 16 output columns, each with 64 BF16 weights.
@@ -178,6 +180,15 @@ def _bf16_decode(settings: Record) -> Trial:
     return Trial("vllm", "Priority + full BF16 head", settings | {"worker_cls": DENSE_WORKER})
 
 
+def _suffix(tokens: int) -> Record:
+    return {
+        "method": "suffix",
+        "num_speculative_tokens": tokens,
+        "suffix_decoding_max_cached_requests": 0,
+        "suffix_decoding_corpus_tokens": 0,
+    }
+
+
 def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[Trial]:
     """Test request-local drafts and queue priority without changing the arrival stream."""
     device = _device(baseline["runtime"])
@@ -207,12 +218,7 @@ def decode_trials(control: Trial, workload: Workload, baseline: Record) -> list[
                 "prompt_lookup_min": 2,
                 "prompt_lookup_max": 5,
             },
-            {
-                "method": "suffix",
-                "num_speculative_tokens": 4,
-                "suffix_decoding_max_cached_requests": 0,
-                "suffix_decoding_corpus_tokens": 0,
-            },
+            _suffix(4),
         )
         trials.extend(
             Trial("vllm", f"Draft · {spec['method']}", priority | {"speculative_config": spec})
@@ -312,6 +318,80 @@ def refine_packing(trials: list[Record]) -> Trial | None:
     return Trial("vllm", f"{best['name']} · packed BF16", settings)
 
 
+def _exact_suffix(row: Record) -> bool:
+    """Allow a slow standalone probe to establish support and exactness."""
+    settings = row["settings"]
+    if (
+        row["status"] == "failed"
+        or "worker_cls" in settings
+        or settings.get("enable_prefix_caching") is not False
+        or settings.get("speculative_config") != _suffix(4)
+        or row["runtime"].get("speculative_config") != _suffix(4)
+        or row["runtime"].get("cache_enabled") is not False
+    ):
+        return False
+    quality = row["quality"]
+    return bool(
+        quality["matches"] == quality["total"] and quality["repeatable"] == quality["prompts"]
+    )
+
+
+def _packed_decoder(settings: Record, runtime: Record) -> bool:
+    return (
+        settings.get("worker_cls") in (DECODE_WORKER, NVFP4_WORKER)
+        and settings.get("additional_config", {}).get(_PACKING) is True
+        and settings.get("enable_prefix_caching") is False
+        and runtime.get("cache_enabled") is False
+        and packing_evidence(runtime) is not None
+    )
+
+
+def _suffix_fits(settings: Record, tokens: int) -> bool:
+    # Each active sequence verifies the current token plus all proposed tokens in one step.
+    rows = settings["max_num_seqs"] * (1 + tokens)
+    return bool(rows <= min(_MAX_DRAFT_ROWS, settings["max_num_batched_tokens"]))
+
+
+def refine_suffix(trials: list[Record], concurrency: int) -> list[Trial]:
+    """Keep the leading packed worker fixed while comparing short, request-local drafts."""
+    best = best_confirmed(trials)
+    if best is None:
+        return []
+    settings = best["settings"]
+    if (
+        not _packed_decoder(settings, best["runtime"])
+        or "speculative_config" in settings
+        or settings["max_num_seqs"] != concurrency
+        or not any(_exact_suffix(row) for row in trials)
+    ):
+        return []
+    probes = []
+    for tokens in _SUFFIX_DEPTHS:
+        if best["metrics"]["output_p50"] <= tokens or not _suffix_fits(settings, tokens):
+            continue
+        candidate = settings | {"speculative_config": _suffix(tokens)}
+        if not any(t["settings"] == candidate for t in trials):
+            probes.append(Trial("vllm", f"{best['name']} · suffix {tokens}", candidate))
+    return probes
+
+
+def _check_packed_draft(settings: Record, runtime: Record) -> None:
+    packed = settings.get("additional_config", {}).get(_PACKING)
+    if not packed or "speculative_config" not in settings:
+        return
+    draft = runtime.get("speculative_config")
+    tokens = draft.get("num_speculative_tokens") if isinstance(draft, dict) else None
+    if (
+        type(tokens) is not int
+        or tokens not in _SUFFIX_DEPTHS
+        or draft != _suffix(tokens)
+        or not _packed_decoder(settings, runtime)
+        or not _suffix_fits(settings, tokens)
+    ):
+        msg = "Expected a request-local suffix draft within the packed worker's row budget."
+        raise ValueError(msg)
+
+
 def check_device(settings: Record, runtime: Record, expected: Record | None) -> Record:
     """Verify the GPU and compiler policy on every launch, including rechecks."""
     device = _device(runtime)
@@ -323,6 +403,7 @@ def check_device(settings: Record, runtime: Record, expected: Record | None) -> 
         if settings.get(key) != runtime.get(key):
             msg = f"Engine changed the requested {key}."
             raise ValueError(msg)
+    _check_packed_draft(settings, runtime)
     if worker in PROJECTION_WORKERS and (
         not _dense(device)
         or (worker in HEAD_WORKERS and device["sm"] < _FP8_SM)
@@ -368,6 +449,12 @@ def _describe(row: Record, device: Record) -> Record:
     packing = packing_evidence(runtime)
     if packing is not None:
         item["packing"] = packing
+        if draft := runtime.get("speculative_config"):
+            item["draft"] = {
+                "method": draft["method"],
+                "max_tokens": draft["num_speculative_tokens"],
+                "request_local": True,
+            }
     repeat = row.get("verification")
     if repeat is not None and "error" not in repeat and repeat.get("packing") != packing:
         msg = "Packed BF16 coverage changed after restart."

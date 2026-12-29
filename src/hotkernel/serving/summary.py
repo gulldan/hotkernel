@@ -416,6 +416,10 @@ def _adaptive(result: Result, facts: Result) -> list[str]:
                     f"Packed BF16 · {layers} layers · "
                     f"{projections['packed_bytes'] / 2**20:.1f} MiB additional GPU memory"
                 )
+                if draft := row["runtime"].get("speculative_config"):
+                    depth = draft["num_speculative_tokens"]
+                    cap = "1 token" if depth == 1 else f"{depth} tokens"
+                    lines.append(f"Suffix draft · up to {cap} from this request's history")
     return lines
 
 

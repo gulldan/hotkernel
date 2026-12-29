@@ -76,6 +76,13 @@ _GPU_TRIAL = _object(
         "qk_rope_fusion": ["boolean", "null"],
         "phases": _PHASES,
         "packing": _object({"layers": "integer", "shapes": "integer", "extra_bytes": "integer"}),
+        "draft": _object(
+            {
+                "method": {"const": "suffix"},
+                "max_tokens": {"enum": [1, 2]},
+                "request_local": {"const": True},
+            }
+        ),
     },
 )
 _SERVING_ARCHITECTURE = _object(

@@ -21,6 +21,7 @@ from hotkernel.serving.architecture import (
     nvfp4_trials,
     refine_budget,
     refine_packing,
+    refine_suffix,
 )
 from hotkernel.serving.plan import (
     DECODE_WORKER,
@@ -260,6 +261,87 @@ def test_packing_ranks_compatible_workers_by_on_time_throughput() -> None:
     trial = refine_packing(trials)
     assert trial is not None
     assert trial.settings == dense | _PACKING
+
+
+def _suffix_inputs(clients: int, worker: str = NVFP4_WORKER) -> list[Record]:
+    control = replace(_CONTROL, settings=_CONTROL.settings | {"max_num_seqs": clients})
+    suffix = decode_trials(control, _WORK, _baseline())[-1]
+    settings = dict(suffix.settings)
+    spec = settings.pop("speculative_config")
+    runtime = {"cache_enabled": False}
+    probe = {
+        "settings": suffix.settings,
+        "runtime": runtime | {"speculative_config": spec},
+        "status": "rejected",
+        "quality": {"matches": 2, "total": 2, "repeatable": 1, "prompts": 1},
+    }
+    best = {
+        "settings": settings | {"worker_cls": worker} | _PACKING,
+        "runtime": runtime | {"projections": _PACKED_COUNTS},
+        "status": "confirmed",
+        "name": "Packed",
+        "speedup": 1.4,
+        "metrics": {"output_p50": 4},
+    }
+    return [probe, best]
+
+
+@pytest.mark.parametrize("worker", [DECODE_WORKER, NVFP4_WORKER])
+@pytest.mark.parametrize(
+    ("clients", "budget", "median", "depths"),
+    [
+        (16, 512, 4, [1, 2]),
+        (16, 47, 4, [1]),
+        (16, 31, 4, []),
+        (16, 512, 2, [1]),
+        (16, 512, 1, []),
+        (21, 512, 4, [1, 2]),
+        (22, 512, 4, [1]),
+        (32, 512, 4, [1]),
+        (33, 512, 4, []),
+    ],
+)
+def test_suffix_drafts_fit_the_actual_batch_and_generation_length(
+    worker: str, clients: int, budget: int, median: int, depths: list[int]
+) -> None:
+    probe, best = _suffix_inputs(clients, worker)
+    best["settings"]["max_num_batched_tokens"] = budget
+    best["metrics"]["output_p50"] = median
+    expected = best["settings"].copy()
+    standalone = probe["settings"]["speculative_config"].copy()
+    trials = refine_suffix([probe, best], clients)
+    assert [t.settings for t in trials] == [
+        expected | {"speculative_config": standalone | {"num_speculative_tokens": depth}}
+        for depth in depths
+    ]
+    assert best["settings"] == expected
+    assert probe["settings"]["speculative_config"] == standalone
+
+
+def test_packed_drafts_require_both_exact_suffix_and_a_packed_leader() -> None:
+    probe, best = _suffix_inputs(16)
+    assert not refine_suffix([best], 16)
+    assert not refine_suffix([probe, best], 15)
+    assert not refine_suffix([probe, dict(best, status="rejected")], 16)
+    assert not refine_suffix([probe, best, dict(best, speedup=2, settings=_CONTROL.settings)], 16)
+    for worker in (DENSE_WORKER, PREFILL_WORKER, HEAD_WORKER):
+        assert not refine_suffix(_suffix_inputs(16, worker), 16)
+    for override in (
+        {"additional_config": {}},
+        {"speculative_config": probe["settings"]["speculative_config"]},
+        {"enable_prefix_caching": True},
+    ):
+        assert not refine_suffix([probe, dict(best, settings=best["settings"] | override)], 16)
+    for invalid in (
+        {"status": "failed", "settings": probe["settings"]},
+        dict(probe, quality=probe["quality"] | {"matches": 1}),
+        dict(probe, quality=probe["quality"] | {"repeatable": 0}),
+        dict(probe, runtime=probe["runtime"] | {"cache_enabled": True}),
+        dict(probe, runtime=probe["runtime"] | {"speculative_config": {}}),
+    ):
+        assert not refine_suffix([invalid, best], 16)
+    probe["settings"]["speculative_config"]["suffix_decoding_corpus_tokens"] = 1
+    assert not refine_suffix([probe, best], 16)
 
 
 def test_require_consistent_packing_counters_only_when_enabled() -> None:
@@ -511,6 +593,75 @@ def _reject_packing_edits(path: Path) -> None:
     inconsistent["architecture"]["trials"][-1]["packing"]["extra_bytes"] += 1600
     path.write_text(json.dumps(inconsistent), encoding="utf-8")
     assert "error" in explain_result(str(path))
+
+
+@pytest.mark.parametrize("failure", ["none", "tokens", "p95", "first", "restart"])
+def test_packed_suffix_rechecks_against_the_original_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    search = replace(_SEARCH, experiment="decode", require_faster_ttft=True)
+    runner = Runner(tmp_path, _WORK, search, tmp_path)
+    attempts = 0
+
+    def capture(trial: Trial, index: int) -> Record:
+        nonlocal attempts
+        assert index >= 0
+        row = _capture(trial, corrupt=False)
+        settings = trial.settings
+        row["runtime"]["cache_enabled"] = False
+        for key in ("scheduling_policy", "speculative_config"):
+            if key in settings:
+                row["runtime"][key] = settings[key]
+        run = row["runs"][0]
+        sample = run["samples"][0]
+        sample["ids"] = [9, 10, 11, 7]
+        if worker := settings.get("worker_cls"):
+            sample["first"] = 10
+            run["wall"] = {DECODE_WORKER: 0.18, NVFP4_WORKER: 0.16}.get(worker, 0.2)
+        if "additional_config" in settings:
+            depth = settings.get("speculative_config", {}).get("num_speculative_tokens", 0)
+            run["wall"] = (0.15, 0.14, 0.125)[depth]
+            if depth == 2:
+                attempts += 1
+                if failure == "tokens" or (failure == "restart" and attempts > 1):
+                    row["runs"][1] = run | {"samples": [sample | {"ids": [9, 10, 12, 7]}]}
+                elif failure == "p95":
+                    sample["elapsed"] = 110
+                elif failure == "first":
+                    sample["first"] = 20
+        return row
+
+    monkeypatch.setattr(runner, "capture", capture)
+    data = describe_serving(runner.run())
+    validate_serving(data)
+    one, two = data["trials"][-2:]
+    winner = two if failure == "none" else one
+    assert data["selected"] == winner["name"]
+    assert winner["verification"]["quality"]["matches"] == 2
+    assert two["status"] == ("confirmed" if failure == "none" else "rejected")
+    assert attempts == (2 if failure in ("none", "restart") else 1)
+    assert "Suffix draft" in data["summary"]
+    assert "NVFP4 selects 32 tokens" in data["summary"]
+    _verify_packed_suffix_metadata(data)
+
+
+def _verify_packed_suffix_metadata(data: Record) -> None:
+    packed, _, two = data["trials"][-3:]
+    assert "speculative_config" not in packed["settings"]
+    paths = data["architecture"]["trials"]
+    for depth, path in enumerate(paths[-2:], 1):
+        assert path["draft"] == {"method": "suffix", "max_tokens": depth, "request_local": True}
+        assert path["packing"] == paths[-3]["packing"]
+        assert path["head"] == "nvfp4_shortlist_bf16_rescore"
+    schema = Draft202012Validator(output_schema(CATALOG["optimize_serving"]))
+    schema.validate(data)
+    paths[-1]["draft"]["max_tokens"] = 3
+    assert not schema.is_valid(data)
+    paths[-1]["draft"]["max_tokens"] = 2
+    two["runtime"]["speculative_config"]["suffix_decoding_max_cached_requests"] = 1
+    two["settings"]["speculative_config"]["suffix_decoding_max_cached_requests"] = 1
+    with pytest.raises(ValueError, match="inconsistent"):
+        validate_serving(data)
 
 
 def test_restart_must_use_the_same_packed_buffer_budget(

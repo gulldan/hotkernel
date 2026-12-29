@@ -20,6 +20,7 @@ _MATRIX_DIMS = 2
 _ROW_TILE = 16
 _WIDE_TILE = 128
 _PREFILL_ROWS = 32
+_VERIFY_ROWS = 64
 _MAX_GROUP = 8
 _K = 64  # Match vLLM's invariant BF16 reduction order across all batch sizes.
 _INDEX_LIMIT = 2**31
@@ -140,10 +141,12 @@ def _fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return x.new_empty((x.shape[0], weight.shape[0]))
 
 
-def _packed_tile(n: int, sms: int) -> tuple[int, int, int]:
+def _packed_tile(n: int, sms: int, rows: int = _ROW_TILE) -> tuple[int, int, int]:
     """Limit register pressure from the in-register BF16 decoder."""
     _, width, warps, stages = _tile(_ROW_TILE, n, sms)
-    return (64, 4, 3) if width == _WIDE_TILE else (width, warps, stages)
+    if width == _WIDE_TILE or rows > _ROW_TILE:
+        return min(64, width), 4, 3
+    return width, warps, stages
 
 
 @cache
@@ -159,8 +162,10 @@ def _packing_module() -> ModuleType:
 def _packed(
     x: torch.Tensor, weight: torch.Tensor, buffers: list[torch.Tensor], base: int, mode: str
 ) -> torch.Tensor:
-    if not 0 < x.shape[0] <= _ROW_TILE:
-        if mode == "decode":
+    rows = x.shape[0]
+    limit = _VERIFY_ROWS if mode == "verify" else _ROW_TILE
+    if not 0 < rows <= limit or rows * max(weight.shape) >= _INDEX_LIMIT:
+        if mode in ("decode", "verify"):
             return _decode(x, weight)
         return _project(x, weight, prefill=mode == "prefill")
     mantissas, codes, exceptions = buffers
@@ -169,7 +174,7 @@ def _packed(
         msg = "Packed projection dimensions differ from the original weight."
         raise ValueError(msg)
     _, warps, stages = _packed_tile(
-        n, torch.cuda.get_device_properties(x.device).multi_processor_count
+        n, torch.cuda.get_device_properties(x.device).multi_processor_count, rows
     )
     result = _packing_module().project(
         x, mantissas, codes, exceptions, base, warps=warps, stages=stages
@@ -238,9 +243,14 @@ def _install(model: torch.nn.Module, *, prefill: bool = False, decode_only: bool
     return count
 
 
-def _try_packing(layer: torch.nn.Module, sms: int) -> int:
+def _try_packing(layer: torch.nn.Module, sms: int, *, verify_drafts: bool) -> int:
     weight = layer.weight
-    columns, warps, stages = _packed_tile(weight.shape[0], sms)
+    columns, _, _ = _packed_tile(weight.shape[0], sms)
+    sizes = (1, _ROW_TILE - 1, _ROW_TILE)
+    if verify_drafts:
+        sizes += (_ROW_TILE + 1, _PREFILL_ROWS, _PREFILL_ROWS + 1, _VERIFY_ROWS)
+    if sizes[-1] * max(weight.shape) >= _INDEX_LIMIT:
+        return 0
     module = _packing_module()
     packed = module.pack(weight, columns)
     if packed is None:
@@ -248,9 +258,10 @@ def _try_packing(layer: torch.nn.Module, sms: int) -> int:
     # Equal weight bits do not guarantee the same MMA layout or reduction order.
     generator = torch.Generator(device=weight.device).manual_seed(42)
     probe = torch.randn(
-        (_ROW_TILE, weight.shape[1]), device=weight.device, dtype=weight.dtype, generator=generator
+        (sizes[-1], weight.shape[1]), device=weight.device, dtype=weight.dtype, generator=generator
     )
-    for rows in (1, _ROW_TILE - 1, _ROW_TILE):
+    for rows in sizes:
+        _, warps, stages = _packed_tile(weight.shape[0], sms, rows)
         expected = linear_batch_invariant(probe[:rows], weight)
         actual = module.project(probe[:rows], *packed, warps=warps, stages=stages)
         if not torch.equal(actual.view(torch.int16), expected.view(torch.int16)):
@@ -259,13 +270,18 @@ def _try_packing(layer: torch.nn.Module, sms: int) -> int:
         layer.register_buffer(name, tensor, persistent=False)
     layer.hk_base = packed[3]
     method = layer.quant_method
-    method.mode = "decode" if method.decode_only else "prefill" if method.prefill else "dense"
+    if method.decode_only:
+        method.mode = "verify" if verify_drafts else "decode"
+    else:
+        method.mode = "prefill" if method.prefill else "dense"
     method.packed = True
     return sum(int(t.nbytes) for t in packed[:3])
 
 
 @torch.inference_mode()  # ty: ignore[dynamic-function-decorator-return] -- optional CUDA environment
-def _install_packed(model: torch.nn.Module, sms: int, budget: int) -> dict[str, int]:
+def _install_packed(
+    model: torch.nn.Module, sms: int, budget: int, *, verify_drafts: bool = False
+) -> dict[str, int]:
     """Cache reversible weights only for independent, bias-free linear projections."""
     owners = Counter(
         p.untyped_storage().data_ptr()
@@ -281,7 +297,7 @@ def _install_packed(model: torch.nn.Module, sms: int, budget: int) -> dict[str, 
             or layer.weight.numel() // _K * 100 > budget - used
         ):
             continue
-        if size := _try_packing(layer, sms):
+        if size := _try_packing(layer, sms, verify_drafts=verify_drafts):
             layers += 1
             used += size
     return {"packed_layers": layers, "packed_bytes": used}
@@ -292,6 +308,7 @@ class DenseWorker(Worker):
 
     _prefill = False
     _decode_only = False
+    _verify_drafts = False
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         """Install only after the engine has loaded and prepared the actual weights."""
@@ -318,6 +335,8 @@ class DenseWorker(Worker):
         self._packing: dict[str, int] = {}
         extra = getattr(self.vllm_config, "additional_config", None)
         if isinstance(extra, dict) and extra.get("hotkernel_pack_bf16") is True:
+            spec = getattr(self.vllm_config, "speculative_config", None)
+            self._verify_drafts = self._decode_only and getattr(spec, "method", None) == "suffix"
             self._prepare_packing(device.multi_processor_count)
 
     def _prepare_packing(self, sms: int) -> None:
@@ -327,7 +346,9 @@ class DenseWorker(Worker):
         # Reserve KV storage and leave half the remaining headroom for graphs and workspace.
         budget = (min(free, cap) - (getattr(cfg, "kv_cache_memory_bytes", None) or 0)) // 2
         if budget > 0 and getattr(self.vllm_config, "lora_config", None) is None:
-            self._packing = _install_packed(self.model_runner.get_model(), sms, budget)
+            self._packing = _install_packed(
+                self.model_runner.get_model(), sms, budget, verify_drafts=self._verify_drafts
+            )
         if not self._packing.get("packed_layers"):
             msg = "No eligible packed BF16 projections."
             raise RuntimeError(msg)
@@ -368,9 +389,12 @@ _nvfp4_shapes: set[tuple[int, int]] = set()
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
-def _score(x, w, scales, y, m, n, k, bn: tl.constexpr, bk: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917
-    row = tl.arange(0, 16)
-    col = tl.program_id(0) * bn + tl.arange(0, bn)
+def _score(x, w, scales, y, m, n, k, bn: tl.constexpr, bk: tl.constexpr, multi: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917  # fmt: skip
+    # Adjacent row groups read the same weight tile during draft verification.
+    group = tl.program_id(0) if multi else 0
+    column = tl.program_id(1) if multi else tl.program_id(0)
+    row = group * 16 + tl.arange(0, 16)
+    col = column * bn + tl.arange(0, bn)
     offsets = tl.arange(0, bk)
     a = x + tl.where(row < m, row, 0)[:, None] * k + offsets[None, :]
     b = w + col[:, None] * k + offsets[None, :]
@@ -399,10 +423,12 @@ def _pack_head(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
-def _score_nvfp4(x, xs, w, ws, out, m, n, k: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917  # fmt: skip
-    rows = tl.arange(0, 16)
+def _score_nvfp4(x, xs, w, ws, out, m, n, k: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr, multi: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
+    group = tl.program_id(0) if multi else 0
+    column = tl.program_id(1) if multi else tl.program_id(0)
+    rows = group * 16 + tl.arange(0, 16)
     src = tl.where(rows < m, rows, 0)
-    cols = tl.program_id(0) * bn + tl.arange(0, bn)
+    cols = column * bn + tl.arange(0, bn)
     values = tl.arange(0, bk // 2)
     groups = tl.arange(0, bk // 16)
     acc = tl.zeros((16, bn), dtype=tl.float32)
@@ -460,11 +486,15 @@ def _rank(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor) -> torch.
     m, k = x.shape
     n = packed.shape[0]
     scores = x.new_empty((m, n))
-    if packed.dtype == torch.uint8:
+    nvfp4 = packed.dtype == torch.uint8
+    columns = _NVFP4_COLUMNS if nvfp4 else _WIDE_TILE
+    multi = m > _ROW_TILE
+    grid = (triton.cdiv(m, _ROW_TILE), n // columns) if multi else (n // columns,)
+    if nvfp4:
         # Keep the global activation scale independent of the other requests in the batch.
         unit = torch.ones((1,), device=x.device, dtype=torch.float32)
         q, qs = _custom_ops.scaled_fp4_quant(x, unit, is_sf_swizzled_layout=False)
-        _score_nvfp4[(n // _NVFP4_COLUMNS,)](
+        _score_nvfp4[grid](
             q,
             qs,
             packed,
@@ -473,15 +503,16 @@ def _rank(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor) -> torch.
             m,
             n,
             k,
-            _NVFP4_COLUMNS,
+            columns,
             _WIDE_TILE,
+            multi,
             num_warps=4,
             num_stages=3,
         )
         _nvfp4_shapes.add((n, k))
     else:
-        _score[(n // _WIDE_TILE,)](
-            x, packed, scales, scores, m, n, k, _WIDE_TILE, _K, num_warps=4, num_stages=4
+        _score[grid](
+            x, packed, scales, scores, m, n, k, columns, _K, multi, num_warps=4, num_stages=4
         )
     return scores
 
@@ -507,8 +538,25 @@ def _rescore(x, weight, ids, out, n, k, shortlist: tl.constexpr, bm: tl.constexp
     tl.store(out + destinations, acc, mask=lanes[:, None] == 0)
 
 
+def _can_rank(m: int, n: int, k: int, columns: int, *, verify_drafts: bool) -> bool:
+    """Bound each draft grid and its padded row offsets before launching CUDA kernels."""
+    if m <= _ROW_TILE:
+        return m > 0
+    padded = (m + _ROW_TILE - 1) // _ROW_TILE * _ROW_TILE
+    return (
+        verify_drafts
+        and m <= _VERIFY_ROWS
+        and n // columns <= _MAX_GRID_Y
+        and padded * max(n, k, _SHORTLIST) < _INDEX_LIMIT
+    )
+
+
 def _head(
-    x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    verify_drafts: bool = False,  # noqa: FBT001, FBT002 -- positional torch.library schema
 ) -> torch.Tensor:
     """Shortlist in FP8 or NVFP4, then recompute every retained logit in BF16.
 
@@ -531,8 +579,8 @@ def _head(
         raise ValueError(msg)
     m, k = x.shape
     n = weight.shape[0]
-    # With m <= 16, the validated n*k bound also covers m*n, m*k and m*shortlist.
-    if m > _ROW_TILE or m == 0 or not x.is_contiguous():
+    columns = _NVFP4_COLUMNS if packed.dtype == torch.uint8 else _WIDE_TILE
+    if not x.is_contiguous() or not _can_rank(m, n, k, columns, verify_drafts=verify_drafts):
         return _project(x, weight)
     scores = _rank(x, packed, scales)
     ids = torch.topk(scores, _SHORTLIST, dim=1, sorted=False).indices.contiguous()
@@ -555,19 +603,28 @@ def _head(
     return scores
 
 
-_ops.define("head(Tensor x, Tensor weight, Tensor packed, Tensor scales) -> Tensor")
+_ops.define(
+    "head(Tensor x, Tensor weight, Tensor packed, Tensor scales, "
+    "bool verify_drafts=False) -> Tensor"
+)
 _ops.impl("head", _head, "CUDA")
 
 
 @torch.library.register_fake("hotkernel_dense::head")  # ty: ignore[dynamic-function-decorator-return]
 def _fake_head(
-    x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    verify_drafts: bool = False,  # noqa: FBT001, FBT002 -- positional torch.library schema
 ) -> torch.Tensor:
-    del packed, scales
+    del packed, scales, verify_drafts
     return _fake(x, weight)
 
 
 class _Head(_Embedding):
+    verify_drafts = False
+
     @staticmethod
     @override
     def apply(
@@ -575,7 +632,9 @@ class _Head(_Embedding):
     ) -> torch.Tensor:
         if bias is not None or x.ndim != _MATRIX_DIMS or x.dtype != torch.bfloat16:
             return linear_batch_invariant(x, layer.weight, bias)
-        return torch.ops.hotkernel_dense.head(x, layer.weight, layer.hk_packed, layer.hk_scales)
+        return torch.ops.hotkernel_dense.head(
+            x, layer.weight, layer.hk_packed, layer.hk_scales, layer.quant_method.verify_drafts
+        )
 
 
 class HeadWorker(DenseWorker):
@@ -607,6 +666,7 @@ class HeadWorker(DenseWorker):
         head.register_buffer("hk_packed", packed, persistent=False)
         head.register_buffer("hk_scales", scales, persistent=False)
         head.quant_method = _Head()
+        head.quant_method.verify_drafts = self._verify_drafts
 
     @override
     def projection_stats(self) -> dict[str, int]:

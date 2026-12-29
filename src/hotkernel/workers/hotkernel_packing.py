@@ -19,7 +19,8 @@ _EXPONENTS = 256
 _COLUMNS = (16, 32, 64)
 _MATRIX_DIMS = 2
 _PACKED_DIMS = 4
-_MAX_ROWS = 16
+_MIN_TILE = 16
+_MAX_ROWS = 64
 _MAX_STAGES = 5
 _INDEX_LIMIT = 2**31
 _CHUNK_ELEMENTS = 1 << 20
@@ -151,13 +152,13 @@ def pack(weight: Tensor, columns: int) -> _Packed | None:
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
-def _packed_linear(x, mantissas, codes, exceptions, y, m, n, k, base, bn: tl.constexpr, common: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
+def _packed_linear(x, mantissas, codes, exceptions, y, m, n, k, base, bn: tl.constexpr, common: tl.constexpr, bm: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
     pid = tl.program_id(0)
-    rows = tl.arange(0, 16)
+    rows = tl.arange(0, bm)
     cols = pid * bn + tl.arange(0, bn)
     src = tl.where(rows < m, rows, 0)
     offsets = tl.arange(0, 64)
-    acc = tl.zeros((16, bn), tl.float32)
+    acc = tl.zeros((bm, bn), tl.float32)
     for i in range(k // 64):
         line = (pid * (k // 64) + i) * bn + tl.arange(0, bn)
         a = tl.load(x + src[:, None] * k + i * 64 + offsets[None, :])
@@ -200,11 +201,12 @@ def project(  # noqa: PLR0913
         or x.device != mantissas.device
         or x.ndim != _MATRIX_DIMS
         or not 0 < x.shape[0] <= _MAX_ROWS
+        or x.shape[0] * max(n, k) >= _INDEX_LIMIT
         or x.shape[1] != k
         or x.dtype != torch.bfloat16
         or not x.is_contiguous()
     ):
-        msg = "Expected 1 to 16 contiguous BF16 input rows matching the packed weights."
+        msg = "Expected 1 to 64 contiguous BF16 input rows within 32-bit indexing limits."
         raise ValueError(msg)
     if (
         type(warps) is not int
@@ -229,6 +231,7 @@ def project(  # noqa: PLR0913
         base,
         columns,
         _COMMON,
+        max(_MIN_TILE, triton.next_power_of_2(m)),
         num_warps=warps,
         num_stages=stages,
     )

@@ -24,6 +24,7 @@ from hotkernel.serving.architecture import (
     refine_budget,
     refine_packing,
     refine_ranking,
+    refine_suffix,
 )
 from hotkernel.serving.measurement import best_confirmed, measure, verdict
 from hotkernel.serving.plan import GPU_EXPERIMENTS, Trial
@@ -350,6 +351,11 @@ class Runner:
         return trials
 
     def _refine(self, trials: list[Result]) -> None:
+        def test(probe: Trial) -> None:
+            if self.progress is not None:
+                self.progress(f"Testing {probe.name}")
+            trials.append(self.trial(probe, len(trials), trials[0]))
+
         refinements = (
             (fallback_decode, refine_budget, refine_ranking, refine_packing)
             if self.search.experiment == "decode"
@@ -357,9 +363,10 @@ class Runner:
         )
         for refine in refinements:
             if probe := refine(trials):
-                if self.progress is not None:
-                    self.progress(f"Testing {probe.name}")
-                trials.append(self.trial(probe, len(trials), trials[0]))
+                test(probe)
+        if self.search.experiment == "decode":
+            for probe in refine_suffix(trials, self.search.concurrency):
+                test(probe)
 
     def run(self) -> Result:
         """Evaluate a finite set of engine controls and shape-aware alternatives."""
