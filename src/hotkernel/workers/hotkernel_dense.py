@@ -384,6 +384,7 @@ _FP8_SM = 89
 _NVFP4_DEVICES = ((12, 0), (12, 1))
 _NVFP4_GROUP = 16
 _NVFP4_COLUMNS = 64
+_NVFP4_ALIGNMENT = 32  # vLLM can load BF16 inputs with a single 256-bit vector instruction.
 _head_shapes: set[tuple[int, int]] = set()
 _nvfp4_shapes: set[tuple[int, int]] = set()
 
@@ -459,6 +460,8 @@ def _pack_nvfp4(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         raise ValueError(msg)
     # The same positive scale multiplies every candidate. Ranking does not need an unscale.
     data = weight.detach()
+    if data.data_ptr() % _NVFP4_ALIGNMENT:
+        data = data.clone()
     low, high = torch.aminmax(data)
     peak = torch.maximum(low.abs(), high.abs()).float().clamp_min_(1e-12)
     inverse = (6.0 * torch.finfo(torch.float8_e4m3fn).max / peak).reshape(1)
@@ -581,6 +584,8 @@ def _head(
     n = weight.shape[0]
     columns = _NVFP4_COLUMNS if packed.dtype == torch.uint8 else _WIDE_TILE
     if not x.is_contiguous() or not _can_rank(m, n, k, columns, verify_drafts=verify_drafts):
+        return _project(x, weight)
+    if packed.dtype == torch.uint8 and x.data_ptr() % _NVFP4_ALIGNMENT:
         return _project(x, weight)
     scores = _rank(x, packed, scales)
     ids = torch.topk(scores, _SHORTLIST, dim=1, sorted=False).indices.contiguous()

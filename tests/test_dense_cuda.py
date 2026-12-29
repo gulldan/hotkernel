@@ -276,6 +276,26 @@ def draft_head(request: pytest.FixtureRequest) -> torch.nn.Module:
     return layer
 
 
+def test_nvfp4_handles_contiguous_slices_with_unaligned_storage() -> None:
+    import torch  # noqa: PLC0415
+
+    from hotkernel.workers import hotkernel_dense as dense  # noqa: PLC0415
+
+    weight = torch.randn(512 * 256 + 1, device="cuda", dtype=torch.bfloat16)[1:].view(512, 256)
+    if not dense._supports_nvfp4(weight):
+        pytest.skip("NVFP4 requires SM 120 or 121 and the vLLM and Triton FP4 operators")
+    assert weight.data_ptr() % dense._NVFP4_ALIGNMENT != 0
+    packed, scales = dense._pack_nvfp4(weight)
+    aligned = weight.clone()
+    other, factors = dense._pack_nvfp4(aligned)
+    assert torch.equal(packed, other)
+    assert torch.equal(scales.view(torch.uint8), factors.view(torch.uint8))
+    for rows in (1, 16, 33, 64):
+        x = weight[:rows]
+        result = dense._head(x, aligned, packed, scales, verify_drafts=True)
+        assert torch.equal(result, dense._project(x, aligned))
+
+
 def test_draft_rank_matches_independent_row_groups(draft_head: torch.nn.Module) -> None:
     import torch  # noqa: PLC0415
 
