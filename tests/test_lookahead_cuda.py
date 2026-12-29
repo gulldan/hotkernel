@@ -144,6 +144,7 @@ def test_lookahead_keeps_native_verification_and_consumes_each_batch_once(
     assert lookahead.supported(runner)
     suffix = lookahead.install(runner)
     assert runner.speculator is suffix
+    assert runner.rejection_sampler.enable_adaptive_verification is False
     assert not lookahead.supported(runner)
     verified = runner.rejection_sampler(logits, batch)
     assert torch.equal(reference.num_sampled, verified.num_sampled)

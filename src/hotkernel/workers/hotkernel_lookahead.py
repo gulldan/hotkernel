@@ -228,6 +228,11 @@ class _Capture:
         self.vocab_size = runner.vocab_size
         self.suffix = suffix
 
+    @property
+    def enable_adaptive_verification(self) -> bool:
+        """Expose the verifier's fixed draft mode during vLLM graph warmup."""
+        return bool(self.verifier.enable_adaptive_verification)
+
     def __call__(
         self,
         logits: Tensor,
