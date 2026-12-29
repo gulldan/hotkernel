@@ -422,15 +422,16 @@ their requests overlap in time.
 
 ## Read the report
 
-Open the HTML offline. The headline shows the run decision or the trace under inspection. Choose a
-metric to compare configurations, then select a configuration to inspect its
-passes, time to first token and results by task. Click a pass to pin its values.
-Use the arrow keys to move and Escape to return to the overall measurement.
-Expand a row for timings and engine settings. Choose **On time** to compare
-rates under the supplied limits. Open **Show tests** to see the evidence,
-proposed experiment, validation and sources for a configuration. Its selector
-also updates the pass and task charts. **Copy run summary** retains the original
-decision. Documentation links open only on request.
+The first chart shows the highest-priority check for the current configuration.
+Click a percentage to see the exact counts. With more than five tasks, the chart
+shows the four highest rates and pools the remaining tasks. **By task** shows all
+groups. Open **Checks** to switch findings and see one suggested test at a time.
+
+Choose a metric to compare configurations or **On time** to apply the supplied
+latency limits. Expand a row for timings and engine settings. Select a configuration
+to update the finding, pass chart and task breakdown together. Click a pass to pin
+it, use the arrow keys to move and Escape to reset. The copy button preserves the
+original run summary. The report works offline.
 
 | Check | What it counts |
 | --- | --- |

@@ -133,7 +133,7 @@ def _assets(kinds: list[str]) -> tuple[list[Path], list[Path]]:
     styles = [_ASSETS / "report.css"]
     scripts = [_ASSETS / "format.js"]
     if "serving" in kinds:
-        scripts.append(_ASSETS / "serving-passes.js")
+        scripts.extend((_ASSETS / "serving-findings.js", _ASSETS / "serving-passes.js"))
     for view in ("retrieval", "serving", "optimization", "benchmark"):
         if view in kinds:
             scripts.append(_ASSETS / f"{view}.js")

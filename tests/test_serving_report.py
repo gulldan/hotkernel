@@ -97,6 +97,7 @@ def test_serving_report_embeds_safe_data_and_mixed_views(tmp_path: Path) -> None
     assert 'const kinds = ["serving", "profile"]' in html
     assert "function showServing(" in html
     assert "function servingPasses(" in html
+    assert "function servingFinding(" in html
     payload = html.split('<script type="application/json" id="runs">')[1].split("</script>")[0]
     serving = json.loads(payload)[0]
     assert serving == describe_serving(data)

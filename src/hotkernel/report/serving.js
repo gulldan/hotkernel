@@ -46,54 +46,107 @@ function showServing(run, runIndex) {
       .replace(/(\d)-token\b/g, "$1\u2011token")
       .replace(/(\d) (late|missed)\b/g, "$1\u00a0$2");
   }
-  function experiments(parent) {
-    const toggle = add(parent, "button", "Show tests", "srv-tests");
-    const plan = add(intro, "div", "", "srv-plan");
-    plan.id = "serving-tests";
-    plan.hidden = true;
-    toggle.setAttribute("aria-controls", plan.id);
+  function showChart(finding) {
+    title.replaceChildren();
+    if (finding.highlight) add(title, "strong", finding.highlight + " ");
+    title.append(finding.title);
+    graphic.classList.toggle("srv-warning", !!finding.warn);
+    graphic.replaceChildren();
+    for (const { label, value, fraction, detail } of finding.bars) {
+      const item = add(graphic, "li");
+      const bar = add(item, detail ? "button" : "div", "", "srv-bar");
+      add(bar, "span", label);
+      const readout = add(bar, "strong", value);
+      if (detail) {
+        bar.title = label + " · " + detail + " · " + value;
+        bar.setAttribute("aria-label", bar.title);
+        bar.setAttribute("aria-pressed", "false");
+        bar.onclick = () => {
+          const showCount = bar.getAttribute("aria-pressed") === "false";
+          bar.setAttribute("aria-pressed", String(showCount));
+          readout.textContent = showCount ? detail : value;
+        };
+      }
+      const track = add(bar, "span", "", "track");
+      track.setAttribute("aria-hidden", "true");
+      add(track, "i").style.width = fraction * 100 + "%";
+    }
+  }
+
+  function explainCheck(parent, action) {
+    parent.replaceChildren();
+    const notes = add(parent, "dl");
+    if (action.kind === "goodput") {
+      add(notes, "dt", "Limits");
+      add(notes, "dd", thresholds.join(" · "));
+    }
+    for (const [label, text] of [
+      ["Test", action.change],
+      ["Verify", action.verify],
+    ]) {
+      add(notes, "dt", label);
+      add(notes, "dd", keepUnits(text));
+    }
+    const more = add(parent, "details", "", "srv-sources");
+    add(more, "summary", "Evidence and sources");
+    add(more, "p", keepUnits(action.evidence));
+    const links = add(more, "div", "", "srv-links");
+    for (const source of action.sources) {
+      const link = add(links, "a", source.label);
+      link.href = source.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+    }
+  }
+
+  function experiments(toggle, panel) {
+    const labels = {
+      output_limits: "Token limit",
+      empty_outputs: "Empty replies",
+      goodput: "Deadlines",
+      agreement: "Agreement",
+      repeat_baseline: "Repeatability",
+      validate_candidate: "Accuracy",
+      decode: "Generation",
+      first_token: "First token",
+      scheduler: "Scheduler",
+      prefix: "Prefix cache",
+      skip_cache: "Prefix cache",
+      inspect_failures: "Failures",
+      review_checks: "Validation",
+      control: "Drift",
+    };
+    const menu = add(intro, "div", "", "srv-topics");
+    menu.id = "serving-topics";
+    menu.hidden = true;
+    intro.insertBefore(menu, graphic);
+    menu.setAttribute("role", "group");
+    menu.setAttribute("aria-label", "Recommended checks");
+    panel.id = "serving-tests";
+    panel.hidden = true;
+    toggle.setAttribute("aria-controls", menu.id + " " + panel.id);
     toggle.setAttribute("aria-expanded", "false");
     toggle.onclick = () => {
-      plan.hidden = !plan.hidden;
-      toggle.setAttribute("aria-expanded", String(!plan.hidden));
-      toggle.textContent = plan.hidden ? "Show tests" : "Hide tests";
+      panel.hidden = !panel.hidden;
+      menu.hidden = panel.hidden;
+      toggle.setAttribute("aria-expanded", String(!panel.hidden));
     };
-    const heading = add(plan, "h2", "Recommended tests");
-    const config = comparing ? options("Recommended tests for", heading) : null;
-    if (config) config.onchange = () => inspect(config.selectedIndex);
-    else if (focus) add(heading, "span", focus.name);
-    const list = add(plan, "div");
-    function update() {
+    return () => {
       const index = complete.indexOf(focus);
-      if (config) config.selectedIndex = index;
       const actions = servingTests[runIndex][index] ?? facts.actions;
-      list.replaceChildren();
-      for (const [i, action] of actions.entries()) {
-        const row = add(list, "details");
-        row.open = i === 0;
-        const title = add(row, "summary");
-        add(title, "strong", action.title);
-        add(title, "span", keepUnits(action.evidence));
-        const body = add(row, "dl");
-        for (const [key, value] of [
-          ["Test", action.change],
-          ["Verify", action.verify],
-        ]) {
-          add(body, "dt", key);
-          add(body, "dd", keepUnits(value));
-        }
-        add(body, "dt", "Sources");
-        const links = add(body, "dd", "", "srv-links");
-        for (const source of action.sources) {
-          const link = add(links, "a", source.label);
-          link.href = source.url;
-          link.target = "_blank";
-          link.rel = "noopener noreferrer";
-        }
+      toggle.textContent = actions.length === 1 ? "1 check" : actions.length + " checks";
+      toggle.setAttribute("aria-label", "Recommended checks (" + actions.length + ")");
+      menu.replaceChildren();
+      for (const action of actions) {
+        const button = add(menu, "button", labels[action.kind] ?? action.title);
+        button.title = action.title;
       }
-    }
-    update();
-    return update;
+      bindRows(menu, (i) => {
+        const action = actions[i];
+        showChart(servingFinding(run, focus, action.kind));
+        explainCheck(panel, action);
+      });
+    };
   }
   function prefixChart(parent = root) {
     const section = add(parent, "section", "", "srv-prefix");
@@ -295,6 +348,22 @@ function showServing(run, runIndex) {
     const panel = add(root, "details", "", "srv-method");
     add(panel, "summary", baseline ? "How this was measured" : "How reuse was estimated");
     if (baseline) {
+      add(
+        panel,
+        "p",
+        [
+          facts.model_label,
+          run.precision,
+          run.gpu,
+          count(run.requests) + "\u00a0prompts × " + count(run.repeats) + "\u00a0passes",
+          "Up to " + count(run.concurrency) + "\u00a0active",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      );
+      if (imported)
+        add(panel, "p", "Saved traces. Compare rates only within the same replay mode.");
+      add(panel, "p", keepUnits(facts.headline + ". " + facts.next_step));
       const modes = new Map([
         ["continuous", "Each completed request released a slot for the next one."],
         ["fixed", "Each group finished before the next group started."],
@@ -389,96 +458,48 @@ function showServing(run, runIndex) {
     title.textContent = budget.max_shared_tokens
       ? `At most ${share(budget.blocks[0].tokens / budget.input_tokens)} of input repeats`
       : "No shared prompt prefixes";
-    add(
-      intro,
-      "p",
-      budget.max_shared_tokens
-        ? "Select the block size reported by your engine to estimate how much of that overlap it can use."
-        : "Skip a prefix cache trial for this workload.",
-    );
-    experiments(add(intro, "div", "", "srv-next"));
     lengths(intro);
     prefixChart();
+    const plan = add(root, "details", "", "srv-plan");
+    add(plan, "summary", facts.actions[0].title);
+    explainCheck(add(plan, "div"), facts.actions[0]);
     method();
     return;
   }
   const multiple = run.trials.length > 1;
-  const modes = new Map([
-    ["fixed", "Fixed groups"],
-    ["invariant", "Batch invariance"],
-    ["continuous", "Continuous"],
-  ]);
-  const narrative = add(intro, "p", "", "srv-narrative");
-  function describeFocus() {
-    title.textContent = keepUnits(facts.headline);
-    narrative.replaceChildren();
-    if (imported && focus.name !== facts.reviewed_configuration && facts.baseline_repeatable) {
-      const { matches, total } = focus.quality;
-      title.textContent =
-        rate(focus.metrics.requests_per_second) +
-        (focus === baseline
-          ? " on the baseline"
-          : " with " + ratio(matches, total) + " exact matches");
-    }
-    if (focus !== baseline && facts.baseline_repeatable) {
-      narrative.append(focus.name + " delivered ");
-      add(narrative, "strong", fmt(focus.speedup, 2) + "×");
-      narrative.append(
-        " the throughput of " +
-          baseline.name +
-          " (" +
-          rate(baseline.metrics.requests_per_second) +
-          ").",
-      );
-      if (
-        imported &&
-        runs.some(
-          (other) => other.kind === "serving" && other.replay && other.replay !== run.replay,
-        )
-      )
-        narrative.append(" Compare rates only within this replay mode.");
-      if (focus.status === "rejected") narrative.append(" " + focus.reason.replace(/\.?$/, "."));
-      if (focus.status === "confirmed")
-        narrative.append(" All " + count(focus.quality.total) + " outputs matched.");
-    } else {
-      narrative.append(baseline.name + " averaged ");
-      add(narrative, "strong", rate(baseline.metrics.requests_per_second));
-      narrative.append(
-        facts.variation
-          ? ". " + facts.variation
-          : " with 95% of responses completed within " +
-              time(baseline.metrics.p95_ms).replace(" ", "\u00a0") +
-              ".",
-      );
-    }
-  }
-  describeFocus();
-  const meta = add(intro, "div", "", "srv-meta");
-  const environment = add(meta, "div");
-  add(environment, "span", facts.model_label);
-  if (run.precision) add(environment, "span", run.precision);
-  const device = add(meta, "div");
-  if (!run.replay) device.className = "srv-device-only";
-  add(device, "span", run.gpu, "srv-host");
-  if (run.replay) add(device, "span", modes.get(run.replay) ?? run.replay);
-  const load = add(meta, "div");
-  add(load, "span", count(run.requests) + "\u00a0prompts × " + count(run.repeats) + "\u00a0passes");
-  add(load, "span", "Up to " + count(run.concurrency) + "\u00a0active");
-  if (imported) add(environment, "span", comparing ? "Saved traces" : "Saved trace");
-  const note = add(intro, "div", "", "srv-next");
-  const next = add(note, "span");
-  add(next, "strong", "Next");
-  const step = document.createTextNode(facts.next_step);
-  next.append(step);
-  const updateTests = experiments(note);
-  const copy = add(note, "button", "Copy run summary", "srv-copy");
-  copy.setAttribute("aria-live", "polite");
+  intro.classList.add("srv-overview");
+  const top = add(intro, "div", "", "srv-overview-head");
+  top.append(title);
+  title.setAttribute("aria-live", "polite");
+  const toggle = add(top, "button", "", "srv-tests");
+  const graphic = add(intro, "ul", "", "srv-finding");
+  title.id = "serving-finding";
+  graphic.setAttribute("aria-labelledby", title.id);
+  const footer = add(intro, "div", "", "srv-context");
+  const config = comparing ? options("Inspect findings for", footer) : null;
+  if (config) config.onchange = () => inspect(config.selectedIndex);
+  else add(footer, "strong", focus.name);
+  const comparison = add(footer, "span", "", "srv-reference-rate");
+  const scope = add(footer, "div", "", "srv-scope");
+  add(scope, "span", facts.model_label.split("/").pop()).title = facts.model_label;
+  const load = add(scope, "span", count(run.requests) + "\u00a0prompts");
+  add(load, "small", " ×\u00a0" + count(run.repeats) + "\u00a0passes");
+  add(scope, "span", count(run.concurrency) + "\u00a0active");
+  const copy = add(scope, "button", "", "srv-copy");
+  copy.title = "Copy run summary";
+  copy.setAttribute("aria-label", copy.title);
+  copy.innerHTML =
+    '<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="7" y="7" width="10.5" height="10.5" rx="2"/><path d="M13 5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v7.5A1.5 1.5 0 0 0 4 13h1"/></svg>';
+  const feedback = add(copy, "span");
+  feedback.setAttribute("role", "status");
+  let copied;
   copy.onclick = async () => {
     try {
       await navigator.clipboard.writeText(run.summary);
-      copy.textContent = "Copied";
-      setTimeout(() => {
-        copy.textContent = "Copy run summary";
+      feedback.textContent = "Copied";
+      clearTimeout(copied);
+      copied = setTimeout(() => {
+        feedback.textContent = "";
       }, 1800);
     } catch {
       const output =
@@ -486,9 +507,24 @@ function showServing(run, runIndex) {
       output.readOnly = true;
       output.setAttribute("aria-label", "Report summary");
       output.select();
-      copy.textContent = "Select summary";
     }
   };
+  const updateTests = experiments(toggle, add(intro, "div", "", "srv-plan"));
+  function overview() {
+    if (config) config.selectedIndex = complete.indexOf(focus);
+    comparison.replaceChildren();
+    if (facts.action === "keep_baseline" || (winner && focus !== winner)) {
+      comparison.textContent = facts.headline;
+    } else if (focus !== baseline && facts.baseline_repeatable) {
+      add(comparison, "strong", fmt(focus.speedup, 2) + "×");
+      comparison.append(" throughput ");
+      add(comparison, "span", "vs " + baseline.name);
+    } else {
+      comparison.textContent = rate(focus.metrics.requests_per_second);
+    }
+    updateTests();
+  }
+  overview();
 
   function options(label, parent) {
     const select = add(parent, "select");
@@ -805,12 +841,7 @@ function showServing(run, runIndex) {
     focus = complete[i];
     if (compare) compare.selectedIndex = i;
     taskConfig?.(i);
-    updateTests();
-    if (imported && facts.baseline_repeatable) {
-      describeFocus();
-      const actions = servingTests[runIndex][i];
-      step.textContent = actions ? actions[0].title + "." : facts.next_step;
-    }
+    overview();
     plot();
     review();
   }
@@ -822,6 +853,7 @@ function showServing(run, runIndex) {
     const base = read(baseline.metrics);
     const maximum = metric.ceiling ?? Math.max(...complete.map((t) => read(t.metrics) ?? 0));
     heading.textContent = metric.title;
+    if (deadline) deadline.hidden = metric.label !== "On time";
     for (const { bar, value, change, trial } of bars) {
       const actual = read(trial.metrics);
       value.textContent = Number.isFinite(actual) ? format(actual) : "—";
