@@ -35,6 +35,8 @@ _QUEUE_TIE_RATIO = 1.01
 _DECODE_SHARE = 0.5
 _PACKING = "hotkernel_pack_bf16"
 _LOOKAHEAD = "hotkernel_lookahead"
+_ATTENTION = "hotkernel_group_attention"
+_PREFETCH = "hotkernel_prefetch"
 _QUEUE_POLICY = "hotkernel_queue_policy"
 _PACKED_TILE_BYTES = 16 * 100  # At least 16 output columns, each with 64 BF16 weights.
 _SHARED_TILE_BYTES = {"packed_pair_tiles": 64 * 98, "packed_quad_tiles": 64 * 97}
@@ -96,6 +98,7 @@ def _check_extensions(settings: Record, stats: Record) -> None:
     ):
         msg = "Missing or inconsistent fused SwiGLU execution evidence."
         raise ValueError(msg)
+    _check_memory(extra, stats)
     path = extra.get("hotkernel_draft_head")
     digest = extra.get("hotkernel_draft_sha256")
     if (path is not None or digest is not None or "draft_sha256" in stats) and not (
@@ -110,6 +113,28 @@ def _check_extensions(settings: Record, stats: Record) -> None:
         and settings.get("speculative_config") == _suffix(2)
     ):
         msg = "Missing or inconsistent calibrated draft head evidence."
+        raise ValueError(msg)
+
+
+def _check_memory(extra: Record, stats: Record) -> None:
+    """Require proof that the grouped kernel and the weight reader ran when requested."""
+    for flag, keys in (
+        (_ATTENTION, ("grouped_attention_layers", "grouped_attention_launches")),
+        (_PREFETCH, ("prefetch_passes",)),
+    ):
+        counts = [stats.get(key) for key in keys]
+        if extra.get(flag, False) is False and counts == [None] * len(keys):
+            continue
+        if (
+            extra.get(flag) is not True
+            or extra.get(_PACKING) is not True
+            or not all(type(count) is int and count > 0 for count in counts)
+        ):
+            msg = f"Missing or inconsistent {flag} execution evidence."
+            raise ValueError(msg)
+    layers = stats.get("grouped_attention_layers")
+    if layers is not None and layers != stats.get("groupable_attention_layers"):
+        msg = "Only some of the groupable attention layers were replaced."
         raise ValueError(msg)
 
 
@@ -141,9 +166,15 @@ def packing_evidence(runtime: Record) -> Record | None:
         "extra_bytes": stats["packed_bytes"],
         **{
             k: stats[k]
-            for k in ("fused_swiglu_layers", "fused_swiglu_shapes", "draft_sha256")
+            for k in (
+                "fused_swiglu_layers",
+                "fused_swiglu_shapes",
+                "grouped_attention_layers",
+                "draft_sha256",
+            )
             if k in stats
         },
+        **({"weight_prefetch": True} if "prefetch_passes" in stats else {}),
     }
 
 
@@ -515,6 +546,28 @@ def refine_lookahead(trials: list[Record]) -> Trial | None:
     if any(t["settings"] == candidate for t in trials):
         return None
     return Trial("vllm", f"{best['name']} · lookahead", candidate)
+
+
+def _extend_packed(trials: list[Record], flag: str, support: str, label: str) -> Trial | None:
+    """Add one flag to the leading packed decoder when its worker reported support for it."""
+    best = best_confirmed(trials)
+    if best is None or not best["runtime"].get("projections", {}).get(support):
+        return None
+    extra = best["settings"].get("additional_config", {})
+    candidate = best["settings"] | {"additional_config": extra | {flag: True}}
+    if extra.get(_PACKING) is not True or any(t["settings"] == candidate for t in trials):
+        return None
+    return Trial("vllm", f"{best['name']} · {label}", candidate)
+
+
+def refine_attention(trials: list[Record]) -> Trial | None:
+    """Read each KV page once per step when the leading decoder verifies drafts."""
+    return _extend_packed(trials, _ATTENTION, "groupable_attention_layers", "grouped attention")
+
+
+def refine_prefetch(trials: list[Record]) -> Trial | None:
+    """Load the leading decoder's packed weights ahead of use when they exceed the L2 cache."""
+    return _extend_packed(trials, _PREFETCH, "prefetch_supported", "weight prefetch")
 
 
 def tiered_queue(trials: list[Record]) -> Trial | None:

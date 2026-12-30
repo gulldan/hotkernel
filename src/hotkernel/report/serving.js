@@ -761,6 +761,12 @@ function showServing(run, runIndex) {
           choice("Decode projections", path.draft ? "Up to 64 rows" : "Up to 16 rows");
         if (path.packing?.fused_swiglu_layers)
           choice("Fused SwiGLU", count(path.packing.fused_swiglu_layers) + "\u00a0layers");
+        if (path.packing?.grouped_attention_layers)
+          choice(
+            "Grouped attention",
+            count(path.packing.grouped_attention_layers) + "\u00a0layers",
+          );
+        if (path.packing?.weight_prefetch) choice("Weight prefetch", "Next layers into L2");
         if (path.packing) {
           choice(
             "Packed BF16",

@@ -398,11 +398,13 @@ If the high bytes do not fit, HotKernel stores signs and mantissas directly
 and encodes twelve consecutive exponents. Layers that fit neither format keep
 their original path.
 
-During draft verification, the decode worker can reuse 64-column weight tiles
-across groups of prompt rows above 64 tokens. It checks grid width, partial
-tiles and shared memory. It warms up the selected groups with aligned and
-partial inputs for each weight shape and compares BF16 bits against vLLM
-before serving. Large grids keep the engine's persistent kernel.
+During draft verification, the decode worker splits prompts above 64 tokens
+into row blocks that share each weight tile. Up to 192 or 320 rows, depending
+on tile width, it reads the packed weights. Taller prompts use the original
+weights, with the gate, up and SiLU steps in one kernel when SwiGLU is fused.
+The row limits were measured on GB10. The worker warms up each block layout
+with aligned and partial inputs for every weight shape and compares BF16 bits
+against vLLM before serving. Other prompts keep the engine's persistent kernel.
 The original weights remain available for longer prompts. The packed copy
 adds 75.78% to 78.125% of the weight size of each packed layer. Check
 `architecture.trials[].packing` for the layer count, distinct shapes dispatched
@@ -481,6 +483,30 @@ all draft sources before client stop rules and output limits. Use output
 tokens per second and client latency to check the actual benefit. Reports
 without verification counters omit these fields.
 
+### Group attention and prefetch weights
+
+The search can add two more changes to the fastest confirmed packed decoder.
+Each is a separate trial and depends on what the loaded worker reports, not on
+the model name.
+
+- **Grouped attention** (`hotkernel_group_attention`) applies when several
+  query heads share one key/value head. It reads each KV page once for all of
+  them. Heads can hold 64 or 128 values, with two to four query heads per
+  KV head. HotKernel compiles it at startup from bundled FlashAttention 2 headers,
+  so the image needs the NVIDIA compiler. It also needs draft verification.
+  Prompts and unsupported batches keep vLLM's kernel. The worker counts
+  compatible layers in `groupable_attention_layers`.
+- **Weight prefetch** (`hotkernel_prefetch`) runs a small reader on a second
+  CUDA stream. It loads the packed weights of the next layers into the L2 cache
+  while other kernels leave memory idle. The worker offers it when the packed
+  weights exceed the L2 cache. The reader writes nothing.
+
+Check `architecture.trials[].packing` for `grouped_attention_layers` and
+`weight_prefetch`. A trial fails if a requested kernel never ran. Both must
+pass the same exact-output, latency and restart checks as other candidates.
+Prefetch competes for memory with small kernels, so it can lower throughput
+when a model spends little time on its projections.
+
 ## Measure two-token drafts and fused SwiGLU
 
 ```python
@@ -513,6 +539,8 @@ The worker traces the operations, checks dimensions and ownership, and
 compares BF16 outputs on aligned and partial batches before enabling each
 block. It keeps separate operations on incompatible layers. If no block
 qualifies, the fused trial fails and the first trial remains eligible.
+The search then tests [grouped attention and weight prefetch](#group-attention-and-prefetch-weights)
+on the faster of the two.
 
 Check `architecture.trials[].packing` for `fused_swiglu_layers`,
 `fused_swiglu_shapes` and the optional `draft_sha256`. The search checks

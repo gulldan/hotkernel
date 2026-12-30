@@ -24,9 +24,11 @@ from hotkernel.serving.architecture import (
     fallback_decode,
     nvfp4_trials,
     packing_evidence,
+    refine_attention,
     refine_budget,
     refine_lookahead,
     refine_packing,
+    refine_prefetch,
     refine_ranking,
     refine_suffix,
     tiered_queue,
@@ -400,19 +402,23 @@ class Runner:
         budget = partial(refine_budget, ttft_margin=margin)
         refinements = {
             "adaptive": (refine_budget, refine_packing),
+            "draft": (),
             "decode": (fallback_decode, budget, refine_ranking, refine_packing),
             "full_vocab": (budget, refine_packing),
         }[self.search.experiment]
         for refine in refinements:
             if probe := refine(trials):
                 test(probe)
-        if self.search.experiment in DECODE_EXPERIMENTS:
+        decode = self.search.experiment in DECODE_EXPERIMENTS
+        if decode:
             for probe in refine_suffix(trials, self.search.concurrency):
                 test(probe)
-            if extra := refine_lookahead(trials):
-                test(extra)
-            if self.search.queue_policy == "tiered" and (queue := tiered_queue(trials)):
-                test(queue)
+        last = (refine_lookahead,) if decode else ()
+        last += (refine_attention, refine_prefetch)
+        last += (tiered_queue,) if decode and self.search.queue_policy == "tiered" else ()
+        for refine in last:
+            if probe := refine(trials):
+                test(probe)
 
     def run(self) -> Result:
         """Evaluate a finite set of engine controls and shape-aware alternatives."""
@@ -426,7 +432,7 @@ class Runner:
         trials = self._trials(configs)
         if trials[0]["status"] == "failed":
             return {"error": "Baseline failed. " + trials[0]["reason"], "trials": trials}
-        if self.search.experiment in ("adaptive", *DECODE_EXPERIMENTS):
+        if self.search.experiment in ("adaptive", "draft", *DECODE_EXPERIMENTS):
             self._refine(trials)
         if any(row["status"] == "confirmed" for row in trials):
             reference = configs[0]

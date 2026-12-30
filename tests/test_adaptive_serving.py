@@ -1163,6 +1163,61 @@ def test_draft_compares_fusion_with_the_same_verified_predictor(
     _check_fused_draft(data, pure, fused, digest)
 
 
+@pytest.mark.parametrize("ran", [True, False])
+def test_packed_drafts_add_only_the_levers_their_worker_supports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ran: bool
+) -> None:
+    runner = Runner(tmp_path, _WORK, replace(_SEARCH, experiment="full_vocab"), tmp_path)
+    counters = {
+        "hotkernel_group_attention": {
+            "grouped_attention_layers": 2,
+            "grouped_attention_launches": 9 if ran else 0,
+        },
+        "hotkernel_prefetch": {"prefetch_passes": 5},
+    }
+
+    def capture(trial: Trial, index: int) -> Record:
+        assert index >= 0
+        row = _capture(trial, corrupt=False)
+        settings, runtime, run = trial.settings, row["runtime"], row["runs"][0]
+        runtime["cache_enabled"] = False
+        run["samples"][0]["ids"] = [9, 10, 11, 7]
+        for key in ("scheduling_policy", "speculative_config"):
+            if key in settings:
+                runtime[key] = settings[key]
+        if config := settings.get("additional_config"):
+            depth = settings.get("speculative_config", {}).get("num_speculative_tokens", 0)
+            run["wall"] = (0.4, 0.35, 0.3)[depth]
+            runtime["projections"]["prefetch_supported"] = 1
+            if depth:
+                runtime["projections"]["groupable_attention_layers"] = 2
+            for flag, counts in counters.items():
+                if config.get(flag):
+                    runtime["projections"].update(counts)
+                    run["wall"] -= 0.02
+        check_projection(settings, runtime)
+        return row
+
+    monkeypatch.setattr(runner, "capture", capture)
+    data = describe_serving(runner.run())
+    validate_serving(data)
+    Draft202012Validator(output_schema(CATALOG["optimize_serving"])).validate(data)
+    base, attention, both = data["trials"][-3:]
+    config = base["settings"]["additional_config"]
+    assert attention["settings"]["additional_config"] == config | {
+        "hotkernel_group_attention": True
+    }
+    # A lever that never ran must not stay in the settings of the next trial.
+    source = attention if ran else base
+    assert attention["status"] == ("confirmed" if ran else "failed")
+    assert both["settings"]["additional_config"] == source["settings"]["additional_config"] | {
+        "hotkernel_prefetch": True
+    }
+    assert data["selected"] == both["name"]
+    assert "Weight prefetch" in data["summary"]
+    assert ("Grouped attention" in data["summary"]) == ran
+
+
 def _check_fused_draft(data: Record, pure: Record, fused: Record, digest: str) -> None:
     assert data["selected"] == fused["name"]
     assert "Fused SwiGLU" in data["summary"]

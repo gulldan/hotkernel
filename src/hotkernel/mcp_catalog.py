@@ -92,6 +92,8 @@ _GPU_TRIAL = _object(
             {
                 "fused_swiglu_layers": {"type": "integer", "minimum": 1},
                 "fused_swiglu_shapes": {"type": "integer", "minimum": 1},
+                "grouped_attention_layers": {"type": "integer", "minimum": 1},
+                "weight_prefetch": {"const": True},
                 "draft_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
             },
         ),

@@ -423,6 +423,10 @@ def _packed_summary(row: Result) -> list[str]:
         )
         if fused := projections.get("fused_swiglu_layers"):
             lines.append(f"Fused SwiGLU · {fused} packed projections with activation")
+        if grouped := projections.get("grouped_attention_layers"):
+            lines.append(f"Grouped attention · {grouped} layers read each KV page once")
+        if projections.get("prefetch_passes"):
+            lines.append("Weight prefetch · a second CUDA stream loads the next layers into L2")
         if digest := projections.get("draft_sha256"):
             lines.append(f"Calibrated draft · SHA-256 {digest[:12]} · target verifies each token")
         if draft := row["runtime"].get("speculative_config"):

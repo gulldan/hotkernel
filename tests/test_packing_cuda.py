@@ -122,6 +122,22 @@ def test_projection_accepts_contiguous_views_at_element_offsets() -> None:
     _equal_bits(actual, linear_batch_invariant(x, weight))
 
 
+@pytest.mark.parametrize("columns", [32, 64])
+def test_prompt_blocks_match_invariant_vllm(columns: int) -> None:
+    weight = _palette_weight().repeat(4, 8)
+    packed = packing.pack(weight, columns)
+    assert packed is not None
+    x = torch.randn((640, weight.shape[1]), device="cuda", dtype=torch.bfloat16)
+    for rows in (65, 80, 127, 128, 129, 192, 193, 320, 321, 640):
+        actual = packing.prompt(x[:rows], weight, packed[:3], packed[3], swiglu=False)
+        fits = packing._can_permute(weight.device) and packed[3] >= packing._HIGH_TAG
+        assert (actual is not None) == (fits and rows <= packing._PROMPT_ROWS[columns])
+        assert (actual is not None) == (rows <= packing.prompt_rows(packed[:3], packed[3]))
+        if actual is not None:
+            _equal_bits(actual, linear_batch_invariant(x[:rows], weight))
+    assert packing.prompt(x[:, ::2], weight, packed[:3], packed[3], swiglu=False) is None
+
+
 @pytest.mark.parametrize("rows", [16, 31, 48, 64])
 def test_cuda_graph_replay_reads_changed_inputs_and_writes_every_output(rows: int) -> None:
     with torch.cuda.stream(torch.cuda.Stream()):
@@ -408,7 +424,11 @@ def test_depth_palette_overflow_retries_across_chunks(
 
 def test_prompt_warmup_covers_groups_and_rejects_drift(monkeypatch: pytest.MonkeyPatch) -> None:
     assert dense._prompt_probes(1024, 48, 64) == []
-    assert dense._prompt_probes(3072, 48, 640) == [128]
+    assert dense._prompt_probes(3072, 48, 640) == [65, 80, 128]
+    assert dense._prompt_probes(3072, 48, 640, 320) == [65, 80, 321, 336]
+    assert dense._prompt_probes(9216, 48, 200, 192) == [65, 80, 193]
+    # Every row group served by the original weights keeps its own probe.
+    assert {193, 385} <= set(dense._prompt_probes(1024, 48, 640, 192))
     assert dense._prompt_probes(1024, 48, 84) == [65, 80]
     assert dense._prompt_probes(64, 128, 32768)[-1] <= 1024
     assert dense._prompt_tile(1025, 64, 128) is None
@@ -417,7 +437,15 @@ def test_prompt_warmup_covers_groups_and_rejects_drift(monkeypatch: pytest.Monke
     layer.quant_method = UnquantizedLinearMethod()
     assert dense._install(layer, decode_only=True) == 1
     assert dense._install_packed(layer, 48, 1 << 20, verify_drafts=True)["packed_layers"] == 1
-    dense._warm_prompts(layer, 48, 128)
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    dense._warm_prompts(layer, sms, 640)
+    kernels = packing._packed_linear, packing._swiglu_linear, dense._linear
+    device = torch.cuda.current_device()
+    compiled = [len(kernel.device_caches[device][0]) for kernel in kernels]
+    x = torch.randn((640, 256), device="cuda", dtype=torch.bfloat16)
+    for rows in range(65, 641, 5):
+        layer.quant_method.apply(layer, x[:rows])
+    assert compiled == [len(kernel.device_caches[device][0]) for kernel in kernels]
     monkeypatch.setattr(dense, "linear_batch_invariant", lambda x, w: x.new_zeros(len(x), len(w)))
     with pytest.raises(RuntimeError, match="BF16 check"):
         dense._warm_prompts(layer, 48, 128)
@@ -679,18 +707,20 @@ def test_fused_swiglu_preserves_prompt_fallback_and_graph_replay(
             hidden = act(linear_batch_invariant(x, block.expand.weight))
             return linear_batch_invariant(hidden, block.reduce.weight)
 
-        x = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16)
-        for rows in (1, 16, 17, 32, 33, 47, 48, 49, 64, 65, 128):
+        x = torch.randn(1025, 128, device="cuda", dtype=torch.bfloat16)
+        prompts = (65, 80, 128, 192, 193, 208, 320, 321, 336, 640, 1024, 1025)
+        for rows in (1, 16, 17, 32, 33, 47, 48, 49, 64, *prompts):
             dense._swiglu_launched.clear()
             _equal_bits(block(x[:rows]), reference(x[:rows]))
             assert bool(dense._swiglu_launched) == (rows <= 64)
         _equal_bits(block(x[::2]), reference(x[::2].contiguous()))
         fake = dense._fake_packed(x[:48], block.expand.weight, [], 0, "swiglu")
         assert fake.shape == (48, 256)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
-            out = block(x[:48])
-        for _ in range(2):
-            x.normal_()
-            graph.replay()
-            _equal_bits(out, reference(x[:48]))
+        for rows in (48, 320, 640):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+                out = block(x[:rows])
+            for _ in range(2):
+                x.normal_()
+                graph.replay()
+                _equal_bits(out, reference(x[:rows]))

@@ -7,7 +7,7 @@ the offset is one plus the shift used to address the exception table.
 Depth-major buffers share along K. Contiguous buffers share across rows.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from functools import cache
 
 import torch
@@ -39,6 +39,12 @@ _MATRIX_DIMS = 2
 _PACKED_DIMS = 4
 _MIN_TILE = 16
 _MAX_ROWS = 64
+# Taller prompts are limited by arithmetic, so reading the original weights costs less.
+# shortcut: measured on GB10, recalibrate for a GPU with a different compute to DRAM ratio.
+_PROMPT_ROWS = {_BYTE_TILE: 192, _SHARED_TILE: 320}
+_GATED_ROWS = 128
+_GATED_COLUMNS = 64
+_MAX_BLOCKS = 8
 _MAX_STAGES = 5
 _INDEX_LIMIT = 2**31
 _CHUNK_ELEMENTS = 1 << 20
@@ -354,24 +360,53 @@ def _interleave(pair, four, table, base, bn: tl.constexpr):  # noqa: ANN001, ANN
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
-def _store_projection(acc, y, rows, m, n, bm: tl.constexpr, bn: tl.constexpr, swiglu: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917  # fmt: skip
-    if not swiglu:
-        cols = tl.program_id(0) * bn + tl.arange(0, bn)
-        tl.store(y + rows[:, None] * n + cols[None, :], acc, mask=rows[:, None] < m)
-        return
+def _gated(gate, value):  # noqa: ANN001, ANN202
     # Match the separate kernels' BF16 rounding after projection and after SiLU.
-    gate, value = tl.split(tl.reshape(acc.to(tl.bfloat16), (bm, bn // 2, 2)))
-    f = gate.to(tl.float32)
-    act = (f / (1.0 + tl.exp(-f))).to(tl.bfloat16)
-    col = tl.program_id(0) * (bn // 2) + tl.arange(0, bn // 2)
-    tl.store(y + rows[:, None] * (n // 2) + col[None, :], act * value, mask=rows[:, None] < m)
+    f = gate.to(tl.bfloat16).to(tl.float32)
+    return (f / (1.0 + tl.exp(-f))).to(tl.bfloat16) * value.to(tl.bfloat16)
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
-def _packed_linear(x, mantissas, codes, exceptions, y, m, n, k, base, bn: tl.constexpr, common: tl.constexpr, bm: tl.constexpr, table_shift: tl.constexpr, high_bytes: tl.constexpr, permute: tl.constexpr, strips: tl.constexpr, depth_major: tl.constexpr, swiglu: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
+def _store_projection(acc, y, rows, tile, m, n, bm: tl.constexpr, bn: tl.constexpr, swiglu: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
+    if not swiglu:
+        cols = tile * bn + tl.arange(0, bn)
+        tl.store(y + rows[:, None] * n + cols[None, :], acc, mask=rows[:, None] < m)
+        return
+    gate, value = tl.split(tl.reshape(acc, (bm, bn // 2, 2)))
+    col = tile * (bn // 2) + tl.arange(0, bn // 2)
+    result = _gated(gate, value)
+    tl.store(y + rows[:, None] * (n // 2) + col[None, :], result, mask=rows[:, None] < m)
+
+
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
+def _swiglu_linear(x, w, y, m, n, k, group, bm: tl.constexpr, bn: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917  # fmt: skip
+    """Multiply one input tile by the gate and up tiles of the same output columns."""
     pid = tl.program_id(0)
-    rows = tl.arange(0, bm)
-    cols = pid * bn + tl.arange(0, bn)
+    row = (pid % group) * bm + tl.arange(0, bm)
+    col = (pid // group) * bn + tl.arange(0, bn)
+    offsets = tl.arange(0, 64)
+    a = x + tl.where(row < m, row, 0)[:, None] * k + offsets[None, :]
+    b = w + col[:, None] * k + offsets[None, :]
+    gate = tl.zeros((bm, bn), tl.float32)
+    value = tl.zeros((bm, bn), tl.float32)
+    for i in range(k // 64):
+        inputs = tl.load(a + i * 64)
+        gates = tl.load(b + i * 64)
+        values = tl.load(b + n * k + i * 64)
+        gate = tl.dot(inputs, tl.trans(gates), gate)
+        value = tl.dot(inputs, tl.trans(values), value)
+    tl.store(y + row[:, None] * n + col[None, :], _gated(gate, value), mask=row[:, None] < m)
+
+
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
+def _packed_linear(x, mantissas, codes, exceptions, y, m, n, k, base, progress, step, group, bn: tl.constexpr, common: tl.constexpr, bm: tl.constexpr, table_shift: tl.constexpr, high_bytes: tl.constexpr, permute: tl.constexpr, strips: tl.constexpr, depth_major: tl.constexpr, swiglu: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
+    pid = tl.program_id(0)
+    if progress is not None:
+        tl.store(progress, step, mask=pid == 0)
+    # Prompts split into row blocks. Consecutive programs then reuse one weight tile from L2.
+    tile = pid if group is None else pid // group
+    rows = tl.arange(0, bm) if group is None else (pid % group) * bm + tl.arange(0, bm)
+    cols = tile * bn + tl.arange(0, bn)
     # Three row groups share one unpacked weight tile. Only the last can be incomplete.
     src = rows if strips else tl.where(rows < m, rows, 0)
     final = tl.where(rows + 2 * bm < m, rows + 2 * bm, 0)
@@ -384,7 +419,7 @@ def _packed_linear(x, mantissas, codes, exceptions, y, m, n, k, base, bn: tl.con
             line = i * n + cols
             palette = (i >> table_shift) * n + cols
         else:
-            line = (pid * (k // 64) + i) * bn + tl.arange(0, bn)
+            line = (tile * (k // 64) + i) * bn + tl.arange(0, bn)
             palette = line >> table_shift
         a = tl.load(x + src[:, None] * k + i * 64 + offsets[None, :])
         # Byte loads can widen Triton's K lanes and change the accumulation order.
@@ -420,10 +455,10 @@ def _packed_linear(x, mantissas, codes, exceptions, y, m, n, k, base, bn: tl.con
             c = tl.load(x + final[:, None] * k + i * 64 + offsets[None, :])
             middle = tl.dot(b, tl.trans(w), middle)
             tail = tl.dot(c, tl.trans(w), tail)
-    _store_projection(acc, y, rows, m, n, bm, bn, swiglu)
+    _store_projection(acc, y, rows, tile, m, n, bm, bn, swiglu)
     if strips:
-        _store_projection(middle, y, rows + bm, m, n, bm, bn, swiglu)
-        _store_projection(tail, y, rows + 2 * bm, m, n, bm, bn, swiglu)
+        _store_projection(middle, y, rows + bm, tile, m, n, bm, bn, swiglu)
+        _store_projection(tail, y, rows + 2 * bm, tile, m, n, bm, bn, swiglu)
 
 
 def _byte_stages(
@@ -455,21 +490,26 @@ def project(  # noqa: PLR0913
     warps: int,
     stages: int,
     swiglu: bool = False,
+    progress: Tensor | None = None,
+    step: int = 0,
 ) -> Tensor:
     """Apply packed weights with the original 64-wide BF16 reduction and FP32 accumulator."""
     n, k = _layout(mantissas, codes, exceptions, base)
+    columns = mantissas.shape[2]
+    high_bytes = base >= _HIGH_TAG
+    permute = high_bytes and columns in _PROMPT_ROWS and _can_permute(mantissas.device)
     if (
         not isinstance(x, Tensor)
         or not x.is_cuda
         or x.device != mantissas.device
         or x.ndim != _MATRIX_DIMS
-        or not 0 < x.shape[0] <= _MAX_ROWS
+        or not 0 < x.shape[0] <= (_PROMPT_ROWS[columns] if permute else _MAX_ROWS)
         or x.shape[0] * max(n, k) >= _INDEX_LIMIT
         or x.shape[1] != k
         or x.dtype != torch.bfloat16
         or not x.is_contiguous()
     ):
-        msg = "Expected 1 to 64 contiguous BF16 input rows within 32-bit indexing limits."
+        msg = "Expected supported contiguous BF16 input rows within 32-bit indexing limits."
         raise ValueError(msg)
     if (
         type(warps) is not int
@@ -480,15 +520,13 @@ def project(  # noqa: PLR0913
         msg = "Invalid packed projection launch configuration."
         raise ValueError(msg)
     m = x.shape[0]
-    columns = mantissas.shape[2]
-    tile_rows = max(_MIN_TILE, triton.next_power_of_2(m))
-    high_bytes = base >= _HIGH_TAG
-    permute = high_bytes and columns in (_BYTE_TILE, _SHARED_TILE) and _can_permute(x.device)
+    blocks = triton.cdiv(m, _MAX_ROWS)
+    tile_rows = max(_MIN_TILE, min(_MAX_ROWS, triton.next_power_of_2(m)))
     strips = permute and warps == _BYTE_WARPS and 2 * _MIN_TILE < m <= 3 * _MIN_TILE
     if (
         permute
         and (columns == _BYTE_TILE or strips)
-        and m > _MIN_TILE
+        and _MIN_TILE < m <= _MAX_ROWS
         and warps == _BYTE_WARPS
         and stages == _DEFAULT_STAGES
     ):
@@ -501,7 +539,7 @@ def project(  # noqa: PLR0913
             underfilled=n // columns < device.multi_processor_count,
         )
     out = x.new_empty((m, n // 2 if swiglu else n))
-    _packed_linear[(n // columns,)](
+    _packed_linear[(n // columns * blocks,)](
         x,
         mantissas,
         codes,
@@ -511,6 +549,9 @@ def project(  # noqa: PLR0913
         n,
         k,
         base % _HIGH_TAG,
+        progress,
+        step,
+        blocks if blocks > 1 else None,
         columns,
         _COMMON,
         _MIN_TILE if strips else tile_rows,
@@ -522,5 +563,47 @@ def project(  # noqa: PLR0913
         swiglu,
         num_warps=warps,
         num_stages=stages,
+    )
+    return out
+
+
+def prompt_rows(buffers: Sequence[Tensor], base: int) -> int:
+    """Return the tallest input that reads packed weights."""
+    columns = buffers[0].shape[2] if buffers else 0
+    if base < _HIGH_TAG or columns not in _PROMPT_ROWS or not _can_permute(buffers[0].device):
+        return _MAX_ROWS
+    return _PROMPT_ROWS[columns]
+
+
+def prompt(
+    x: Tensor, weight: Tensor, buffers: Sequence[Tensor], base: int, *, swiglu: bool
+) -> Tensor | None:
+    """Use packed weights while DRAM limits a prompt, then fuse SwiGLU once arithmetic does."""
+    m, (n, k) = x.shape[0], weight.shape
+    if x.shape[1] != k or not x.is_contiguous():
+        return None
+    if _MAX_ROWS < m <= prompt_rows(buffers, base):
+        mantissas, codes, exceptions = buffers
+        stages = _DEFAULT_STAGES + (mantissas.shape[2] == _BYTE_TILE)
+        return project(
+            x, mantissas, codes, exceptions, base, warps=_BYTE_WARPS, stages=stages, swiglu=swiglu
+        )
+    n //= 2
+    blocks = triton.cdiv(m, _GATED_ROWS)
+    if not swiglu or n % _GATED_COLUMNS or blocks > _MAX_BLOCKS:
+        return None
+    out = x.new_empty((m, n))
+    _swiglu_linear[(n // _GATED_COLUMNS * blocks,)](
+        x,
+        weight,
+        out,
+        m,
+        n,
+        k,
+        blocks,
+        _GATED_ROWS,
+        _GATED_COLUMNS,
+        num_warps=8,
+        num_stages=_DEFAULT_STAGES,
     )
     return out

@@ -8,9 +8,21 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 # The multi-platform manifest of vllm/vllm-openai:v0.36.0.
 IMAGE = "vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2"
+_WORKERS = tuple(
+    f"hotkernel_dense.{name}Worker" for name in ("Dense", "Prefill", "Head", "Decode", "NVFP4")
+)
+_HELPERS = ("hotkernel_dense.py", "hotkernel_native.py", "hotkernel_shortlist.cu")
+_PACKED_HELPERS = (
+    "hotkernel_packing.py",
+    "hotkernel_prefetch.py",
+    "hotkernel_attention.py",
+    "hotkernel_attention.cu",
+    "flash_attn",
+)
 _ENV = (
     "PYTHONHASHSEED",
     "HF_HUB_OFFLINE",
@@ -81,6 +93,28 @@ def _nsight(output: Path) -> list[str]:
     ]
 
 
+def _plugin(settings: dict[str, Any]) -> list[str]:
+    if settings.get("worker_cls") not in _WORKERS:
+        return []
+    root = Path(__file__).resolve().parents[1] / "src/hotkernel/workers"
+    extra = settings.get("additional_config", {})
+    helpers = list(_HELPERS)
+    if extra.get("hotkernel_pack_bf16"):
+        helpers += _PACKED_HELPERS
+        if settings.get("speculative_config", {}).get("method") == "suffix":
+            helpers.append("hotkernel_lookahead.py")
+    args = ["--env=PYTHONPATH=/opt/hotkernel"]
+    for name in helpers:
+        args.extend(_mount((root / name).resolve(strict=True), f"/opt/hotkernel/{name}"))
+    if "hotkernel_lookahead.py" in helpers and (head := extra.get("hotkernel_draft_head")):
+        draft = Path(head).resolve(strict=True)
+        if draft.suffix != ".safetensors" or str(draft) != head or not draft.is_file():
+            msg = "Invalid draft head mount."
+            raise ValueError(msg)
+        args.extend(_mount(draft, head))
+    return args
+
+
 def command(worker: Path, request: Path, output: Path) -> list[str]:
     """Keep the model identity and request paths identical across Python and Docker."""
     plan = json.loads(request.read_bytes())
@@ -96,31 +130,6 @@ def command(worker: Path, request: Path, output: Path) -> list[str]:
     batch_mode = "--env=VLLM_BATCH_INVARIANT"
     if "replay" in plan:
         batch_mode += "=1" if plan["replay"] == "invariant" else "=0"
-    plugin: list[str] = []
-    if plan.get("settings", {}).get("worker_cls") in (
-        "hotkernel_dense.DenseWorker",
-        "hotkernel_dense.PrefillWorker",
-        "hotkernel_dense.HeadWorker",
-        "hotkernel_dense.DecodeWorker",
-        "hotkernel_dense.NVFP4Worker",
-    ):
-        module = Path(__file__).resolve().parents[1] / "src/hotkernel/workers/hotkernel_dense.py"
-        plugin = [
-            *_mount(module.resolve(strict=True), "/opt/hotkernel/hotkernel_dense.py"),
-            "--env=PYTHONPATH=/opt/hotkernel",
-        ]
-        if plan["settings"].get("additional_config", {}).get("hotkernel_pack_bf16"):
-            packing = module.with_name("hotkernel_packing.py").resolve(strict=True)
-            plugin.extend(_mount(packing, "/opt/hotkernel/hotkernel_packing.py"))
-            if plan["settings"].get("speculative_config", {}).get("method") == "suffix":
-                lookahead = module.with_name("hotkernel_lookahead.py").resolve(strict=True)
-                plugin.extend(_mount(lookahead, "/opt/hotkernel/hotkernel_lookahead.py"))
-                if head := plan["settings"]["additional_config"].get("hotkernel_draft_head"):
-                    draft = Path(head).resolve(strict=True)
-                    if draft.suffix != ".safetensors" or str(draft) != head or not draft.is_file():
-                        msg = "Invalid draft head mount."
-                        raise ValueError(msg)
-                    plugin.extend(_mount(draft, head))
     args = [
         "run",
         "--rm",
@@ -142,7 +151,7 @@ def command(worker: Path, request: Path, output: Path) -> list[str]:
         "--env=GLOO_SOCKET_IFNAME=lo",
         "--env=NCCL_SOCKET_IFNAME=lo",
         batch_mode,
-        *plugin,
+        *_plugin(plan.get("settings", {})),
         *(_nsight(output) if plan.get("nsight") else []),
         *(f"--env={key}" for key in _ENV if key in os.environ),
         *_mount(worker.resolve(strict=True), "/worker.py"),

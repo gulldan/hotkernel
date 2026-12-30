@@ -347,8 +347,8 @@ def test_draft_rank_preserves_inactive_rows(draft_head: torch.nn.Module) -> None
     if packed.dtype == torch.uint8:
         unit = torch.ones((1,), device=x.device)
         q, qs = dense._custom_ops.scaled_fp4_quant(x, unit, is_sf_swizzled_layout=False)
-        width = dense._NVFP4_COLUMNS
-        dense._score_nvfp4[(4, n // width)](
+        width = dense._WIDE_TILE
+        dense._score_nvfp4[(n // width,)](
             q,
             qs,
             packed,
@@ -357,11 +357,11 @@ def test_draft_rank_preserves_inactive_rows(draft_head: torch.nn.Module) -> None
             m,
             n,
             k,
+            len(scores),
             width,
-            dense._WIDE_TILE,
-            multi=True,
+            width,
             num_warps=4,
-            num_stages=3,
+            num_stages=2,
         )
     else:
         width = dense._WIDE_TILE
@@ -408,7 +408,7 @@ def test_draft_grid_and_padded_offsets(monkeypatch: pytest.MonkeyPatch) -> None:
     from hotkernel.workers import hotkernel_dense as dense  # noqa: PLC0415
 
     rank = dense._can_rank
-    for width in (dense._WIDE_TILE, dense._NVFP4_COLUMNS):
+    for width in (dense._WIDE_TILE, dense._ROW_TILE):
         n = (dense._MAX_GRID_Y + 1) * width
         assert rank(16, n, 128, width, verify_drafts=False)
         assert not rank(17, n, 128, width, verify_drafts=True)

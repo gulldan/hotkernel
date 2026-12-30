@@ -1,7 +1,9 @@
 """Batch-independent BF16 projections for an isolated vLLM worker."""
 
+import ctypes
 import operator
 from collections import Counter
+from collections.abc import Callable
 from functools import cache
 from importlib import import_module
 from types import ModuleType
@@ -25,7 +27,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbed
 from vllm.v1.worker.gpu_worker import Worker
 
 if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import GrammarOutput
+
     from .hotkernel_lookahead import Lookahead
+    from .hotkernel_prefetch import Prefetcher
 
 _MATRIX_DIMS = 2
 _ROW_TILE = 16
@@ -43,6 +48,7 @@ _launched: set[tuple[int, int]] = set()
 _prefill_launched: set[tuple[int, int]] = set()
 _packed_launched: set[tuple[int, int]] = set()
 _swiglu_launched: set[tuple[int, int]] = set()
+_prefetchers: list["Prefetcher"] = []
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
@@ -200,13 +206,20 @@ def _prompt_tile(m: int, n: int, sms: int) -> tuple[int, int, int, int] | None:
     return None
 
 
-def _prompt_probes(n: int, sms: int, limit: int) -> list[int]:
-    """Cover both alignment specializations of every selected row group."""
-    if n % 64 or n // 64 > sms:
-        return []
+def _prompt_probes(n: int, sms: int, limit: int, packed: int = _VERIFY_ROWS) -> list[int]:
+    """Cover both alignment specializations of every kernel and selected row group."""
     stop = min(limit, _MAX_GROUP * _WIDE_TILE)
+    # Packed blocks end at this height. Taller prompts use the original weights.
+    edges = {
+        rows
+        for edge in (_VERIFY_ROWS, packed)
+        for rows in (edge + 1, edge + _ROW_TILE)
+        if rows <= stop
+    }
+    if n % 64 or n // 64 > sms:
+        return sorted(edges)
     probes: dict[tuple[int, int, bool, bool], int] = {}
-    for start in range(_VERIFY_ROWS, stop, 64):
+    for start in range(packed, stop, 64):
         for rows in (start + 1, start + _ROW_TILE, start + 64):
             if rows > stop or (tile := _prompt_tile(rows, n, sms)) is None:
                 continue
@@ -214,12 +227,12 @@ def _prompt_probes(n: int, sms: int, limit: int) -> list[int]:
             blocks = triton.cdiv(rows, bm)
             group = min(_MAX_GROUP, blocks & -blocks)
             probes.setdefault((bm, group, rows % _ROW_TILE == 0, rows % bm == 0), rows)
-    return sorted(probes.values())
+    return sorted(edges.union(probes.values()))
 
 
 @torch.inference_mode()  # ty: ignore[dynamic-function-decorator-return] -- optional CUDA environment
 def _warm_prompts(model: torch.nn.Module, sms: int, limit: int) -> None:
-    checked: set[tuple[int, int]] = set()
+    checked = set()
     for layer in model.modules():
         method = getattr(layer, "quant_method", None)
         if (
@@ -230,43 +243,67 @@ def _warm_prompts(model: torch.nn.Module, sms: int, limit: int) -> None:
             continue
         weight = layer.weight
         n, k = weight.shape
-        if (n, k) in checked:
+        buffers = [layer.hk_mantissas, layer.hk_codes, layer.hk_exceptions]
+        # Layers of one shape can share exception tables differently and need their own kernels.
+        layout = (n, k, method.mode, layer.hk_base >> 8, buffers[0].is_contiguous())
+        if layout in checked:
             continue
-        checked.add((n, k))
-        sizes = _prompt_probes(n, sms, min(limit, (_INDEX_LIMIT - 1) // max(n, k)))
+        checked.add(layout)
+        packed = _worker_module("hotkernel_packing").prompt_rows(buffers, layer.hk_base)
+        sizes = _prompt_probes(n, sms, min(limit, (_INDEX_LIMIT - 1) // max(n, k)), packed)
         if not sizes:
             continue
         generator = torch.Generator(device=weight.device).manual_seed(42)
         x = torch.randn(
             (sizes[-1], k), device=weight.device, dtype=weight.dtype, generator=generator
         )
+        swiglu = method.mode == "swiglu"
         for rows in sizes:
-            actual = _project(x[:rows], weight, verify_prompt=True)
+            actual = _prompt(x[:rows], weight, buffers, layer.hk_base, swiglu=swiglu)
             expected = linear_batch_invariant(x[:rows], weight)
+            if swiglu:
+                expected = method.swiglu(expected)
             if not torch.equal(actual.view(torch.int16), expected.view(torch.int16)):
                 msg = f"Grouped prompt projection failed the BF16 check at {rows} rows."
                 raise RuntimeError(msg)
 
 
-def _swiglu_prompt(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _prompt(
+    x: torch.Tensor, weight: torch.Tensor, buffers: list[torch.Tensor], base: int, *, swiglu: bool
+) -> torch.Tensor:
+    """Apply one prompt projection, fusing SwiGLU when a joint kernel covers this height."""
+    if x.shape[0] and x.shape[0] * max(weight.shape) < _INDEX_LIMIT:
+        module = _worker_module("hotkernel_packing")
+        out = module.prompt(x, weight, buffers, base, swiglu=swiglu)
+        if out is not None:
+            _launched.add((weight.shape[0], weight.shape[1]))
+            return out
     gate = _project(x, weight, verify_prompt=True)
+    if not swiglu:
+        return gate
     out = gate.new_empty((x.shape[0], weight.shape[0] // 2))
     if x.shape[0]:
         torch.ops._C.silu_and_mul(out, gate)  # noqa: SLF001 -- vLLM's registered CUDA operator
     return out
 
 
-def _packed(
-    x: torch.Tensor, weight: torch.Tensor, buffers: list[torch.Tensor], base: int, mode: str
+def _packed(  # noqa: PLR0913, PLR0917 -- positional torch.library schema
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    buffers: list[torch.Tensor],
+    base: int,
+    mode: str,
+    slot: int = 0,
 ) -> torch.Tensor:
+    prefetcher = _prefetchers[0] if _prefetchers else None
+    if prefetcher is not None:
+        prefetcher.observe(slot)
     rows = x.shape[0]
     swiglu = mode == "swiglu"
     limit = _VERIFY_ROWS if mode in ("verify", "verify_dense", "swiglu") else _ROW_TILE
     if not 0 < rows <= limit or rows * max(weight.shape) >= _INDEX_LIMIT:
-        if swiglu:
-            return _swiglu_prompt(x, weight)
-        if mode == "verify" and rows > limit:
-            return _project(x, weight, verify_prompt=True)
+        if swiglu or (mode == "verify" and rows > limit):
+            return _prompt(x, weight, buffers, base, swiglu=swiglu)
         if mode in ("decode", "verify"):
             return _decode(x, weight)
         return _project(x, weight, prefill=mode == "prefill")
@@ -278,9 +315,21 @@ def _packed(
     _, warps, stages = _packed_tile(
         n, torch.cuda.get_device_properties(x.device).multi_processor_count, rows, swiglu=swiglu
     )
+    progress, step = prefetcher.begin(slot) if prefetcher is not None else (None, 0)
     result = _worker_module("hotkernel_packing").project(
-        x, mantissas, codes, exceptions, base, warps=warps, stages=stages, swiglu=swiglu
+        x,
+        mantissas,
+        codes,
+        exceptions,
+        base,
+        warps=warps,
+        stages=stages,
+        swiglu=swiglu,
+        progress=progress,
+        step=step,
     )
+    if prefetcher is not None:
+        prefetcher.end(slot)
     if swiglu:
         _swiglu_launched.add((n, x.shape[1]))
     _packed_launched.add((n, x.shape[1]))
@@ -288,15 +337,22 @@ def _packed(
     return result
 
 
-_ops.define("packed(Tensor x, Tensor weight, Tensor[] buffers, int base, str mode) -> Tensor")
+_ops.define(
+    "packed(Tensor x, Tensor weight, Tensor[] buffers, int base, str mode, int slot=0) -> Tensor"
+)
 _ops.impl("packed", _packed, "CUDA")
 
 
 @torch.library.register_fake("hotkernel_dense::packed")  # ty: ignore[dynamic-function-decorator-return]
-def _fake_packed(
-    x: torch.Tensor, weight: torch.Tensor, buffers: list[torch.Tensor], base: int, mode: str
+def _fake_packed(  # noqa: PLR0913, PLR0917 -- positional torch.library schema
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    buffers: list[torch.Tensor],
+    base: int,
+    mode: str,
+    slot: int = 0,
 ) -> torch.Tensor:
-    del buffers, base
+    del buffers, base, slot
     return x.new_empty((x.shape[0], weight.shape[0] // 2)) if mode == "swiglu" else _fake(x, weight)
 
 
@@ -320,6 +376,7 @@ def _apply(
             [layer.hk_mantissas, layer.hk_codes, layer.hk_exceptions],
             layer.hk_base,
             layer.quant_method.mode,
+            layer.hk_slot,
         )
     if layer.quant_method.decode_only:
         return torch.ops.hotkernel_dense.decode(x, layer.weight)
@@ -455,7 +512,7 @@ def _verify_packing(
             expected = activation(expected)
         try:
             if rows > _VERIFY_ROWS:
-                actual = _swiglu_prompt(probe[:rows], weight)
+                actual = _prompt(probe[:rows], weight, list(packed[:3]), packed[3], swiglu=swiglu)
             else:
                 actual = module.project(
                     probe[:rows], *packed, warps=warps, stages=stages, swiglu=swiglu
@@ -495,6 +552,7 @@ def _try_packing(
     for name, tensor in zip(("hk_mantissas", "hk_codes", "hk_exceptions"), packed[:3], strict=True):
         layer.register_buffer(name, tensor, persistent=False)
     layer.hk_base = packed[3]
+    layer.hk_slot = 0
     method = layer.quant_method
     if activation is not None:
         method.swiglu = activation
@@ -585,6 +643,7 @@ class DenseWorker(Worker):
         _prefill_launched.clear()
         _packed_launched.clear()
         _swiglu_launched.clear()
+        _prefetchers.clear()
         self._eligible_layers = _install(
             self.model_runner.get_model(), prefill=self._prefill, decode_only=self._decode_only
         )
@@ -593,6 +652,7 @@ class DenseWorker(Worker):
             raise RuntimeError(msg)
         self._packing: dict[str, int] = {}
         self._lookahead: Lookahead | None = None
+        self._attention: list[torch.nn.Module] = []
         extra = getattr(self.vllm_config, "additional_config", None)
         if isinstance(extra, dict) and extra.get("hotkernel_pack_bf16") is True:
             spec = getattr(self.vllm_config, "speculative_config", None)
@@ -602,7 +662,50 @@ class DenseWorker(Worker):
                 fuse_swiglu=extra.get("hotkernel_fuse_swiglu") is True,
             )
             if self._verify_drafts:
+                self._prepare_attention(enabled=extra.get("hotkernel_group_attention") is True)
+            if extra.get("hotkernel_prefetch") is True:
+                self._prepare_prefetch()
+            if self._verify_drafts:
                 self._prepare_lookahead(enabled=extra.get("hotkernel_lookahead") is True)
+
+    @override
+    def sample_tokens(self, grammar_output: "GrammarOutput | None") -> object:
+        """Load the first weights of the next pass once this step has launched its last kernel."""
+        output = super().sample_tokens(grammar_output)
+        for prefetcher in _prefetchers:
+            prefetcher.warm()
+        return output
+
+    def _prepare_attention(self, *, enabled: bool) -> None:
+        model = self.model_runner.get_model()
+        try:
+            module = _worker_module("hotkernel_attention")
+            layers = len(module.groupable(model))
+        except (ImportError, AttributeError):
+            if enabled:
+                raise
+            return
+        if layers:
+            self._packing["groupable_attention_layers"] = layers
+        if enabled:
+            self._attention = module.install(model, _worker_module("hotkernel_native"))
+            if not self._attention:
+                msg = "No attention layer can use the grouped kernel in this environment."
+                raise RuntimeError(msg)
+
+    def _prepare_prefetch(self) -> None:
+        layers = [
+            m
+            for m in self.model_runner.get_model().modules()
+            if getattr(getattr(m, "quant_method", None), "packed", False)
+        ]
+        for slot, layer in enumerate(layers):
+            layer.hk_slot = slot
+        _prefetchers.append(
+            _worker_module("hotkernel_prefetch").Prefetcher(
+                [(m.hk_mantissas, m.hk_codes, m.hk_exceptions) for m in layers]
+            )
+        )
 
     def _prepare_lookahead(self, *, enabled: bool) -> None:
         try:
@@ -641,6 +744,9 @@ class DenseWorker(Worker):
         if not self._packing.get("packed_layers"):
             msg = "No eligible packed BF16 projections."
             raise RuntimeError(msg)
+        l2 = torch.cuda.get_device_properties(self.device).L2_cache_size
+        if self._packing["packed_bytes"] > l2:
+            self._packing["prefetch_supported"] = 1
         if fuse_swiglu and not self._packing.get("fused_swiglu_layers"):
             msg = "No eligible SwiGLU block passed the fused BF16 projection checks."
             raise RuntimeError(msg)
@@ -659,6 +765,11 @@ class DenseWorker(Worker):
             stats.update(self._packing, packed_shapes=len(_packed_launched))
             if self._packing.get("fused_swiglu_layers"):
                 stats["fused_swiglu_shapes"] = len(_swiglu_launched)
+        if self._attention:
+            stats["grouped_attention_layers"] = len(self._attention)
+            stats["grouped_attention_launches"] = sum(a.launches for a in self._attention)
+        if _prefetchers:
+            stats["prefetch_passes"] = _prefetchers[0].passes
         if digest := getattr(self._lookahead, "draft_sha256", None):
             stats["draft_sha256"] = digest
         return stats
@@ -677,13 +788,13 @@ class PrefillWorker(DenseWorker):
 
 # Only the isolated, greedy, single-rank serving benchmark may discard logits.
 _SHORTLIST = 32
+_SELECT_COLS = 1 << 16  # The selection key keeps a token ID in 16 bits.
 # Triton 3.5 introduced automatic padding for single-row BF16 dot products on CUDA.
 _RESCORE_ROWS = 1 if Version(triton.__version__) >= Version("3.5") else _ROW_TILE
 _RESCORE_COLS = 16
 _FP8_SM = 89
 _NVFP4_DEVICES = ((12, 0), (12, 1))
 _NVFP4_GROUP = 16
-_NVFP4_COLUMNS = 64
 _NVFP4_ALIGNMENT = 32  # vLLM can load BF16 inputs with a single 256-bit vector instruction.
 _head_shapes: set[tuple[int, int]] = set()
 _nvfp4_shapes: set[tuple[int, int]] = set()
@@ -724,15 +835,14 @@ def _pack_head(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
-def _score_nvfp4(x, xs, w, ws, out, m, n, k: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr, multi: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
-    group = tl.program_id(0) if multi else 0
-    column = tl.program_id(1) if multi else tl.program_id(0)
-    rows = group * 16 + tl.arange(0, 16)
+def _score_nvfp4(x, xs, w, ws, out, m, n, k: tl.constexpr, bm: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
+    # Every row of a verified batch shares one weight tile.
+    rows = tl.arange(0, bm)
     src = tl.where(rows < m, rows, 0)
-    cols = column * bn + tl.arange(0, bn)
+    cols = tl.program_id(0) * bn + tl.arange(0, bn)
     values = tl.arange(0, bk // 2)
     groups = tl.arange(0, bk // 16)
-    acc = tl.zeros((16, bn), dtype=tl.float32)
+    acc = tl.zeros((bm, bn), dtype=tl.float32)
     for i in range(k // bk):
         offsets = i * (bk // 2) + values
         scale_offsets = i * (bk // 16) + groups
@@ -789,15 +899,12 @@ def _rank(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor) -> torch.
     m, k = x.shape
     n = packed.shape[0]
     scores = x.new_empty((m, n))
-    nvfp4 = packed.dtype == torch.uint8
-    columns = _NVFP4_COLUMNS if nvfp4 else _WIDE_TILE
-    multi = m > _ROW_TILE
-    grid = (triton.cdiv(m, _ROW_TILE), n // columns) if multi else (n // columns,)
-    if nvfp4:
+    if packed.dtype == torch.uint8:
         # Keep the global activation scale independent of the other requests in the batch.
         unit = torch.ones((1,), device=x.device, dtype=torch.float32)
         q, qs = _custom_ops.scaled_fp4_quant(x, unit, is_sf_swizzled_layout=False)
-        _score_nvfp4[grid](
+        depth = 2 * _WIDE_TILE if k % (2 * _WIDE_TILE) == 0 else _WIDE_TILE
+        _score_nvfp4[(n // _WIDE_TILE,)](
             q,
             qs,
             packed,
@@ -806,16 +913,19 @@ def _rank(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor) -> torch.
             m,
             n,
             k,
-            columns,
+            _VERIFY_ROWS,
             _WIDE_TILE,
-            multi,
+            depth,
             num_warps=4,
-            num_stages=3,
+            num_stages=2,
         )
         _nvfp4_shapes.add((n, k))
     else:
+        multi = m > _ROW_TILE
+        columns = n // _WIDE_TILE
+        grid = (triton.cdiv(m, _ROW_TILE), columns) if multi else (columns,)
         _score[grid](
-            x, packed, scales, scores, m, n, k, columns, _K, multi, num_warps=4, num_stages=4
+            x, packed, scales, scores, m, n, k, _WIDE_TILE, _K, multi, num_warps=4, num_stages=4
         )
     return scores
 
@@ -854,6 +964,30 @@ def _can_rank(m: int, n: int, k: int, columns: int, *, verify_drafts: bool) -> b
     )
 
 
+@cache
+def _select() -> Callable[..., int] | None:
+    """Compile the one-pass selection once, or keep torch.topk without a CUDA compiler."""
+    library = _worker_module("hotkernel_native").build("hotkernel_shortlist")
+    if library is None:
+        return None
+    pointer, integer = ctypes.c_void_p, ctypes.c_int
+    library.launch.argtypes = [pointer, pointer, integer, integer, pointer]
+    return library.launch
+
+
+def _shortlist(scores: torch.Tensor) -> torch.Tensor:
+    m, n = scores.shape
+    launch = _select() if scores.is_contiguous() and n <= _SELECT_COLS else None
+    if launch is None:
+        return torch.topk(scores, _SHORTLIST, dim=1, sorted=False).indices.contiguous()
+    ids = torch.empty((m, _SHORTLIST), device=scores.device, dtype=torch.int64)
+    stream = torch.cuda.current_stream(scores.device).cuda_stream
+    if status := launch(scores.data_ptr(), ids.data_ptr(), m, n, stream):
+        msg = f"CUDA shortlist launch failed with status {status}."
+        raise RuntimeError(msg)
+    return ids
+
+
 def _head(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -882,13 +1016,12 @@ def _head(
         raise ValueError(msg)
     m, k = x.shape
     n = weight.shape[0]
-    columns = _NVFP4_COLUMNS if packed.dtype == torch.uint8 else _WIDE_TILE
-    if not x.is_contiguous() or not _can_rank(m, n, k, columns, verify_drafts=verify_drafts):
+    if not x.is_contiguous() or not _can_rank(m, n, k, _WIDE_TILE, verify_drafts=verify_drafts):
         return _project(x, weight)
     if packed.dtype == torch.uint8 and x.data_ptr() % _NVFP4_ALIGNMENT:
         return _project(x, weight)
     scores = _rank(x, packed, scales)
-    ids = torch.topk(scores, _SHORTLIST, dim=1, sorted=False).indices.contiguous()
+    ids = _shortlist(scores)
     scores.fill_(-torch.inf)
     _rescore[(m, _SHORTLIST // _RESCORE_COLS)](
         x,
@@ -972,6 +1105,7 @@ class HeadWorker(DenseWorker):
         head.register_buffer("hk_scales", scales, persistent=False)
         head.quant_method = _Head()
         head.quant_method.verify_drafts = self._verify_drafts
+        _select()
 
     @override
     def projection_stats(self) -> dict[str, int | str]:
@@ -980,6 +1114,7 @@ class HeadWorker(DenseWorker):
             **super().projection_stats(),
             "head_shapes": len(_head_shapes),
             "shortlist": _SHORTLIST,
+            "native_shortlist": int(_select() is not None),
         }
 
 
