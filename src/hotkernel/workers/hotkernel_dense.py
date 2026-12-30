@@ -1,5 +1,6 @@
 """Batch-independent BF16 projections for an isolated vLLM worker."""
 
+import operator
 from collections import Counter
 from functools import cache
 from importlib import import_module
@@ -14,7 +15,12 @@ from triton.runtime.errors import OutOfResources
 from typing_extensions import override
 from vllm import _custom_ops, envs
 from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.v1.worker.gpu_worker import Worker
 
@@ -23,6 +29,7 @@ if TYPE_CHECKING:
 
 _MATRIX_DIMS = 2
 _ROW_TILE = 16
+_PACKED_TILE = 64
 _WIDE_TILE = 128
 _PREFILL_ROWS = 32
 _VERIFY_ROWS = 64
@@ -35,6 +42,7 @@ _BF16_CAPABILITY = 8
 _launched: set[tuple[int, int]] = set()
 _prefill_launched: set[tuple[int, int]] = set()
 _packed_launched: set[tuple[int, int]] = set()
+_swiglu_launched: set[tuple[int, int]] = set()
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
@@ -154,11 +162,16 @@ def _fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return x.new_empty((x.shape[0], weight.shape[0]))
 
 
-def _packed_tile(n: int, sms: int, rows: int = _ROW_TILE) -> tuple[int, int, int]:
+def _packed_tile(
+    n: int, sms: int, rows: int = _ROW_TILE, *, swiglu: bool = False
+) -> tuple[int, int, int]:
     """Limit register pressure from the in-register BF16 decoder."""
     _, width, warps, stages = _tile(_ROW_TILE, n, sms)
+    if swiglu and width >= _PACKED_TILE and n // _PACKED_TILE >= 2 * sms:
+        # Leave room for the epilogue when there are two full waves of work.
+        return _PACKED_TILE, 4, 2
     if width == _WIDE_TILE or rows > _ROW_TILE:
-        return min(64, width), 4, 3
+        return min(_PACKED_TILE, width), 4, 3
     return width, warps, stages
 
 
@@ -209,7 +222,11 @@ def _warm_prompts(model: torch.nn.Module, sms: int, limit: int) -> None:
     checked: set[tuple[int, int]] = set()
     for layer in model.modules():
         method = getattr(layer, "quant_method", None)
-        if type(method) is not _Linear or not method.packed or method.mode != "verify":
+        if (
+            type(method) is not _Linear
+            or not method.packed
+            or method.mode not in {"verify", "swiglu"}
+        ):
             continue
         weight = layer.weight
         n, k = weight.shape
@@ -231,12 +248,23 @@ def _warm_prompts(model: torch.nn.Module, sms: int, limit: int) -> None:
                 raise RuntimeError(msg)
 
 
+def _swiglu_prompt(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    gate = _project(x, weight, verify_prompt=True)
+    out = gate.new_empty((x.shape[0], weight.shape[0] // 2))
+    if x.shape[0]:
+        torch.ops._C.silu_and_mul(out, gate)  # noqa: SLF001 -- vLLM's registered CUDA operator
+    return out
+
+
 def _packed(
     x: torch.Tensor, weight: torch.Tensor, buffers: list[torch.Tensor], base: int, mode: str
 ) -> torch.Tensor:
     rows = x.shape[0]
-    limit = _VERIFY_ROWS if mode in ("verify", "verify_dense") else _ROW_TILE
+    swiglu = mode == "swiglu"
+    limit = _VERIFY_ROWS if mode in ("verify", "verify_dense", "swiglu") else _ROW_TILE
     if not 0 < rows <= limit or rows * max(weight.shape) >= _INDEX_LIMIT:
+        if swiglu:
+            return _swiglu_prompt(x, weight)
         if mode == "verify" and rows > limit:
             return _project(x, weight, verify_prompt=True)
         if mode in ("decode", "verify"):
@@ -248,11 +276,13 @@ def _packed(
         msg = "Packed projection dimensions differ from the original weight."
         raise ValueError(msg)
     _, warps, stages = _packed_tile(
-        n, torch.cuda.get_device_properties(x.device).multi_processor_count, rows
+        n, torch.cuda.get_device_properties(x.device).multi_processor_count, rows, swiglu=swiglu
     )
     result = _worker_module("hotkernel_packing").project(
-        x, mantissas, codes, exceptions, base, warps=warps, stages=stages
+        x, mantissas, codes, exceptions, base, warps=warps, stages=stages, swiglu=swiglu
     )
+    if swiglu:
+        _swiglu_launched.add((n, x.shape[1]))
     _packed_launched.add((n, x.shape[1]))
     _launched.add((n, x.shape[1]))
     return result
@@ -263,8 +293,11 @@ _ops.impl("packed", _packed, "CUDA")
 
 
 @torch.library.register_fake("hotkernel_dense::packed")  # ty: ignore[dynamic-function-decorator-return]
-def _fake_packed(x: torch.Tensor, weight: torch.Tensor, *_: object) -> torch.Tensor:
-    return _fake(x, weight)
+def _fake_packed(
+    x: torch.Tensor, weight: torch.Tensor, buffers: list[torch.Tensor], base: int, mode: str
+) -> torch.Tensor:
+    del buffers, base
+    return x.new_empty((x.shape[0], weight.shape[0] // 2)) if mode == "swiglu" else _fake(x, weight)
 
 
 def _apply(
@@ -277,7 +310,9 @@ def _apply(
         or x.dtype != torch.bfloat16
         or x.device != layer.weight.device
     ):
-        return linear_batch_invariant(x, layer.weight, bias)
+        result = linear_batch_invariant(x, layer.weight, bias)
+        activate = getattr(layer.quant_method, "swiglu", None)
+        return activate(result) if activate is not None else result
     if layer.quant_method.packed:
         return torch.ops.hotkernel_dense.packed(
             x,
@@ -317,7 +352,128 @@ def _install(model: torch.nn.Module, *, prefill: bool = False, decode_only: bool
     return count
 
 
-def _try_packing(layer: torch.nn.Module, sms: int, *, verify_drafts: bool) -> int:
+class _BlockTracer(torch.fx.Tracer):
+    @override
+    def is_leaf_module(self, m: torch.nn.Module, module_qualified_name: str) -> bool:
+        del m, module_qualified_name
+        return True
+
+
+def _swiglu_path(graph: torch.fx.Graph) -> tuple[str, str, str] | None:
+    """Require a single-use path through projection, activation and output layers."""
+    live = [node for node in graph.nodes if node.users or node.op == "output"]
+    try:
+        inp, linear, left, act, down, out, end = live
+    except ValueError:
+        return None
+    if inp.op != "placeholder" or end.op != "output" or end.args != (out,):
+        return None
+    for node, source in ((linear, inp), (act, left), (down, act)):
+        if node.op != "call_module" or node.args != (source,) or node.kwargs:
+            return None
+    for node, source in ((left, linear), (out, down)):
+        if (
+            node.op != "call_function"
+            or node.target is not operator.getitem
+            or node.args != (source, 0)
+        ):
+            return None
+    # Unpacking the ignored biases can emit two unused getitem nodes.
+    for node in graph.nodes:
+        if node not in live and not (
+            node.op == "call_function"
+            and node.target is operator.getitem
+            and node.args in ((linear, 1), (down, 1))
+        ):
+            return None
+    return str(linear.target), str(act.target), str(down.target)
+
+
+def _swiglu_chain(block: torch.nn.Module) -> tuple[torch.nn.Module, str] | None:
+    try:
+        path = _swiglu_path(_BlockTracer().trace(block))
+    except (TypeError, ValueError, RuntimeError, AttributeError, torch.fx.proxy.TraceError):
+        return None
+    if path is None:
+        return None
+    first, activation, last = (block.get_submodule(name) for name in path)
+    if (
+        type(first) is MergedColumnParallelLinear
+        and type(activation) is SiluAndMul
+        and type(last) is RowParallelLinear
+        and first.tp_size == last.tp_size == 1
+        and first.return_bias
+        and last.return_bias
+        and type(first.quant_method) is type(last.quant_method) is _Linear
+        and first.quant_method.decode_only
+        and first.bias is None
+        and tuple(first.output_sizes) == (last.weight.shape[1],) * 2
+        and first.weight.shape[0] == 2 * last.weight.shape[1]
+    ):
+        return first, path[1]
+    return None
+
+
+def _swiglu_pairs(model: torch.nn.Module) -> dict[torch.nn.Module, tuple[torch.nn.Module, str]]:
+    pairs = {}
+    if not callable(getattr(tl, "split", None)):
+        return pairs
+    for block in model.modules():
+        children = tuple(type(child) for child in block.children())
+        pattern = {MergedColumnParallelLinear, SiluAndMul, RowParallelLinear}
+        if len(children) != len(pattern) or set(children) != pattern:
+            continue
+        if any(
+            m._forward_hooks or m._forward_pre_hooks  # noqa: SLF001
+            for m in block.modules()
+        ):
+            continue
+        if pair := _swiglu_chain(block):
+            first, name = pair
+            pairs[first] = (block, name)
+    return pairs
+
+
+def _verify_packing(
+    weight: torch.Tensor,
+    packed: tuple[torch.Tensor, torch.Tensor, torch.Tensor, int],
+    sizes: tuple[int, ...],
+    sms: int,
+    activation: torch.nn.Module | None,
+) -> bool:
+    """Test the MMA reduction order and activation rounding before mutating any modules."""
+    module = _worker_module("hotkernel_packing")
+    swiglu = activation is not None
+    generator = torch.Generator(device=weight.device).manual_seed(42)
+    probe = torch.randn(
+        (sizes[-1], weight.shape[1]), device=weight.device, dtype=weight.dtype, generator=generator
+    )
+    for rows in sizes:
+        _, warps, stages = _packed_tile(weight.shape[0], sms, rows, swiglu=swiglu)
+        expected = linear_batch_invariant(probe[:rows], weight)
+        if activation is not None:
+            expected = activation(expected)
+        try:
+            if rows > _VERIFY_ROWS:
+                actual = _swiglu_prompt(probe[:rows], weight)
+            else:
+                actual = module.project(
+                    probe[:rows], *packed, warps=warps, stages=stages, swiglu=swiglu
+                )
+        except OutOfResources:
+            return False
+        if not torch.equal(actual.view(torch.int16), expected.view(torch.int16)):
+            return False
+    return True
+
+
+def _try_packing(
+    layer: torch.nn.Module,
+    sms: int,
+    *,
+    verify_drafts: bool,
+    activation: torch.nn.Module | None = None,
+) -> int:
     weight = layer.weight
     columns, _, _ = _packed_tile(weight.shape[0], sms)
     sizes = (1, _ROW_TILE - 1, _ROW_TILE)
@@ -328,31 +484,22 @@ def _try_packing(layer: torch.nn.Module, sms: int, *, verify_drafts: bool) -> in
             for end in range(2 * _ROW_TILE, _VERIFY_ROWS + 1, _ROW_TILE)
             for rows in (end - _ROW_TILE + 1, end)
         )
+    if activation is not None:
+        sizes += (_VERIFY_ROWS + 1,)
     if sizes[-1] * max(weight.shape) >= _INDEX_LIMIT:
         return 0
     module = _worker_module("hotkernel_packing")
-    packed = module.pack(weight, columns)
-    if packed is None:
+    packed = module.pack(weight, columns, swiglu=activation is not None)
+    if packed is None or not _verify_packing(weight, packed, sizes, sms, activation):
         return 0
-    # Equal weight bits do not guarantee the same MMA layout or reduction order.
-    generator = torch.Generator(device=weight.device).manual_seed(42)
-    probe = torch.randn(
-        (sizes[-1], weight.shape[1]), device=weight.device, dtype=weight.dtype, generator=generator
-    )
-    for rows in sizes:
-        _, warps, stages = _packed_tile(weight.shape[0], sms, rows)
-        expected = linear_batch_invariant(probe[:rows], weight)
-        try:
-            actual = module.project(probe[:rows], *packed, warps=warps, stages=stages)
-        except OutOfResources:
-            return 0
-        if not torch.equal(actual.view(torch.int16), expected.view(torch.int16)):
-            return 0
     for name, tensor in zip(("hk_mantissas", "hk_codes", "hk_exceptions"), packed[:3], strict=True):
         layer.register_buffer(name, tensor, persistent=False)
     layer.hk_base = packed[3]
     method = layer.quant_method
-    if method.decode_only:
+    if activation is not None:
+        method.swiglu = activation
+        method.mode = "swiglu"
+    elif method.decode_only:
         method.mode = "verify" if verify_drafts else "decode"
     elif method.prefill:
         method.mode = "prefill"
@@ -364,7 +511,12 @@ def _try_packing(layer: torch.nn.Module, sms: int, *, verify_drafts: bool) -> in
 
 @torch.inference_mode()  # ty: ignore[dynamic-function-decorator-return] -- optional CUDA environment
 def _install_packed(
-    model: torch.nn.Module, sms: int, budget: int, *, verify_drafts: bool = False
+    model: torch.nn.Module,
+    sms: int,
+    budget: int,
+    *,
+    verify_drafts: bool = False,
+    fuse_swiglu: bool = False,
 ) -> dict[str, int]:
     """Cache reversible weights only for independent, bias-free linear projections."""
     owners = Counter(
@@ -374,6 +526,7 @@ def _install_packed(
     )
     layers = used = 0
     shared: Counter[str] = Counter()
+    pairs = _swiglu_pairs(model) if fuse_swiglu and verify_drafts else {}
     for layer in model.modules():
         if (
             type(getattr(layer, "quant_method", None)) is not _Linear
@@ -382,7 +535,16 @@ def _install_packed(
             or layer.weight.numel() // _K * 100 > budget - used
         ):
             continue
-        if size := _try_packing(layer, sms, verify_drafts=verify_drafts):
+        size = 0
+        if layer in pairs:
+            block, name = pairs[layer]
+            size = _try_packing(
+                layer, sms, verify_drafts=True, activation=block.get_submodule(name)
+            )
+            if size:
+                block.set_submodule(name, torch.nn.Identity())
+                shared["fused_swiglu_layers"] += 1
+        if size or (size := _try_packing(layer, sms, verify_drafts=verify_drafts)):
             layers += 1
             used += size
             groups = layer.weight.numel() // _K
@@ -422,6 +584,7 @@ class DenseWorker(Worker):
         _launched.clear()
         _prefill_launched.clear()
         _packed_launched.clear()
+        _swiglu_launched.clear()
         self._eligible_layers = _install(
             self.model_runner.get_model(), prefill=self._prefill, decode_only=self._decode_only
         )
@@ -434,7 +597,10 @@ class DenseWorker(Worker):
         if isinstance(extra, dict) and extra.get("hotkernel_pack_bf16") is True:
             spec = getattr(self.vllm_config, "speculative_config", None)
             self._verify_drafts = self._can_verify_drafts(spec)
-            self._prepare_packing(device.multi_processor_count)
+            self._prepare_packing(
+                device.multi_processor_count,
+                fuse_swiglu=extra.get("hotkernel_fuse_swiglu") is True,
+            )
             if self._verify_drafts:
                 self._prepare_lookahead(enabled=extra.get("hotkernel_lookahead") is True)
 
@@ -458,7 +624,7 @@ class DenseWorker(Worker):
             raise RuntimeError(msg)
         return [int(n) for n in self._lookahead.counters()]
 
-    def _prepare_packing(self, sms: int) -> None:
+    def _prepare_packing(self, sms: int, *, fuse_swiglu: bool) -> None:
         free, total = torch.cuda.mem_get_info(self.device)
         cfg = self.vllm_config.cache_config
         cap = int(total * cfg.gpu_memory_utilization) - torch.cuda.memory_allocated(self.device)
@@ -466,24 +632,35 @@ class DenseWorker(Worker):
         budget = (min(free, cap) - (getattr(cfg, "kv_cache_memory_bytes", None) or 0)) // 2
         if budget > 0 and getattr(self.vllm_config, "lora_config", None) is None:
             self._packing = _install_packed(
-                self.model_runner.get_model(), sms, budget, verify_drafts=self._verify_drafts
+                self.model_runner.get_model(),
+                sms,
+                budget,
+                verify_drafts=self._verify_drafts,
+                fuse_swiglu=fuse_swiglu,
             )
         if not self._packing.get("packed_layers"):
             msg = "No eligible packed BF16 projections."
+            raise RuntimeError(msg)
+        if fuse_swiglu and not self._packing.get("fused_swiglu_layers"):
+            msg = "No eligible SwiGLU block passed the fused BF16 projection checks."
             raise RuntimeError(msg)
         if self._decode_only and self._verify_drafts:
             limit = self.vllm_config.scheduler_config.max_num_batched_tokens
             _warm_prompts(self.model_runner.get_model(), sms, limit)
             _launched.clear()
 
-    def projection_stats(self) -> dict[str, int]:
+    def projection_stats(self) -> dict[str, int | str]:
         """Report weight layouts actually dispatched, including graph capture."""
-        stats: dict[str, int] = {
+        stats: dict[str, int | str] = {
             "eligible_layers": self._eligible_layers,
             "launched_shapes": len(_launched),
         }
         if self._packing:
             stats.update(self._packing, packed_shapes=len(_packed_launched))
+            if self._packing.get("fused_swiglu_layers"):
+                stats["fused_swiglu_shapes"] = len(_swiglu_launched)
+        if digest := getattr(self._lookahead, "draft_sha256", None):
+            stats["draft_sha256"] = digest
         return stats
 
 
@@ -493,7 +670,7 @@ class PrefillWorker(DenseWorker):
     _prefill = True
 
     @override
-    def projection_stats(self) -> dict[str, int]:
+    def projection_stats(self) -> dict[str, int | str]:
         """Count distinct layouts dispatched on the larger-row path."""
         return {**super().projection_stats(), "prefill_shapes": len(_prefill_launched)}
 
@@ -797,7 +974,7 @@ class HeadWorker(DenseWorker):
         head.quant_method.verify_drafts = self._verify_drafts
 
     @override
-    def projection_stats(self) -> dict[str, int]:
+    def projection_stats(self) -> dict[str, int | str]:
         """Require evidence that the decoder actually requested shortlist scores."""
         return {
             **super().projection_stats(),
@@ -818,6 +995,6 @@ class NVFP4Worker(DecodeWorker):
     _pack = staticmethod(_pack_nvfp4)
 
     @override
-    def projection_stats(self) -> dict[str, int]:
+    def projection_stats(self) -> dict[str, int | str]:
         """Count only layouts dispatched through the NVFP4 ranking kernel."""
         return {**super().projection_stats(), "nvfp4_shapes": len(_nvfp4_shapes)}

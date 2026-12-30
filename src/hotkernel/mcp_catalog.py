@@ -87,7 +87,14 @@ _GPU_TRIAL = _object(
         "qk_rope_fusion": ["boolean", "null"],
         "phases": _PHASES,
         "queue_policy": {"const": "tiered"},
-        "packing": _object({"layers": "integer", "shapes": "integer", "extra_bytes": "integer"}),
+        "packing": _object(
+            {"layers": "integer", "shapes": "integer", "extra_bytes": "integer"},
+            {
+                "fused_swiglu_layers": {"type": "integer", "minimum": 1},
+                "fused_swiglu_shapes": {"type": "integer", "minimum": 1},
+                "draft_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            },
+        ),
         "draft": _object(
             {
                 "method": {"const": "suffix"},
@@ -143,7 +150,7 @@ CATALOG = {
     ),
     "inspect_nsight": Entry(
         "Inspect Nsight",
-        "Query a saved capture. Start with summary, then page through kernels, gaps or counters.",
+        "Query a saved capture. Page through kernels, gaps, counters or marked serving requests.",
         _READ,
         {"tool": {"enum": ["nsys", "ncu"]}, "source": "string", "summary": "string"},
         {
@@ -152,6 +159,30 @@ CATALOG = {
             "kernels": "array",
             "opportunities": "array",
             "timeline": "object",
+            "requests": {
+                "type": "array",
+                "items": _object(
+                    {
+                        "trace_index": {"type": "integer", "minimum": 0},
+                        "start_us": "number",
+                        "first_us": "number",
+                        "end_us": "number",
+                        "ttft_us": {"type": "number", "minimum": 0},
+                        "elapsed_us": {"type": "number", "exclusiveMinimum": 0},
+                    }
+                ),
+                "maxItems": MAX_PAGE,
+            },
+            "request_stats": _object(
+                {
+                    "peak_active": "integer",
+                    "ttft_p95_us": "number",
+                    "elapsed_p95_us": "number",
+                }
+            ),
+            "matched": "integer",
+            "offset": "integer",
+            "limit": "integer",
             "next_offset": ["integer", "null"],
         },
     ),
@@ -345,15 +376,20 @@ def _serving_options(fields: Schema) -> None:
         fields["experiment"].update(
             enum=list(plan.EXPERIMENTS),
             description=(
-                "For adaptive, decode, full_vocab and nvfp4 use "
+                "For adaptive, decode, full_vocab, draft and nvfp4 use "
                 "engines=['vllm'], replay='invariant'."
             ),
+        )
+        fields["draft_head"]["description"] = (
+            "Optional local .safetensors predictor trained separately for this target. "
+            "Only for experiment='draft'. Each proposal is verified by the target."
         )
         fields["queue_policy"].update(
             enum=list(plan.QUEUE_POLICIES),
             description=(
                 "With decode or full_vocab, tiered adds one trial using prompt cost and "
-                "submission order. With require_faster_ttft, reject long-prompt "
+                "submission order. With draft it applies to both trials. "
+                "With require_faster_ttft, reject long-prompt "
                 "regressions in that trial when a distinct long-input group exists."
             ),
         )
@@ -397,14 +433,27 @@ def constrain_inputs(tool: Tool) -> None:
         tool.parameters["allOf"] = [
             {
                 "if": {
+                    "required": ["draft_head"],
+                    "properties": {"draft_head": {"type": "string"}},
+                },
+                "then": {
+                    "required": ["experiment"],
+                    "properties": {
+                        "experiment": {"const": "draft"},
+                        "draft_head": {"pattern": r"\.safetensors$"},
+                    },
+                },
+            },
+            {
+                "if": {
                     "required": ["queue_policy"],
                     "properties": {"queue_policy": {"const": "tiered"}},
                 },
                 "then": {
                     "required": ["experiment"],
-                    "properties": {"experiment": {"enum": list(plan.DECODE_EXPERIMENTS)}},
+                    "properties": {"experiment": {"enum": [*plan.DECODE_EXPERIMENTS, "draft"]}},
                 },
-            }
+            },
         ]
         tool.parameters["if"] = {
             "required": ["experiment"],

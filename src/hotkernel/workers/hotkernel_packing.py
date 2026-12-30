@@ -173,17 +173,26 @@ def _offsets(weight: Tensor, columns: int) -> Iterator[int]:
     yield int(counts.unfold(0, _COMMON, 1).sum(1).argmax())
 
 
-def _chunks(weight: Tensor, columns: int) -> Iterator[tuple[slice, slice, Tensor]]:
+def _chunks(
+    weight: Tensor, columns: int, *, interleave: bool = False
+) -> Iterator[tuple[slice, slice, Tensor]]:
     n, k = weight.shape
     block_step = max(1, _CHUNK_ELEMENTS // (columns * k))
     depth_step = max(1, _CHUNK_ELEMENTS // (columns * _GROUP))
     # When one full-width tile exceeds the budget, split its K groups instead.
     for i in range(0, n // columns, block_step):
         blocks = slice(i, i + block_step)
-        rows = weight[i * columns : (i + block_step) * columns]
         for j in range(0, k // _GROUP, depth_step):
             depth = slice(j, j + depth_step)
-            yield blocks, depth, rows[:, j * _GROUP : (j + depth_step) * _GROUP].contiguous()
+            tile = weight[:, j * _GROUP : (j + depth_step) * _GROUP]
+            if interleave:
+                # Keep both halves of each SwiGLU pair in the same accumulator tile.
+                rows = slice(i * columns // 2, (i + block_step) * columns // 2)
+                gate, up = tile.chunk(2)
+                chunk = torch.stack((gate[rows], up[rows]), dim=1).flatten(0, 1)
+            else:
+                chunk = tile[i * columns : (i + block_step) * columns].contiguous()
+            yield blocks, depth, chunk
 
 
 def _encode(
@@ -253,8 +262,8 @@ def _orient(buffer: Tensor, *, depth_major: bool) -> Tensor:
     return buffer.view(depth, blocks, *tail).transpose(0, 1)
 
 
-def pack(weight: Tensor, columns: int) -> _Packed | None:
-    """Encode a BF16 matrix if every group fits one common layout."""
+def pack(weight: Tensor, columns: int, *, swiglu: bool = False) -> _Packed | None:
+    """Encode a BF16 matrix, interleaving gate and up rows for fused SwiGLU only."""
     if (
         not isinstance(weight, Tensor)
         or weight.ndim != _MATRIX_DIMS
@@ -277,7 +286,7 @@ def pack(weight: Tensor, columns: int) -> _Packed | None:
             torch.empty((blocks, *tables, 1), dtype=torch.int32, device=weight.device),
             depth_major=depth_major,
         )
-        for block_slice, k_slice, source in _chunks(weight, columns):
+        for block_slice, k_slice, source in _chunks(weight, columns, interleave=swiglu):
             if source.shape[1] % (_GROUP << span):
                 break
             palettes = slice(k_slice.start >> span, k_slice.stop >> span)
@@ -345,7 +354,21 @@ def _interleave(pair, four, table, base, bn: tl.constexpr):  # noqa: ANN001, ANN
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
-def _packed_linear(x, mantissas, codes, exceptions, y, m, n, k, base, bn: tl.constexpr, common: tl.constexpr, bm: tl.constexpr, table_shift: tl.constexpr, high_bytes: tl.constexpr, permute: tl.constexpr, strips: tl.constexpr, depth_major: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
+def _store_projection(acc, y, rows, m, n, bm: tl.constexpr, bn: tl.constexpr, swiglu: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917  # fmt: skip
+    if not swiglu:
+        cols = tl.program_id(0) * bn + tl.arange(0, bn)
+        tl.store(y + rows[:, None] * n + cols[None, :], acc, mask=rows[:, None] < m)
+        return
+    # Match the separate kernels' BF16 rounding after projection and after SiLU.
+    gate, value = tl.split(tl.reshape(acc.to(tl.bfloat16), (bm, bn // 2, 2)))
+    f = gate.to(tl.float32)
+    act = (f / (1.0 + tl.exp(-f))).to(tl.bfloat16)
+    col = tl.program_id(0) * (bn // 2) + tl.arange(0, bn // 2)
+    tl.store(y + rows[:, None] * (n // 2) + col[None, :], act * value, mask=rows[:, None] < m)
+
+
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
+def _packed_linear(x, mantissas, codes, exceptions, y, m, n, k, base, bn: tl.constexpr, common: tl.constexpr, bm: tl.constexpr, table_shift: tl.constexpr, high_bytes: tl.constexpr, permute: tl.constexpr, strips: tl.constexpr, depth_major: tl.constexpr, swiglu: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
     pid = tl.program_id(0)
     rows = tl.arange(0, bm)
     cols = pid * bn + tl.arange(0, bn)
@@ -397,11 +420,10 @@ def _packed_linear(x, mantissas, codes, exceptions, y, m, n, k, base, bn: tl.con
             c = tl.load(x + final[:, None] * k + i * 64 + offsets[None, :])
             middle = tl.dot(b, tl.trans(w), middle)
             tail = tl.dot(c, tl.trans(w), tail)
-    tl.store(y + rows[:, None] * n + cols[None, :], acc, mask=rows[:, None] < m)
+    _store_projection(acc, y, rows, m, n, bm, bn, swiglu)
     if strips:
-        tl.store(y + (rows[:, None] + bm) * n + cols[None, :], middle)
-        end = rows[:, None] + 2 * bm
-        tl.store(y + end * n + cols[None, :], tail, mask=end < m)
+        _store_projection(middle, y, rows + bm, m, n, bm, bn, swiglu)
+        _store_projection(tail, y, rows + 2 * bm, m, n, bm, bn, swiglu)
 
 
 def _byte_stages(
@@ -432,6 +454,7 @@ def project(  # noqa: PLR0913
     *,
     warps: int,
     stages: int,
+    swiglu: bool = False,
 ) -> Tensor:
     """Apply packed weights with the original 64-wide BF16 reduction and FP32 accumulator."""
     n, k = _layout(mantissas, codes, exceptions, base)
@@ -477,7 +500,7 @@ def project(  # noqa: PLR0913
             device.shared_memory_per_block_optin,
             underfilled=n // columns < device.multi_processor_count,
         )
-    out = x.new_empty((m, n))
+    out = x.new_empty((m, n // 2 if swiglu else n))
     _packed_linear[(n // columns,)](
         x,
         mantissas,
@@ -496,6 +519,7 @@ def project(  # noqa: PLR0913
         permute,
         strips,
         not mantissas.is_contiguous(),
+        swiglu,
         num_warps=warps,
         num_stages=stages,
     )

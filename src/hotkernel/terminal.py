@@ -542,6 +542,7 @@ def render_terminal(result: Result, *, color: bool = False) -> str:
     lines = []
     if (
         "actions" in result
+        or result.get("view") == "requests"
         or result.get("benchmark") == "cuda_graph"
         or result.get("kind") in ("optimization", "serving", "retrieval")
     ):

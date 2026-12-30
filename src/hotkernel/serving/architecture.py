@@ -15,6 +15,7 @@ from hotkernel.serving.plan import (
     NVFP4_WORKER,
     PREFILL_WORKER,
     PROJECTION_WORKERS,
+    Search,
     Trial,
     Workload,
     projection_trials,
@@ -22,6 +23,7 @@ from hotkernel.serving.plan import (
 
 Record = dict[str, Any]
 _SHORTLIST = 32
+_DIGEST_LENGTH = 64
 _MIN_SM = 80
 _FP8_SM = 89
 _NVFP4_SMS = (120, 121)
@@ -79,7 +81,40 @@ def _valid_packed_footprint(stats: Record) -> bool:
     )
 
 
+def _check_extensions(settings: Record, stats: Record) -> None:
+    extra = settings.get("additional_config", {})
+    active = extra.get("hotkernel_fuse_swiglu", False)
+    layers = stats.get("fused_swiglu_layers")
+    shapes = stats.get("fused_swiglu_shapes")
+    if (active is not False or layers is not None or shapes is not None) and not (
+        active is True
+        and extra.get(_PACKING) is True
+        and type(layers) is int
+        and type(shapes) is int
+        and 0 < shapes <= layers <= stats.get("packed_layers", 0)
+        and shapes <= stats.get("packed_shapes", 0)
+    ):
+        msg = "Missing or inconsistent fused SwiGLU execution evidence."
+        raise ValueError(msg)
+    path = extra.get("hotkernel_draft_head")
+    digest = extra.get("hotkernel_draft_sha256")
+    if (path is not None or digest is not None or "draft_sha256" in stats) and not (
+        isinstance(path, str)
+        and path.endswith(".safetensors")
+        and isinstance(digest, str)
+        and len(digest) == _DIGEST_LENGTH
+        and all(c in "0123456789abcdef" for c in digest)
+        and digest == stats.get("draft_sha256")
+        and extra.get(_LOOKAHEAD) is True
+        and extra.get(_PACKING) is True
+        and settings.get("speculative_config") == _suffix(2)
+    ):
+        msg = "Missing or inconsistent calibrated draft head evidence."
+        raise ValueError(msg)
+
+
 def _check_packing(settings: Record, stats: Record) -> None:
+    _check_extensions(settings, stats)
     enabled = settings.get("additional_config", {}).get(_PACKING, False)
     fields = ("packed_layers", "packed_shapes", "packed_bytes")
     if enabled is False and not any(k in stats for k in (*fields, *_SHARED_TILE_BYTES)):
@@ -104,6 +139,11 @@ def packing_evidence(runtime: Record) -> Record | None:
         "layers": stats["packed_layers"],
         "shapes": stats["packed_shapes"],
         "extra_bytes": stats["packed_bytes"],
+        **{
+            k: stats[k]
+            for k in ("fused_swiglu_layers", "fused_swiglu_shapes", "draft_sha256")
+            if k in stats
+        },
     }
 
 
@@ -209,6 +249,35 @@ def _suffix(tokens: int) -> Record:
         "suffix_decoding_max_cached_requests": 0,
         "suffix_decoding_corpus_tokens": 0,
     }
+
+
+def draft_trials(
+    control: Trial, workload: Workload, baseline: Record, *, search: Search
+) -> list[Trial]:
+    """Hold the proposal policy fixed to isolate the cost of fused gate and activation."""
+    device = _device(baseline["runtime"])
+    if (
+        not _dense(device)
+        or device["sm"] < _FP8_SM
+        or not baseline["metrics"]["intervals"]
+        or baseline["quality"]["repeatable"] != len(workload.limits)
+        or not _suffix_fits(control.settings, 2)
+    ):
+        return []
+    settings = _resize(_prompt_settings(control, workload), "decode")
+    head = search.draft_settings()
+    extra = {_PACKING: True, _LOOKAHEAD: True, **head}
+    if search.queue_policy == "tiered":
+        extra[_QUEUE_POLICY] = "tiered"
+    settings.update(
+        scheduling_policy="priority",
+        worker_cls=NVFP4_WORKER if device["sm"] in _NVFP4_SMS else DECODE_WORKER,
+        speculative_config=_suffix(2),
+        additional_config=extra,
+    )
+    name = "Calibrated draft" if head else "Packed lookahead"
+    fused = settings | {"additional_config": extra | {"hotkernel_fuse_swiglu": True}}
+    return [Trial("vllm", name, settings), Trial("vllm", f"{name} + SwiGLU", fused)]
 
 
 def decode_trials(

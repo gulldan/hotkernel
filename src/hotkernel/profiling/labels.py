@@ -63,6 +63,9 @@ def short_kernel_name(name: str) -> str:
     'void at::native::elementwise_kernel<(int)128, ...>(int, T3)' -> 'elementwise_kernel';
     Triton names ('rmsnorm_fwd_kernel') come back unchanged.
     """
+    # Return-type constraints may name a different templated function before the kernel.
+    if "enable_if<" in name and (prefix := re.search(r">::type\s+(?=[\w:]+\s*[<(])", name)):
+        name = name[prefix.end() :]
     junk = {"void", "std", "type", "enable_if", "internal", "anonymous", "namespace"}
     # identifiers (with namespaces) that open a template or call: the first non-junk one is
     # the kernel; cuBLAS names start with `std::enable_if<...>::type internal::gemvx::kernel<`.

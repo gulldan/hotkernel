@@ -28,6 +28,7 @@ function showServing(run, runIndex) {
   function trialLabel(trial) {
     const path = paths.get(trial.name);
     if (trial === baseline && path && run.replay === "invariant") return "Invariant vLLM";
+    if (run.experiment === "draft") return trial.name;
     if (trial.settings.additional_config?.hotkernel_queue_policy === "tiered")
       return "Tiered queue";
     const precision = shortlistPrecision(trial, path);
@@ -757,7 +758,9 @@ function showServing(run, runIndex) {
         else if (trial.settings.scheduling_policy === "priority")
           choice("Queue", "Short prompts first");
         if (path.projection === "decode_only")
-          choice("Native projections", path.draft ? "Above 64 rows" : "Above 16 rows");
+          choice("Decode projections", path.draft ? "Up to 64 rows" : "Up to 16 rows");
+        if (path.packing?.fused_swiglu_layers)
+          choice("Fused SwiGLU", count(path.packing.fused_swiglu_layers) + "\u00a0layers");
         if (path.packing) {
           choice(
             "Packed BF16",
@@ -768,10 +771,12 @@ function showServing(run, runIndex) {
         if (spec) {
           const tokens = spec.num_speculative_tokens;
           const limit = tokens === 1 ? "1 token" : `Up to ${count(tokens)} tokens`;
-          choice(
-            spec.method === "suffix" ? "Suffix draft" : "N-gram draft",
-            limit + " from this request",
-          );
+          if (path.packing?.draft_sha256) choice("Calibrated draft", limit + " · target verified");
+          else
+            choice(
+              spec.method === "suffix" ? "Suffix draft" : "N-gram draft",
+              limit + " from this request",
+            );
           if (path.draft?.lookahead_proposals)
             choice("Lookahead", count(path.draft.lookahead_proposals) + " proposals");
           const acceptance = path.draft?.acceptance;

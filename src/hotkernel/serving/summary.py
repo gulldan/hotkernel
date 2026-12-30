@@ -421,10 +421,15 @@ def _packed_summary(row: Result) -> list[str]:
             f"Packed BF16 · {layers} layers · "
             f"{projections['packed_bytes'] / 2**20:.1f} MiB additional GPU memory"
         )
+        if fused := projections.get("fused_swiglu_layers"):
+            lines.append(f"Fused SwiGLU · {fused} packed projections with activation")
+        if digest := projections.get("draft_sha256"):
+            lines.append(f"Calibrated draft · SHA-256 {digest[:12]} · target verifies each token")
         if draft := row["runtime"].get("speculative_config"):
             depth = draft["num_speculative_tokens"]
             cap = "1 token" if depth == 1 else f"{depth} tokens"
-            lines.append(f"Suffix draft · up to {cap} from this request's history")
+            if not projections.get("draft_sha256"):
+                lines.append(f"Suffix draft · up to {cap} from this request's history")
             if count := projections.get("lookahead_proposals"):
                 again = row["verification"]["lookahead_proposals"]
                 lines.append(
@@ -479,7 +484,7 @@ def _adaptive(result: Result, facts: Result) -> list[str]:
                     f"lower first-token p95 in {tail['faster_ttft_passes']}/{pairs['passes']} · "
                     f"worst change {tail['worst_delta_ms']:+.1f} ms"
                 )
-            if result.get("experiment") in DECODE_EXPERIMENTS:
+            if result.get("experiment") in (*DECODE_EXPERIMENTS, "draft"):
                 policy = row["settings"].get("scheduling_policy")
                 order = "short prompts first" if policy == "priority" else "arrival order"
                 if row["runtime"].get("queue_policy") == "tiered":

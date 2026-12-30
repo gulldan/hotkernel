@@ -30,7 +30,10 @@ _ROTARY = re.compile(r"(?<![a-z0-9])(?:rotary(?:_?embedding)?|rope)(?![a-z0-9])"
 _CATEGORIES = {
     "communication": re.compile(r"nccl"),
     "convolution": CONVOLUTION,
-    "matmul": re.compile(r"gem[mv]|mat_?mul|(?:^|::|_)(?:bmm|mm)(?:\W|_|$)"),
+    "attention": re.compile(r"\bflash_(?:fwd|bwd)(?:_splitkv)?_kernel\b"),
+    "matmul": re.compile(
+        r"gem[mv]|mat_?mul|(?:^|::|_)(?:bmm|mm)(?:\W|_|$)|^_(?:(?:packed|draft)_)?linear$"
+    ),
     "normalization": NORMALIZATION,
     "reduction": re.compile(r"reduc(?:e|tion)|triton_(?:per|red)_"),
     "pointwise": re.compile(r"pointwise|elementwise|triton_poi_"),

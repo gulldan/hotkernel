@@ -481,6 +481,44 @@ all draft sources before client stop rules and output limits. Use output
 tokens per second and client latency to check the actual benefit. Reports
 without verification counters omit these fields.
 
+## Measure two-token drafts and fused SwiGLU
+
+```python
+optimize_serving(model="/models/assistant", workload="/data/requests.json",
+                 engines=["vllm"], experiment="draft", replay="invariant",
+                 draft_head="/models/assistant-draft.safetensors",
+                 queue_policy="tiered", require_faster_ttft=True,
+                 concurrency=16, repeats=4)
+```
+
+Omit `draft_head` to use built-in lookahead. The [optional predictor](draft-head.md)
+uses FP8 for proposals. The target verifies both slots. Each worker checks
+the file digest, including on restart. The Docker launcher mounts only the
+specified predictor file, read-only. With the CLI use `--draft-head`.
+
+The search requires a stable vLLM reference, CUDA capability 8.9 or higher,
+at least 96 KiB of shared memory and room for three rows per active sequence
+within 64 rows. It uses NVFP4 ranking on SM 120 and 121 and FP8 elsewhere.
+If the worker explicitly reports incompatible NVFP4 alignment or missing FP4
+operators, the search records the failure and retries the pair once with FP8
+ranking. The queue, predictor digest and token budget stay fixed. Other failures
+and token mismatches do not trigger this retry.
+
+Both paths rescore 32 candidates in BF16. This approximation can change tokens
+on other workloads. Run a separate `full_vocab` comparison to test full scoring.
+
+Both trials use the same queue, predictor and token budget. The second
+combines the packed gate and up projections with the SwiGLU activation.
+The worker traces the operations, checks dimensions and ownership, and
+compares BF16 outputs on aligned and partial batches before enabling each
+block. It keeps separate operations on incompatible layers. If no block
+qualifies, the fused trial fails and the first trial remains eligible.
+
+Check `architecture.trials[].packing` for `fused_swiglu_layers`,
+`fused_swiglu_shapes` and the optional `draft_sha256`. The search checks
+these again after restart. Its reported speedup uses invariant vLLM.
+Use a separate continuous control for comparisons with standard vLLM.
+
 ## Compare FP8 and NVFP4
 
 ```python
@@ -595,6 +633,7 @@ answers changed. Score task accuracy separately.
 | [`adaptive`](#choose-trials-for-the-gpu) | Choose vLLM trials from GPU capabilities and measured request timing. Requires vLLM alone and invariant replay. |
 | [`decode`](#reduce-first-token-delay-and-test-drafts) | Compare short-prompt priority, selective projections and request-local drafts with invariant vLLM. |
 | [`full_vocab`](#score-the-full-vocabulary) | Tune queues, BF16 projections and draft tokens with full vocabulary scoring. |
+| [`draft`](#measure-two-token-drafts-and-fused-swiglu) | Compare two-token lookahead with and without fused SwiGLU. Optionally use a local calibrated predictor. |
 | [`nvfp4`](#compare-fp8-and-nvfp4) | Compare FP8 and NVFP4 token ranking at the same budget and priority on SM 120 or 121 with invariant vLLM. |
 | `nsight` | Profile each warmed control, test supported changes and trace the winner. |
 | `kernels` | Isolate BF16 projections and prompt scheduling. Requires vLLM first and invariant replay. |

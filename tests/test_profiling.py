@@ -752,6 +752,13 @@ def test_short_kernel_name() -> None:
     assert short_kernel_name("rmsnorm_fwd_kernel") == "rmsnorm_fwd_kernel"
     assert (
         short_kernel_name(
+            "std::enable_if<!lib::_typeConvert<T>::exists, void>::type "
+            "lib::fused_add_rms_norm_kernel<T>(T *)"
+        )
+        == "fused_add_rms_norm_kernel"
+    )
+    assert (
+        short_kernel_name(
             "void vectorized_elementwise_kernel<4, CUDAFunctorOnSelf_add<BFloat16>>(int)"
         )
         == "vectorized_elementwise_kernel"

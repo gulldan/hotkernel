@@ -16,6 +16,7 @@ from hotkernel.profiling.copy_comparison import compare_copies
 from hotkernel.profiling.labels import nsight_label
 from hotkernel.profiling.opportunities import Analysis, analysis_page, analyze, has_outlier
 from hotkernel.profiling.reports import grid_shortfall
+from hotkernel.profiling.requests import request_page
 from hotkernel.results import (
     COUNTERS,
     FULL_WINDOW,
@@ -34,6 +35,7 @@ View = Literal[
     "summary",
     "kernels",
     "timeline",
+    "requests",
     "instructions",
     "opportunities",
     "gaps",
@@ -577,6 +579,15 @@ def _validate_query(view: str, kernel: str, order_by: str, offset: int, limit: i
         raise ValueError(msg)
 
 
+def _validate_window(view: View, window: Window) -> None:
+    if view == "instructions" and window != FULL_WINDOW:
+        msg = "Device and time selection require Systems SQLite or .nsys-rep."
+        raise ValueError(msg)
+    if view == "requests" and (window.start_us is not None or window.end_us is not None):
+        msg = "Use the requests view on a complete pass without time filters."
+        raise ValueError(msg)
+
+
 def inspect_nsight(  # noqa: PLR0913
     result_file: str,
     *,
@@ -598,6 +609,8 @@ def inspect_nsight(  # noqa: PLR0913
     stalls with ncu_source=True, or timeline for Systems events. Filter kernels and
     instructions by name. Sort kernels by time, dram, traffic or sm. Diagnosis covers
     the whole selected window. Times in µs start at this device's first event.
+    Choose requests for a full serving SQLite export with HotKernel NVTX markers.
+    Follow trace_index to inspect anonymous request timing on the GPU timeline.
     Systems timeline.coverage gives time shares and ideal speedups within this trace
     only. Use Compute counters for SM utilization.
     Choose pipeline for possible fusion chains and GPU pre/postprocessing. Same-stream
@@ -617,9 +630,10 @@ def inspect_nsight(  # noqa: PLR0913
             msg = "Use reduction_pct with the opportunities view."
             raise ValueError(msg)
         window = Window(device, start_us, end_us)
+        _validate_window(view, window)
+        if view == "requests":
+            return request_page(result_file, device, offset, limit)
         if view == "instructions":
-            if window != FULL_WINDOW:
-                return {"error": "Device and time selection require Systems SQLite or .nsys-rep."}
             out = _instructions(result_file, kernel, offset, limit)
         else:
             raw = load_result(

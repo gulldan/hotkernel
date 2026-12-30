@@ -10,8 +10,9 @@ import os
 import platform
 import shutil
 import sys
-from collections.abc import Callable, Coroutine, Iterator
-from contextlib import nullcontext
+from collections.abc import Callable, Coroutine, Generator, Iterator
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
 from importlib.metadata import version
@@ -22,6 +23,7 @@ from typing import Any, NoReturn
 Record = dict[str, Any]
 Query = Callable[[Record, str], Coroutine[Any, Any, Record]]
 _RANGE = "hotkernel:serving"
+_FIRST_TOKEN: ContextVar[Callable[[], None] | None] = ContextVar("first_token", default=None)
 _QUEUE_POLICY = "hotkernel_queue_policy"
 
 
@@ -55,10 +57,15 @@ def _launch_nsight(output: Path) -> NoReturn:
     )
 
 
-def _profile_range() -> Any:  # noqa: ANN401 -- torch is only installed in the worker
+@contextmanager
+def _profile_range() -> Generator[Callable[[str], None]]:
     import torch  # noqa: PLC0415
 
-    return torch.cuda.nvtx.range(_RANGE)
+    def mark(label: str) -> None:
+        torch.cuda.nvtx.mark(label)
+
+    with torch.cuda.nvtx.range(_RANGE):
+        yield mark
 
 
 def _validate_stop(ids: list[int], reason: str, limit: int, eos: int) -> None:
@@ -86,6 +93,8 @@ class _Stream:
         now = perf_counter()
         if self.last is None:
             self.first = now
+            if notify := _FIRST_TOKEN.get():
+                notify()
         else:
             self.gaps.append((now - self.last) * 1000)
         self.last = now
@@ -320,8 +329,8 @@ async def _replay(
         if _prefix(plan):
             await _clear(runtime, plan["engine"], plan["timeout_s"])
         before = await _draft_snapshot(runtime) if lookahead else None
-        with _profile_range() if plan.get("nsight") else nullcontext():
-            run = await _timed_pass(plan, requests, one)
+        with _profile_range() if plan.get("nsight") else nullcontext() as emit:
+            run = await _timed_pass(plan, requests, one, emit)
         if before is not None:
             run.update(await _draft_delta(runtime, before))
         if index is not None:
@@ -331,16 +340,32 @@ async def _replay(
 
 
 async def _timed_pass(
-    plan: Record, requests: list[Record], one: Callable[[Record], Coroutine[Any, Any, Record]]
+    plan: Record,
+    requests: list[Record],
+    one: Callable[[Record], Coroutine[Any, Any, Record]],
+    emit: Callable[[str], None] | None = None,
 ) -> Record:
     active = peak = 0
+    indices = itertools.count()
 
     async def timed(q: Record) -> Record:
         nonlocal active, peak
         active += 1
         peak = max(active, peak)
         try:
-            return await one(q)
+            if emit is None:
+                return await one(q)
+            # Async requests overlap on one thread. Point markers do not require LIFO nesting.
+            index = next(indices)
+            prefix = f"hotkernel:request:{index}:"
+            token = _FIRST_TOKEN.set(lambda: emit(prefix + "first"))
+            try:
+                emit(prefix + "start")
+                result = await one(q)
+                emit(prefix + "end")
+                return {**result, "trace_index": index}
+            finally:
+                _FIRST_TOKEN.reset(token)
         finally:
             active -= 1
 

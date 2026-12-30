@@ -20,6 +20,7 @@ from hotkernel.serving.architecture import (
     check_device,
     check_projection,
     decode_trials,
+    draft_trials,
     fallback_decode,
     nvfp4_trials,
     packing_evidence,
@@ -31,7 +32,13 @@ from hotkernel.serving.architecture import (
     tiered_queue,
 )
 from hotkernel.serving.measurement import best_confirmed, measure, verdict
-from hotkernel.serving.plan import DECODE_EXPERIMENTS, GPU_EXPERIMENTS, Trial
+from hotkernel.serving.plan import (
+    DECODE_EXPERIMENTS,
+    DECODE_WORKER,
+    GPU_EXPERIMENTS,
+    NVFP4_WORKER,
+    Trial,
+)
 from hotkernel.serving.prefix import prefix_budget
 from hotkernel.serving.profile import read_profile
 
@@ -45,15 +52,18 @@ if TYPE_CHECKING:
 Result = dict[str, Any]
 _WORKER = Path(__file__).resolve().parents[1] / "workers" / "serving.py"
 
+_NVFP4_UNAVAILABLE = "NVFP4 requires an aligned output head and supported FP4 operators"
 _FAILURES = {
     "engine did not activate the qk": "The engine did not activate its QK and RoPE fusion pass",
     "nsight systems executable not found": "Nsight Systems is unavailable in this worker",
     "dense projections require": "Use batch invariance on a CUDA GPU with BF16 support",
     "no eligible projections": "No eligible BF16 projections in this model",
     "no active projections": "The worker did not execute the projection kernel",
+    "draft head": "Check the local predictor format, digest and compatibility with the model",
+    "no eligible swiglu block": "No eligible SwiGLU block passed the fused BF16 projection checks",
     "no eligible packed bf16": "No eligible packed BF16 layers within the memory budget",
     "no eligible unquantized output head": "Model lacks a compatible BF16 output head",
-    "nvfp4 requires": "NVFP4 requires an aligned output head and supported FP4 operators",
+    "nvfp4 requires sm 120 or 121, 128-aligned bf16 weights and fp4 operators": _NVFP4_UNAVAILABLE,
     "illegal memory access": "CUDA reported an illegal memory access",
     "leave no gpu memory for the kv cache": "SGLang has no memory left for its KV cache",
     "out of memory": "Insufficient memory",
@@ -321,6 +331,7 @@ class Runner:
 
     def _trials(self, configs: list[Trial]) -> list[Result]:
         pending = deque(configs)
+        probes: list[Trial] = []
         adjusted = False
         trials: list[Result] = []
         while pending:
@@ -341,8 +352,25 @@ class Runner:
                     "decode": decode_trials,
                     "full_vocab": partial(decode_trials, full_vocab=True),
                     "nvfp4": nvfp4_trials,
+                    "draft": partial(draft_trials, search=self.search),
                 }[self.search.experiment]
-                pending.extend(plan(config, self.workload, row))
+                probes = plan(config, self.workload, row)
+                pending.extend(probes)
+            elif (
+                self.search.experiment == "draft"
+                and config.settings.get("worker_cls") == NVFP4_WORKER
+                and row["status"] == "failed"
+                and row["reason"].startswith(_NVFP4_UNAVAILABLE)
+            ):
+                # Both trials share the output head. Reuse the pinned digest and queue.
+                pending = deque(
+                    Trial(
+                        t.engine,
+                        f"{t.name} (FP8 ranking)",
+                        t.settings | {"worker_cls": DECODE_WORKER},
+                    )
+                    for t in probes
+                )
             if (
                 self.search.experiment == "nsight"
                 and config in configs

@@ -178,8 +178,12 @@ def test_tiered_queue_schema_requires_a_decode_search() -> None:
     }
     assert not validator.is_valid(tiered)
     assert not validator.is_valid({**tiered, "experiment": "adaptive"})
-    for mode in ("decode", "full_vocab"):
+    for mode in ("decode", "full_vocab", "draft"):
         validator.validate({**tiered, "experiment": mode})
+    calibrated = {**tiered, "experiment": "draft", "draft_head": "/weights/head.safetensors"}
+    validator.validate(calibrated)
+    for change in ({"experiment": "decode"}, {"replay": "fixed"}, {"draft_head": "bad.pt"}):
+        assert not validator.is_valid(calibrated | change)
 
 
 @pytest.mark.parametrize("version", [_LEGACY, _MODERN])

@@ -556,3 +556,141 @@ def test_palette_rejects_mismatched_table_sizes(monkeypatch: pytest.MonkeyPatch)
                 packing.unpack(payload, codes, *wrong)
             with pytest.raises(ValueError, match="packed"):
                 packing.project(weight, payload, codes, *wrong, warps=4, stages=3)
+
+
+@pytest.mark.parametrize("columns", [16, 32, 64])
+def test_swiglu_pairs_survive_column_and_reduction_chunks(
+    monkeypatch: pytest.MonkeyPatch, columns: int
+) -> None:
+    weight = _palette_weight().repeat(3, 3)
+    weight[weight.shape[0] // 2 :].neg_()
+    monkeypatch.setattr(packing, "_CHUNK_ELEMENTS", columns * 128)
+    packed = packing.pack(weight, columns, swiglu=True)
+    assert packed is not None
+    expected = torch.stack(weight.chunk(2), dim=1).flatten(0, 1)
+    _equal_bits(packing.unpack(*packed), expected)
+
+
+def _swiglu_block(
+    monkeypatch: pytest.MonkeyPatch, *, residual: bool = False, drift: bool = False
+) -> torch.nn.Module:
+    """Exercise vLLM's tuple and CUDA activation contracts without a distributed engine."""
+
+    class Projection(torch.nn.Module):
+        tp_size = 1
+        return_bias = True
+        bias = None
+
+        def __init__(self, rows: int, width: int) -> None:
+            super().__init__()
+            self.quant_method = UnquantizedLinearMethod()
+            gen = torch.Generator(device="cuda").manual_seed(rows)
+            data = torch.randn((rows, width), generator=gen, device="cuda", dtype=torch.bfloat16)
+            self.weight = torch.nn.Parameter(data / 32, requires_grad=False)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            return self.quant_method.apply(self, x), None
+
+    class Gate(Projection):
+        output_sizes = (256, 256)
+
+    class Activation(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty((*x.shape[:-1], x.shape[-1] // 2))
+            torch.ops._C.silu_and_mul(out, x)
+            return out + 1 if drift else out
+
+    class Block(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.expand = Gate(512, 128)
+            self.reduce = Projection(128, 256)
+            self.activate = Activation()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            both, _ = self.expand(x)
+            hidden = self.activate(both)
+            value, _ = self.reduce(hidden)
+            return value + x if residual else value
+
+    monkeypatch.setattr(dense, "MergedColumnParallelLinear", Gate)
+    monkeypatch.setattr(dense, "RowParallelLinear", Projection)
+    monkeypatch.setattr(dense, "SiluAndMul", Activation)
+    block = Block()
+    assert dense._install(block, decode_only=True) == 2
+    return block
+
+
+def test_swiglu_fusion_requires_unambiguous_single_rank_dataflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert not dense._swiglu_pairs(_swiglu_block(monkeypatch, residual=True))
+    block = _swiglu_block(monkeypatch)
+    assert dense._swiglu_pairs(block) == {block.expand: (block, "activate")}
+    hook = block.activate.register_forward_hook(lambda *_: None)
+    assert not dense._swiglu_pairs(block)
+    hook.remove()
+    block.expand.tp_size = 2
+    assert not dense._swiglu_pairs(block)
+    block.expand.tp_size = 1
+    block.expand.output_sizes = (128, 384)
+    assert not dense._swiglu_pairs(block)
+    block.expand.output_sizes = (256, 256)
+    block.expand.return_bias = False
+    assert not dense._swiglu_pairs(block)
+    block.expand.return_bias = True
+    block.reduce.quant_method = UnquantizedLinearMethod()
+    del block.reduce.weight
+    assert not dense._swiglu_pairs(block)
+
+
+@pytest.mark.parametrize(("fuse", "drift"), [(False, False), (True, True)])
+def test_swiglu_disabled_or_drift_keeps_separate_operators(
+    monkeypatch: pytest.MonkeyPatch, *, fuse: bool, drift: bool
+) -> None:
+    block = _swiglu_block(monkeypatch, drift=drift)
+    act = block.activate
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    stats = dense._install_packed(block, sms, 1 << 20, verify_drafts=True, fuse_swiglu=fuse)
+    assert stats["packed_layers"] == 2
+    assert "fused_swiglu_layers" not in stats
+    assert block.activate is act
+    assert block.expand.quant_method.mode == "verify"
+    layer = block.expand
+    restored = packing.unpack(
+        layer.hk_mantissas, layer.hk_codes, layer.hk_exceptions, layer.hk_base
+    )
+    _equal_bits(restored, layer.weight)
+
+
+def test_fused_swiglu_preserves_prompt_fallback_and_graph_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with torch.cuda.stream(torch.cuda.Stream()):
+        block = _swiglu_block(monkeypatch)
+        act = block.activate
+        sms = torch.cuda.get_device_properties(0).multi_processor_count
+        stats = dense._install_packed(block, sms, 1 << 20, verify_drafts=True, fuse_swiglu=True)
+        assert stats["fused_swiglu_layers"] == 1
+        assert stats["packed_bytes"] == sum(t.nbytes for t in block.buffers())
+        assert isinstance(block.activate, torch.nn.Identity)
+
+        def reference(x: torch.Tensor) -> torch.Tensor:
+            hidden = act(linear_batch_invariant(x, block.expand.weight))
+            return linear_batch_invariant(hidden, block.reduce.weight)
+
+        x = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16)
+        for rows in (1, 16, 17, 32, 33, 47, 48, 49, 64, 65, 128):
+            dense._swiglu_launched.clear()
+            _equal_bits(block(x[:rows]), reference(x[:rows]))
+            assert bool(dense._swiglu_launched) == (rows <= 64)
+        _equal_bits(block(x[::2]), reference(x[::2].contiguous()))
+        fake = dense._fake_packed(x[:48], block.expand.weight, [], 0, "swiglu")
+        assert fake.shape == (48, 256)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            out = block(x[:48])
+        for _ in range(2):
+            x.normal_()
+            graph.replay()
+            _equal_bits(out, reference(x[:48]))

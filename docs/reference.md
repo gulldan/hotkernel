@@ -167,6 +167,22 @@ or call `inspect_nsight(result_file="run.sqlite", view="timeline", device=0,
 start_us=100, end_us=600)`. The tool also accepts `kernel`, `order_by`, `offset`,
 `limit` and `baseline_file`. Use `report_results` with the original files for a local chart.
 
+**Match requests to the GPU clock.** Use a single serving pass with HotKernel NVTX
+markers in a Systems SQLite export. Omit time filters.
+
+```sh
+hotkernel --offline nsight run.sqlite --view requests --limit 20 --summary
+```
+
+In MCP, call `inspect_nsight(result_file="run.sqlite", view="requests", limit=20)`.
+Follow `next_offset` and join `requests[].trace_index` to the same pass's sample.
+`start_us`, `first_us` and `end_us` are timestamps relative to the selected GPU's
+first activity. Negative offsets are valid. `ttft_us` and `elapsed_us` measure time
+from submission. `request_stats` covers the full pass, including peak concurrency
+and both p95 durations. Concurrent requests can share kernels. Overlap alone
+cannot establish which request caused a launch. Older traces without these
+markers require a fresh capture for this view.
+
 **Estimate the impact of gaps.** In a Systems trace, `timeline.coverage` counts
 overlapping kernels once. `kernel_pct` measures elapsed time with a kernel running.
 `idle_pct` covers periods without recorded work. `exposed_copy_us` counts copies

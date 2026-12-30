@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -82,6 +82,37 @@ def test_nsight_invokes_only_the_isolated_worker(
     assert "--capture-range-end=stop" in args
     assert "--export=sqlite" in args
     assert args[-5:] == [sys.executable, *argv, "--under-nsys"]
+
+
+def test_request_marks_follow_overlapping_streams(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    first_done = asyncio.Event()
+    other_started = asyncio.Event()
+    nvtx = SimpleNamespace(mark=events.append, range=lambda _: nullcontext())
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(nvtx=nvtx)))
+
+    async def query(q: Record) -> Record:
+        timings = serving._Stream()
+        if q["id"] == "private-a":
+            await other_started.wait()
+            timings.mark(2)
+            timings.mark(3)
+            first_done.set()
+        else:
+            other_started.set()
+            await first_done.wait()
+            timings.mark(1)
+        return {"id": q["id"]}
+
+    items = [{"id": "private-a"}, {"id": "private-b"}]
+    with serving._profile_range() as emit:
+        run = asyncio.run(serving._timed_pass({"concurrency": 2}, items, query, emit))
+    assert [sample["trace_index"] for sample in run["samples"]] == [0, 1]
+    assert events == [
+        f"hotkernel:request:{key}"
+        for key in ("0:start", "1:start", "0:first", "0:end", "1:first", "1:end")
+    ]
+    assert serving._FIRST_TOKEN.get() is None
 
 
 def test_lookahead_counts_only_proposals_made_in_timed_passes() -> None:

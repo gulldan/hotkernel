@@ -115,6 +115,12 @@ def command(worker: Path, request: Path, output: Path) -> list[str]:
             if plan["settings"].get("speculative_config", {}).get("method") == "suffix":
                 lookahead = module.with_name("hotkernel_lookahead.py").resolve(strict=True)
                 plugin.extend(_mount(lookahead, "/opt/hotkernel/hotkernel_lookahead.py"))
+                if head := plan["settings"]["additional_config"].get("hotkernel_draft_head"):
+                    draft = Path(head).resolve(strict=True)
+                    if draft.suffix != ".safetensors" or str(draft) != head or not draft.is_file():
+                        msg = "Invalid draft head mount."
+                        raise ValueError(msg)
+                    plugin.extend(_mount(draft, head))
     args = [
         "run",
         "--rm",

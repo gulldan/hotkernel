@@ -34,7 +34,7 @@ from hotkernel.serving.plan import (
     Search,
     read_workload,
 )
-from hotkernel.serving.runner import Runner
+from hotkernel.serving.runner import Runner, _failure
 from hotkernel.serving.summary import describe_serving
 
 if TYPE_CHECKING:
@@ -1091,3 +1091,135 @@ def test_tiered_candidate_keeps_the_decoder_and_requires_restart(
     del probe["runtime"]["queue_policy"]
     with pytest.raises(ValueError, match="queue policy"):
         check_device(probe["settings"], probe["runtime"], _DEVICE)
+
+
+@pytest.mark.parametrize(("sm", "fallback"), [(80, False), (89, False), (121, False), (121, True)])
+def test_draft_compares_fusion_with_the_same_verified_predictor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sm: int, *, fallback: bool
+) -> None:
+    head = tmp_path / "weights.safetensors"
+    head.write_bytes(b"a locally pinned file")
+    search = replace(_SEARCH, experiment="draft", queue_policy="tiered", draft_head=str(head))
+    runner = Runner(tmp_path, _WORK, search, tmp_path)
+    device = _DEVICE | {"sm": sm}
+    digest = search.draft_settings()["hotkernel_draft_sha256"]
+
+    def capture(trial: Trial, index: int) -> Record:
+        assert index >= 0
+        row = _capture(trial, corrupt=False)
+        runtime = row["runtime"]
+        runtime.update(device=device, cache_enabled=False)
+        run = row["runs"][0]
+        run["samples"][0]["ids"] = [9, 10, 11, 7]
+        config = trial.settings.get("additional_config")
+        if config:
+            assert config["hotkernel_draft_sha256"] == digest
+            if fallback and index == 1:
+                assert trial.settings["worker_cls"] == NVFP4_WORKER
+                head.write_bytes(b"a replacement should not be silently repinned")
+                error = "NVFP4 requires SM 120 or 121, 128-aligned BF16 weights and FP4 operators."
+                failure = {"stdout": "", "stderr": error, "returncode": 1}
+                raise ValueError(_failure("vllm", failure, tmp_path / "01-vllm.log"))
+            expected = NVFP4_WORKER if sm == 121 and not fallback else DECODE_WORKER
+            assert trial.settings["worker_cls"] == expected
+            runtime.update(
+                queue_policy="tiered",
+                scheduling_policy="priority",
+                speculative_config=trial.settings["speculative_config"],
+            )
+            projections = runtime["projections"]
+            projections.update(draft_sha256=digest, lookahead_supported=1, lookahead_proposals=2)
+            runtime["draft_counts"] = {
+                "steps": 6,
+                "sampled_rows": 6,
+                "verified_slots": 8,
+                "accepted": 4,
+                "accepted_pairs": 2,
+            }
+            run["wall"] = 0.21
+            if config.get("hotkernel_fuse_swiglu"):
+                projections.update(fused_swiglu_layers=2, fused_swiglu_shapes=1)
+                run["wall"] = 0.17
+        check_device(trial.settings, runtime, device)
+        check_projection(trial.settings, runtime)
+        return row
+
+    monkeypatch.setattr(runner, "capture", capture)
+    data = describe_serving(runner.run())
+    validate_serving(data)
+    Draft202012Validator(output_schema(CATALOG["optimize_serving"])).validate(data)
+    if sm == 80:
+        assert len(data["trials"]) == 1
+        assert data["selected"] is None
+        return
+    _, *failures, pure, fused = data["trials"]
+    assert len(failures) == int(fallback)
+    if fallback:
+        (failed,) = failures
+        assert failed["status"] == "failed"
+        assert "01-vllm.log" in failed["reason"]
+        assert failed["settings"] | {"worker_cls": DECODE_WORKER} == pure["settings"]
+        assert all("FP8 ranking" in row["name"] for row in (pure, fused))
+    _check_fused_draft(data, pure, fused, digest)
+
+
+def _check_fused_draft(data: Record, pure: Record, fused: Record, digest: str) -> None:
+    assert data["selected"] == fused["name"]
+    assert "Fused SwiGLU" in data["summary"]
+    assert digest[:12] in data["summary"]
+    assert (
+        pure["settings"]["additional_config"] | {"hotkernel_fuse_swiglu": True}
+        == fused["settings"]["additional_config"]
+    )
+    assert data["architecture"]["trials"][-1]["packing"] == fused["verification"]["packing"]
+    for change in (
+        {"draft_sha256": "1" * 64},
+        {"fused_swiglu_layers": 0},
+        {"fused_swiglu_shapes": True},
+    ):
+        with pytest.raises(ValueError, match="evidence"):
+            check_projection(
+                fused["settings"], {"projections": fused["runtime"]["projections"] | change}
+            )
+    fused["verification"]["packing"]["fused_swiglu_layers"] = 1
+    with pytest.raises(ValueError, match=r"inconsistent|changed"):
+        validate_serving(data)
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        ("No eligible SwiGLU block passed the fused BF16 projection checks.", "SwiGLU"),
+        ("CUDA out of memory", "Insufficient memory"),
+        ("NVFP4 requires additional debugging", "vllm exited"),
+    ],
+)
+def test_draft_does_not_retry_unrelated_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: str, reason: str
+) -> None:
+    runner = Runner(tmp_path, _WORK, replace(_SEARCH, experiment="draft"), tmp_path)
+
+    def capture(trial: Trial, index: int) -> Record:
+        if not index:
+            return _capture(trial, corrupt=False)
+        assert trial.settings["worker_cls"] == NVFP4_WORKER
+        failure = {"stdout": "", "stderr": error, "returncode": 1}
+        raise ValueError(_failure("vllm", failure, tmp_path / f"{index:02d}-vllm.log"))
+
+    monkeypatch.setattr(runner, "capture", capture)
+    data = runner.run()
+    _, pure, fused = data["trials"]
+    assert all(row["status"] == "failed" and reason in row["reason"] for row in (pure, fused))
+    assert data["selected"] is None
+
+
+def test_draft_files_are_explicit_and_local(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="draft_head"):
+        replace(_SEARCH, draft_head=str(tmp_path))
+    with pytest.raises(ValueError, match="safetensors"):
+        replace(_SEARCH, experiment="draft", draft_head=str(tmp_path))
+    path = tmp_path / "empty.safetensors"
+    path.touch()
+    with pytest.raises(ValueError, match="nonempty"):
+        replace(_SEARCH, experiment="draft", draft_head=str(path))
+    assert replace(_SEARCH, experiment="draft").draft_settings() == {}

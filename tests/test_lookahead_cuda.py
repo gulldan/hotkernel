@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -98,6 +101,7 @@ def _batch(slots: int = 2) -> tuple[SimpleNamespace, torch.Tensor]:
     logits.scatter_(1, torch.tensor(best, device="cuda")[:, None], 10.0)
     batch = SimpleNamespace(
         num_reqs=2,
+        num_tokens=len(tokens),
         num_draft_tokens=2 * slots,
         input_ids=torch.tensor(tokens, device="cuda", dtype=torch.int32),
         positions=positions + 2,
@@ -115,14 +119,19 @@ def _batch(slots: int = 2) -> tuple[SimpleNamespace, torch.Tensor]:
 
 
 def _propose(
-    suffix: lookahead.Lookahead, batch: SimpleNamespace, verified: SimpleNamespace, **kwargs: object
+    suffix: lookahead.Lookahead,
+    batch: SimpleNamespace,
+    verified: SimpleNamespace,
+    *,
+    hidden: torch.Tensor | None = None,
+    **kwargs: object,
 ) -> torch.Tensor:
     last = suffix.req_states.all_token_ids.gpu[:, -1].long()
     return suffix.propose(
         batch,
         None,
         None,
-        last,
+        last if hidden is None else hidden,
         None,
         verified.num_sampled,
         verified.num_rejected,
@@ -144,6 +153,7 @@ def test_lookahead_keeps_native_verification_and_consumes_each_batch_once(
     assert lookahead.supported(runner)
     suffix = lookahead.install(runner)
     assert runner.speculator is suffix
+    assert suffix.draft_sha256 is None
     assert runner.rejection_sampler.enable_adaptive_verification is False
     assert not lookahead.supported(runner)
     verified = runner.rejection_sampler(logits, batch)
@@ -299,3 +309,221 @@ def test_lookahead_rejects_unsupported_runners_before_installation(
                 lookahead.install(runner)
             assert original == (runner.rejection_sampler, runner.speculator)
     assert lookahead.supported(runner)
+
+
+def _calibrated(
+    monkeypatch: pytest.MonkeyPatch,
+    root: Path,
+) -> tuple[SimpleNamespace, torch.nn.Module, dict[str, torch.Tensor]]:
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 proposal weights require CUDA compute capability 8.9+")
+    runner = _runner(monkeypatch)
+    model = torch.nn.ModuleList([torch.nn.Identity() for _ in range(3)])
+    runner.get_model = lambda: model
+    runner.max_num_tokens = 16
+    config = runner.vllm_config.model_config
+    config.hf_text_config = SimpleNamespace(num_hidden_layers=3, hidden_size=64)
+    config.get_vocab_size = lambda: runner.vocab_size
+    identity = torch.eye(64, dtype=torch.bfloat16)
+    weights = {
+        "embedding": torch.zeros((128, 64), dtype=torch.bfloat16),
+        "merge": torch.cat((torch.zeros_like(identity), identity), dim=1),
+        "update": identity.clone(),
+        "out": identity[:32].clone(),
+        "middle": identity.clone(),
+        "vocab": torch.arange(32),
+    }
+    # The first token depends only on the tapped features. The second depends
+    # only on the first proposal via the folded token embedding.
+    weights["embedding"][4, 9] = 1
+    weights["embedding"][5, 12] = 1
+    runner.vllm_config.additional_config = {
+        "hotkernel_lookahead": True,
+        "hotkernel_draft_head": str(root / "draft.safetensors"),
+    }
+    _save_head(runner, weights)
+    return runner, model, weights
+
+
+def _save_head(runner: SimpleNamespace, weights: dict[str, torch.Tensor]) -> None:
+    params = runner.vllm_config.additional_config
+    path = Path(params["hotkernel_draft_head"])
+    import_module("safetensors.torch").save_file(weights, path, metadata={"depth": "3", "tap": "2"})
+    params["hotkernel_draft_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_calibrated_draft_uses_the_committed_row_and_native_verifier(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    runner, model, _ = _calibrated(monkeypatch, tmp_path)
+    verifier = runner.rejection_sampler
+    suffix = lookahead.install(runner)
+    assert suffix.head is not None
+    assert suffix.draft_sha256 == runner.vllm_config.additional_config["hotkernel_draft_sha256"]
+    assert runner.rejection_sampler is verifier
+    batch, logits = _batch()
+    verified = runner.rejection_sampler(logits, batch)
+    states = torch.zeros((8, 64), device=runner.device, dtype=torch.bfloat16)
+    batch.logits_indices += 2
+    batch.num_tokens += 2
+    states[2, 4] = 1
+    states[6, 5] = 1
+    model[1](states)
+    labels = torch.zeros_like(states)
+    assert _propose(suffix, batch, verified, hidden=labels).tolist() == [[4, 9], [5, 12]]
+    assert suffix.counters() == [4, 1, 2, 4, 1, 0, 0]
+    model[1](states)
+    assert _propose(suffix, batch, verified, hidden=labels, num_speculative_tokens=1).tolist() == [
+        [4, 10],
+        [5, 14],
+    ]
+    assert suffix.counters() == [6, 2, 4, 8, 2, 0, 0]
+    # A repeated pair takes precedence over the auxiliary head. Non-greedy
+    # requests must always retain the ordinary suffix output.
+    runner.req_states.all_token_ids.gpu[2, :2] = runner.req_states.all_token_ids.gpu[2, 2:]
+    runner.sampler.sampling_states.temperature.gpu[0] = 0.5
+    model[1](states)
+    assert _propose(suffix, batch, verified, hidden=labels).tolist() == [[3, 10], [14, 14]]
+    assert suffix.counters() == [6, 3, 6, 12, 3, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "invalid", ["digest", "shape", "ids", "duplicate", "dtype", "tap", "shared", "missing", "nan"]
+)
+def test_calibrated_draft_rejects_incompatible_heads_before_attaching_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    invalid: str,
+) -> None:
+    runner, model, weights = _calibrated(monkeypatch, tmp_path)
+    original = runner.rejection_sampler, runner.speculator
+    if invalid == "shape":
+        weights["out"] = weights["out"][:, :-1].contiguous()
+    elif invalid == "ids":
+        weights["vocab"][0] = 128
+    elif invalid == "duplicate":
+        weights["vocab"][0] = 1
+    elif invalid == "nan":
+        weights["embedding"][0, 1] = float("nan")
+    elif invalid == "dtype":
+        weights["merge"] = weights["merge"].float()
+    elif invalid == "tap":
+        runner.vllm_config.model_config.hf_text_config.num_hidden_layers = 4
+    elif invalid == "shared":
+        model[2] = model[1]
+    elif invalid == "missing":
+        del weights["middle"]
+    _save_head(runner, weights)
+    if invalid == "digest":
+        runner.vllm_config.additional_config["hotkernel_draft_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match=r"draft|calibrated"):
+        lookahead.install(runner)
+    assert original == (runner.rejection_sampler, runner.speculator)
+    assert not model[1]._forward_hooks
+
+
+def test_calibrated_draft_state_includes_only_aligned_residuals() -> None:
+    buffer = torch.zeros((8, 64), dtype=torch.bfloat16, device="cuda")
+    sample = torch.ones_like(buffer[:2])
+    rows = torch.zeros(1, dtype=torch.int32, device="cuda")
+    lookahead._capture_state(buffer, (sample, sample), rows)
+    assert rows.item() == len(sample)
+    assert torch.equal(buffer[:2], sample + sample)
+    assert not bool(buffer[2:].any())
+    for invalid in ((sample, None), (sample, sample[0]), sample.float(), sample.t()):
+        with pytest.raises(ValueError, match="residual"):
+            lookahead._capture_state(buffer, invalid, rows)
+
+
+def test_calibrated_draft_reuses_the_tap_buffer_on_cuda_graph_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    runner, model, _ = _calibrated(monkeypatch, tmp_path)
+    suffix = lookahead.install(runner)
+    batch, logits = _batch()
+    verified = runner.rejection_sampler(logits, batch)
+    features = torch.zeros((12, 64), device=runner.device, dtype=torch.bfloat16)
+    features[:, 4] = 1
+    hidden = torch.zeros_like(features)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        model[1](features)
+        _propose(suffix, batch, verified, hidden=hidden)
+    torch.cuda.current_stream().wait_stream(stream)
+    graphs = {}
+    for length in (6, 12):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            model[1](features[:length])
+        graphs[length] = graph
+    for length, column, expected in [(12, 5, [5, 12]), (6, 4, [4, 9]), (12, 4, [4, 9])]:
+        features.zero_()
+        features[:, column] = 1
+        graphs[length].replay()
+        assert _propose(suffix, batch, verified, hidden=hidden[:length]).tolist() == [
+            expected,
+            expected,
+        ]
+        assert suffix.head.tap_rows.item() == 0
+    assert suffix.counters() == [16, 4, 8, 16, 4, 0, 0]
+
+
+def test_draft_rejects_missing_or_short_taps_and_padded_indices(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runner, model, _ = _calibrated(monkeypatch, tmp_path)
+    suffix = lookahead.install(runner)
+    batch, logits = _batch()
+    verified = runner.rejection_sampler(logits, batch)
+    features = torch.zeros((12, 64), device=runner.device, dtype=torch.bfloat16)
+    features[:, 4] = 1
+    hidden = torch.zeros_like(features)
+    native = [[10, 10], [14, 14]]
+
+    def check(expected: list[list[int]]) -> None:
+        assert _propose(suffix, batch, verified, hidden=hidden).tolist() == expected
+
+    model[1](features)
+    check([[4, 9], [4, 9]])
+    # No second forward. A replay must not pick up either request's old features.
+    check(native)
+    assert suffix.counters()[-1] == 2
+    model[1](features[:4])
+    check(native)
+    assert suffix.counters()[-1] == 4
+    model[1](features[:6])
+    check([[4, 9], [4, 9]])
+    model[1](features)
+    batch.logits_indices[4] = batch.num_tokens
+    check([[4, 9], native[1]])
+    assert suffix.counters()[-1] == 5
+
+
+@pytest.mark.parametrize("case", ["reset", "profile", "dummy", "zero_budget", "invalid"])
+def test_draft_discards_a_tap_after_skipped_or_invalid_steps(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+) -> None:
+    runner, model, _ = _calibrated(monkeypatch, tmp_path)
+    suffix = lookahead.install(runner)
+    batch, logits = _batch()
+    verified = runner.rejection_sampler(logits, batch)
+    features = torch.ones((8, 64), device=runner.device, dtype=torch.bfloat16)
+    model[1](features)
+    if case == "reset":
+        suffix.reset_state()
+    else:
+        kwargs = {"dummy_run": case == "dummy", "is_profile": case == "profile"}
+        _propose(
+            suffix,
+            batch,
+            verified,
+            hidden=features[:1] if case == "invalid" else features,
+            num_speculative_tokens=0 if case == "zero_budget" else 2,
+            **kwargs,
+        )
+    assert suffix.head.tap_rows.item() == 0
+    assert _propose(suffix, batch, verified, hidden=features).tolist() == [[10, 10], [14, 14]]
+    assert suffix.proposals() == 0

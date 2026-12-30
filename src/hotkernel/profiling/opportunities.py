@@ -114,7 +114,11 @@ def _kernel_change(top: Result) -> str:
             "Group calls by matrix shape. Compare tile sizes at the same precision "
             "and check for a separate bias or activation pass."
         )
-    if "attn" in top["name"].lower() or "attention" in top["name"].lower():
+    if (
+        category == "attention"
+        or "attn" in top["name"].lower()
+        or "attention" in top["name"].lower()
+    ):
         return (
             "Compare attention backends at the same head size, cache layout and sequence lengths."
         )

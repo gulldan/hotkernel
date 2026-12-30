@@ -263,16 +263,19 @@ def _serving_command(
         default="tune",
         help=(
             "Use adaptive for GPU trials, decode for priority and drafts, full_vocab to keep "
-            "all output scores in BF16 or nvfp4 to compare token ranking "
+            "all output scores in BF16, draft for verified lookahead or nvfp4 to compare ranking "
             "with --engines vllm --replay invariant. Use "
             "nsight for profile-guided trials or scheduler for prefill budgets."
         ),
     )
     parser.add_argument(
+        "--draft-head", help="Local .safetensors predictor for the draft experiment."
+    )
+    parser.add_argument(
         "--queue-policy",
         choices=QUEUE_POLICIES,
         default="default",
-        help="With decode or full_vocab, test tiered priority on the leading configuration.",
+        help="Retest the best decoder or set the same queue for both draft trials.",
     )
     parser.add_argument("--seed", type=int, default=42, help="Engine and Python hash seed.")
     parser.add_argument(

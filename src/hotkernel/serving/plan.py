@@ -17,7 +17,7 @@ from hotkernel.serving.prefix import overlaps
 ENGINES = ("vllm", "sglang")
 DECODE_EXPERIMENTS = ("decode", "full_vocab")
 QUEUE_POLICIES = ("default", "tiered")
-GPU_EXPERIMENTS = ("adaptive", *DECODE_EXPERIMENTS, "nvfp4")
+GPU_EXPERIMENTS = ("adaptive", *DECODE_EXPERIMENTS, "nvfp4", "draft")
 EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler", "nsight", *GPU_EXPERIMENTS)
 SGLANG_BACKENDS = (
     "auto",
@@ -227,6 +227,7 @@ class Search:
     sglang_memory_fraction: float | None = None
     require_faster_ttft: bool = False
     queue_policy: str = "default"
+    draft_head: str | None = None
 
     def __post_init__(self) -> None:
         """Validate the common limits before starting any process."""
@@ -254,6 +255,7 @@ class Search:
             msg = "Use auto or a supported SGLang attention backend."
             raise ValueError(msg)
         self._validate_experiment()
+        self._validate_draft()
         if self.kv_cache_mib is not None and (
             type(self.kv_cache_mib) is not int or self.kv_cache_mib <= 0
         ):
@@ -274,8 +276,8 @@ class Search:
         if self.queue_policy not in QUEUE_POLICIES:
             msg = "Choose default or tiered for queue_policy."
             raise ValueError(msg)
-        if self.queue_policy == "tiered" and self.experiment not in DECODE_EXPERIMENTS:
-            msg = "Use queue_policy='tiered' with decode or full_vocab."
+        if self.queue_policy == "tiered" and self.experiment not in (*DECODE_EXPERIMENTS, "draft"):
+            msg = "Use queue_policy='tiered' with decode or full_vocab or draft."
             raise ValueError(msg)
         if self.experiment not in EXPERIMENTS:
             msg = f"Choose one of {', '.join(EXPERIMENTS)} for experiment."
@@ -295,6 +297,26 @@ class Search:
         ):
             msg = "The kernels experiment requires vLLM first and invariant replay."
             raise ValueError(msg)
+
+    def _validate_draft(self) -> None:
+        if self.draft_head is None:
+            return
+        if self.experiment != "draft":
+            msg = "Use draft_head only with experiment='draft'."
+            raise ValueError(msg)
+        path = Path(self.draft_head).expanduser().resolve(strict=True)
+        if path.suffix != ".safetensors" or not path.is_file() or path.stat().st_size == 0:
+            msg = "Expected a nonempty local .safetensors draft head."
+            raise ValueError(msg)
+
+    def draft_settings(self) -> dict[str, str]:
+        """Pin the same local checkpoint for both trials and the independent restart."""
+        if self.draft_head is None:
+            return {}
+        path = Path(self.draft_head).expanduser().resolve(strict=True)
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        return {"hotkernel_draft_head": str(path), "hotkernel_draft_sha256": digest}
 
     @property
     def sizes(self) -> list[int]:
