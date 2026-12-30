@@ -8,11 +8,22 @@ from typing import Any
 from hotkernel.device import arch
 from hotkernel.profiling.experiment import Experiment
 from hotkernel.profiling.patterns import kernel_category
-from hotkernel.profiling.reports import small_grid_candidate
+from hotkernel.profiling.reports import grid_shortfall, small_grid_candidate
 
 Row = dict[str, Any]
 Metrics = dict[str, float]
+SCHEDULER_COUNTERS = (
+    "eligible_warps_per_scheduler",
+    "active_warps_per_scheduler",
+    "issue_active_pct",
+    "grid_blocks",
+    "sm_count",
+    "waves_per_sm",
+    "shared_bytes_per_block",
+    "registers_per_thread",
+)
 _NEAR_PEAK = 80
+_LOW_ISSUE = 20
 _DOMINANT_STALL = 30
 _MAX_CONFLICTS = 10
 _MIN_LOAD_BYTES = 16
@@ -210,6 +221,61 @@ def _occupancy(name: str, limiter: str, m: Metrics) -> Experiment | None:
     )
 
 
+def scheduler_metrics(row: Row) -> Metrics:
+    """Keep only measured numeric scheduler and launch counters in compact results."""
+    metrics = row.get("metrics", {})
+    return {
+        k: v
+        for k in SCHEDULER_COUNTERS
+        if isinstance((v := metrics.get(k)), int | float)
+        and not isinstance(v, bool)
+        and 0 <= v < math.inf
+    }
+
+
+def _scheduler(name: str, row: Row, m: Metrics) -> Experiment | None:
+    """Suggest controlled tests when schedulers rarely have a warp ready to issue."""
+    eligible = m.get("eligible_warps_per_scheduler", 1)
+    issue = m.get("issue_active_pct", _FULL)
+    if eligible >= 1 or issue >= _LOW_ISSUE or eligible > m.get("active_warps_per_scheduler", 1):
+        return None
+    stalls = row.get("top_stalls")
+    if not stalls or not _DOMINANT_STALL <= stalls[0]["share_pct"] <= _FULL:
+        return None
+    reason = stalls[0]["reason"]
+    if reason == "long_scoreboard":
+        evidence = f"{name} waits on L1TEX dependencies, including global or local loads."
+        title = "Overlap loads with computation"
+        change = (
+            "Trace the load dependency. In tiled loops, test asynchronous prefetch and one "
+            "fewer pipeline stage separately."
+        )
+    elif reason == "barrier":
+        evidence = f"{name} · barriers account for {stalls[0]['share_pct']:g}% of recorded stalls."
+        title = "Narrow the synchronization scope"
+        change = (
+            "Check which warps exchange values. Test warp-local shuffles for warp-local data "
+            "and keep barriers across warps."
+        )
+        if gap := grid_shortfall(m):
+            evidence += f" At least {gap} SMs get no block of this grid."
+            change += " Separately test smaller independent output tiles at fixed reduction order."
+    else:
+        return None
+    return Experiment(
+        "stalls",
+        title,
+        evidence,
+        change,
+        "kernels",
+        "Compare stalls per issue and spills. Require identical outputs and time unprofiled steps.",
+        measurements={
+            **scheduler_metrics(row),
+            "top_stall": stalls[0],
+        },
+    )
+
+
 def _stall(name: str, row: Row) -> Experiment | None:
     stalls = row.get("top_stalls")
     if not stalls:
@@ -312,8 +378,28 @@ def compute_advice(row: Row) -> Experiment:
         return throughput
     limiter = row.get("occupancy_limiter")
     return (
-        _occupancy(name, limiter if isinstance(limiter, str) else "", metrics)
+        _scheduler(name, row, metrics)
+        or _occupancy(name, limiter if isinstance(limiter, str) else "", metrics)
         or _stall(name, row)
         or plan
         or _followup(name, metrics)
     )
+
+
+def compute_experiments(rows: list[Row]) -> list[Experiment]:
+    """Include a distinct scheduler test for another launch of the same kernel and target."""
+    first = rows[0]
+    lead = compute_advice(first)
+    if lead.kind != "stalls" or lead.measurements is None:
+        return [lead]
+    for row in rows[1:]:
+        if any(row.get(k) != first.get(k) for k in ("name", "device", "cc", "process_id")):
+            continue
+        candidate = compute_advice(row)
+        if (
+            candidate.kind == "stalls"
+            and candidate.measurements is not None
+            and candidate.title != lead.title
+        ):
+            return [lead, candidate]
+    return [lead]

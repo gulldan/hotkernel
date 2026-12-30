@@ -167,6 +167,21 @@ or call `inspect_nsight(result_file="run.sqlite", view="timeline", device=0,
 start_us=100, end_us=600)`. The tool also accepts `kernel`, `order_by`, `offset`,
 `limit` and `baseline_file`. Use `report_results` with the original files for a local chart.
 
+**Estimate the impact of gaps.** In a Systems trace, `timeline.coverage` counts
+overlapping kernels once. `kernel_pct` measures elapsed time with a kernel running.
+`idle_pct` covers periods without recorded work. `exposed_copy_us` counts copies
+outside kernels, including any overlap with memory fills. `ideal_speedup_x` shows
+optimistic limits for that window with all other timings fixed. A trace can miss
+work. These figures cannot tell you how busy the compute units were.
+
+**Check a specific launch.** Use `inspect_nsight` on a Compute CSV with
+`SchedulerStats`, `WarpStateStats`, `LaunchStats` and `Occupancy`. Match the launch
+ID and grid to the shape of interest. Compare active warps with those ready
+to issue instructions. A long scoreboard stall means a pending data dependency.
+Check its source before changing prefetch depth. For barriers, inspect the work
+before synchronization. Compare stalls per issue as well as shares of recorded
+stalls. Verify outputs and measure latency with profiling off.
+
 **Check launch sizes.** In `view="kernels"`, Systems exports with unambiguous GPU
 metadata expose `geometry` per symbol. `hottest` groups the grid and block dimensions
 with the most summed time. `small_grid_ns` counts the time in launches with fewer
@@ -179,6 +194,23 @@ above 4,096 distinct symbol and layout combinations.
 For costly small grids, first try [smaller independent output tiles](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html).
 Measure the extra memory traffic and check identical outputs. Splitting the reduction
 dimension can change rounding. Grid size alone cannot establish occupancy or speedup.
+
+**Compare an external kernel.** Look up the exact operation on the
+[Hugging Face Kernels Hub](https://huggingface.co/kernels),
+[FlashInfer](https://docs.flashinfer.ai/) or
+[Helion](https://github.com/pytorch/helion/tree/main/pretuned_kernels).
+In the target environment, the optional Hugging Face `kernels` CLI can
+[check build variants](https://huggingface.co/docs/kernels/cli-variants)
+without importing the kernel.
+
+```sh
+kernels variants kernels-community/activation --only-compatible --json
+```
+
+Pin the revision before testing. Check the GPU instruction set, tensor layout,
+rounding and cache updates. A fused activation alone cannot replace a matrix
+multiply that decodes packed weights. Compare outputs and updated state on
+partial batches, then rerun the whole workload across engine restarts.
 
 **To collect a fresh trace**, run the MCP tool
 `profile(cmd=["python", "examples/profile_swiglu.py"], tool="nsys", capture_range=True)`

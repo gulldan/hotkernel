@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
-from hotkernel.profiling.compute_advice import compute_advice
+from hotkernel.profiling.compute_advice import compute_experiments
 from hotkernel.profiling.experiment import Experiment
 from hotkernel.profiling.patterns import kernel_category
 from hotkernel.profiling.pipeline import pipeline_experiments
@@ -328,8 +328,12 @@ def analyze(data: Result) -> Analysis:
     if t := data.get("timeline"):
         return _systems(data, t)
     first = data["kernels"][0]
-    choice = compute_advice(first) if data["tool"] == "ncu" else kernel_experiment(first, {})
-    return Analysis(first, "kernel", [choice], [])
+    choices = (
+        compute_experiments(data["kernels"])
+        if data["tool"] == "ncu"
+        else [kernel_experiment(first, {})]
+    )
+    return Analysis(first, "kernel", choices, [])
 
 
 def analysis_page(data: Result, view: str, offset: int, limit: int, reduction_pct: float) -> Result:

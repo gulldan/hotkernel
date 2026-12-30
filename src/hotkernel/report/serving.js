@@ -28,6 +28,8 @@ function showServing(run, runIndex) {
   function trialLabel(trial) {
     const path = paths.get(trial.name);
     if (trial === baseline && path && run.replay === "invariant") return "Invariant vLLM";
+    if (trial.settings.additional_config?.hotkernel_queue_policy === "tiered")
+      return "Tiered queue";
     const precision = shortlistPrecision(trial, path);
     if (trial.settings.additional_config?.hotkernel_pack_bf16) {
       if (trial.settings.additional_config.hotkernel_lookahead)
@@ -751,7 +753,9 @@ function showServing(run, runIndex) {
         }
         choice("Step budget", count(path.prefill_budget) + "\u00a0tokens");
         if (run.experiment === "full_vocab") choice("Output head", "Full BF16 vocabulary");
-        if (trial.settings.scheduling_policy === "priority") choice("Queue", "Short prompts first");
+        if (path.queue_policy === "tiered") choice("Queue", "Tiered by prompt cost and arrival");
+        else if (trial.settings.scheduling_policy === "priority")
+          choice("Queue", "Short prompts first");
         if (path.projection === "decode_only")
           choice("Native projections", path.draft ? "Above 64 rows" : "Above 16 rows");
         if (path.packing) {
@@ -770,6 +774,24 @@ function showServing(run, runIndex) {
           );
           if (path.draft?.lookahead_proposals)
             choice("Lookahead", count(path.draft.lookahead_proposals) + " proposals");
+          const acceptance = path.draft?.acceptance;
+          if (acceptance) {
+            const restart = path.draft.restart_acceptance;
+            const avg = (sample) => fmt(sample.accepted_per_step, 3);
+            choice(
+              "Accepted per step",
+              restart ? avg(acceptance) + " · " + avg(restart) + " after restart" : avg(acceptance),
+            );
+            choice(
+              "Accepted by target",
+              count(acceptance.accepted) +
+                " of " +
+                count(acceptance.verified_slots) +
+                " draft slots in " +
+                count(acceptance.steps) +
+                " batch steps · all sources, before output limits",
+            );
+          }
         }
         if (path.qk_rope_fusion !== null)
           choice("QK + RoPE switch", path.qk_rope_fusion ? "On" : "Off");

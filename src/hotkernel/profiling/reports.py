@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "TIMED_RANGE",
+    "grid_shortfall",
     "hot_instructions",
     "memory_share",
     "ncu_details_kernels",
@@ -166,6 +167,8 @@ _NCU_METRICS = {
     "Duration": "duration",
     "Achieved Occupancy": "achieved_occupancy_pct",
     "Theoretical Occupancy": "theoretical_occupancy_pct",
+    "Eligible Warps Per Scheduler": "eligible_warps_per_scheduler",
+    "Active Warps Per Scheduler": "active_warps_per_scheduler",
     "DRAM Throughput": "dram_throughput_pct",
     "Memory Throughput": "memory_throughput_pct",
     "Compute (SM) Throughput": "sm_throughput_pct",
@@ -224,6 +227,26 @@ _FREQUENCY_TO_MHZ = {
 }
 
 
+_WARP_METRICS = {
+    "smsp__warps_eligible.avg.per_cycle_active": "eligible_warps_per_scheduler",
+    "smsp__warps_active.avg.per_cycle_active": "active_warps_per_scheduler",
+}
+
+
+def _ncu_scale(name: str, u: str) -> float | None:
+    if name in ("gpu__time_duration.sum", "Duration"):
+        return _DURATION_TO_US.get(u or ("us" if name == "Duration" else "ns"))
+    if name.startswith("dram__bytes") and name.endswith(".sum"):
+        return _BYTE_UNITS.get(u or "byte")
+    if name == "launch__shared_mem_per_block_allocated":
+        return _BYTE_UNITS.get(u.removesuffix("/block") or "byte")
+    if name == "smsp__cycles_elapsed.avg.per_second":
+        return _FREQUENCY_TO_MHZ.get(u or "hz")
+    if u and name.startswith("l1tex__") and name.endswith(".sum"):
+        return {"k": 1e3, "m": 1e6, "g": 1e9}.get(u[0], 1.0)
+    return 1.0
+
+
 def _ncu_value(name: str, cell: str | None, unit: str | None) -> float | None:
     """Convert both CSV layouts to µs, bytes and MHz before computing derived metrics."""
     value = parsing.num(cell)
@@ -235,16 +258,11 @@ def _ncu_value(name: str, cell: str | None, unit: str | None) -> float | None:
         return value if u in units and value > 0 and value % 1 == 0 else None
     if ".pct" in name and u not in ("", "%", "percent"):
         return None
-    if name in ("gpu__time_duration.sum", "Duration"):
-        scale = _DURATION_TO_US.get(u or ("us" if name == "Duration" else "ns"))
-    elif name.startswith("dram__bytes") and name.endswith(".sum"):
-        scale = _BYTE_UNITS.get(u or "byte")
-    elif name == "smsp__cycles_elapsed.avg.per_second":
-        scale = _FREQUENCY_TO_MHZ.get(u or "hz")
-    elif u and name.startswith("l1tex__") and name.endswith(".sum"):
-        scale = {"k": 1e3, "m": 1e6, "g": 1e9}.get(u[0], 1.0)
-    else:
-        return value
+    if name in _WARP_METRICS or _NCU_METRICS.get(name) in _WARP_METRICS.values():
+        return value if value >= 0 and u in ("", "warp", "warps", "warp/scheduler") else None
+    if name in ("Waves Per SM", "launch__waves_per_multiprocessor"):
+        return value if value >= 0 and u in ("", "wave", "waves") else None
+    scale = _ncu_scale(name, u)
     return value * scale if scale is not None and math.isfinite(value * scale) else None
 
 
@@ -417,6 +435,7 @@ def _details(
 # Exact metric names in `ncu --import <rep> --csv --page raw --print-units base` (Nsight Compute
 # 2025.3.1: a header row of metric names, a row of units, then one row per launch).
 _RAW_METRICS = {
+    **_WARP_METRICS,
     "sm__throughput.avg.pct_of_peak_sustained_elapsed": "sm_throughput_pct",
     "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed": "memory_throughput_pct",
     "dram__throughput.avg.pct_of_peak_sustained_elapsed": "dram_throughput_pct",
@@ -427,6 +446,7 @@ _RAW_METRICS = {
     "sm__warps_active.avg.pct_of_peak_sustained_active": "achieved_occupancy_pct",
     "sm__maximum_warps_per_active_cycle_pct": "theoretical_occupancy_pct",
     "launch__registers_per_thread": "registers_per_thread",
+    "launch__shared_mem_per_block_allocated": "shared_bytes_per_block",
     "launch__block_size": "threads_per_block",
     "launch__grid_size": "grid_blocks",
     "launch__sm_count": "sm_count",
@@ -476,10 +496,17 @@ def _first(v: dict[str, float], *names: str) -> float | None:
     return next((v[name] for name in names if name in v), None)
 
 
+def grid_shortfall(m: dict[str, Any]) -> int:
+    """Count SMs that cannot get a block of this grid, irrespective of other work."""
+    blocks, sms = m.get("grid_blocks", 0), m.get("sm_count", 0)
+    if 0 < blocks < sms and blocks % 1 == sms % 1 == 0 and m.get("waves_per_sm", 0) < 1:
+        return int(sms - blocks)
+    return 0
+
+
 def small_grid_candidate(m: dict[str, Any]) -> bool:
     """Consider more blocks only for a short grid without a measured peak bottleneck."""
-    blocks, sms = m.get("grid_blocks", 0), m.get("sm_count", 0)
-    if not (0 < blocks < sms and blocks % 1 == sms % 1 == 0 and m.get("waves_per_sm", 0) < 1):
+    if not grid_shortfall(m):
         return False
     activity = max(m.get("sm_throughput_pct", 0), m.get("memory_throughput_pct", 0))
     if activity < _LATENCY_PCT and _dram_blind(m):
@@ -522,10 +549,12 @@ def _issue_checks(
         and tensor < _LATENCY_PCT
     ):
         checks.append(f"2: issue active {issue:.0f}% < {_STARVED_ISSUE_PCT}%: severe starvation")
+    if (eligible := m.get("eligible_warps_per_scheduler")) is not None:
+        checks.append(f"2: {eligible:g} eligible warps per scheduler per active cycle")
     if stalls and stalls[0]["share_pct"] > _DOMINANT_STALL_PCT:
         checks.append(
             f"3: {stalls[0]['reason']} is {stalls[0]['share_pct']:.0f}% of stall cycles "
-            f"(> ~{_DOMINANT_STALL_PCT}%): the stall to remove first"
+            f"among recorded reasons (> ~{_DOMINANT_STALL_PCT}%): inspect its source"
         )
     theoretical = m.get("theoretical_occupancy_pct")
     if limiter is not None and theoretical is not None and theoretical < _FULL_PCT:
@@ -629,7 +658,7 @@ def _triage(m: dict[str, Any], stalls: list[dict[str, Any]], limiter: str | None
 def _top_stalls(v: dict[str, float]) -> list[dict[str, Any]]:
     """Return the three largest warp stall reasons, in warps stalled per issued instruction."""
     found = ((g[1], x) for name, x in v.items() if (g := _STALL.fullmatch(name)))
-    stalls = {reason: x for reason, x in found if reason not in NON_STALL_REASONS}
+    stalls = {reason: x for reason, x in found if reason not in NON_STALL_REASONS and x > 0}
     total = sum(stalls.values())
     return [
         {"reason": reason, "warps_per_issue": round(x, 2), "share_pct": round(100 * x / total, 1)}

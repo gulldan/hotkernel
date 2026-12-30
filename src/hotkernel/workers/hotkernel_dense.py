@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 from packaging.version import Version
+from triton.runtime.errors import OutOfResources
 from typing_extensions import override
 from vllm import _custom_ops, envs
 from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
@@ -90,7 +91,9 @@ def _eligible(weight: torch.Tensor) -> bool:
     )
 
 
-def _project(x: torch.Tensor, weight: torch.Tensor, *, prefill: bool = False) -> torch.Tensor:
+def _project(
+    x: torch.Tensor, weight: torch.Tensor, *, prefill: bool = False, verify_prompt: bool = False
+) -> torch.Tensor:
     if not _eligible(weight) or x.ndim != _MATRIX_DIMS or x.device != weight.device:
         msg = "Invalid input or weight for a dense CUDA projection."
         raise ValueError(msg)
@@ -102,14 +105,20 @@ def _project(x: torch.Tensor, weight: torch.Tensor, *, prefill: bool = False) ->
     if not m or not x.is_contiguous() or m * max(n, k) >= _INDEX_LIMIT:
         return linear_batch_invariant(x, weight)
     device = torch.cuda.get_device_properties(x.device)
-    choose = _prefill_tile if prefill else _tile
-    bm, bn, warps, stages = choose(m, n, device.multi_processor_count)
+    sms = device.multi_processor_count
+    if verify_prompt:
+        tile = _prompt_tile(m, n, sms)
+        if tile is None or device.shared_memory_per_block_optin < _MIN_SHARED:
+            return linear_batch_invariant(x, weight)
+    else:
+        tile = (_prefill_tile if prefill else _tile)(m, n, sms)
+    bm, bn, warps, stages = tile
     blocks = triton.cdiv(m, bm)
     if blocks > _MAX_GRID_Y:
         return linear_batch_invariant(x, weight)
     out = x.new_empty((m, n))
     # A power-of-two divisor gives a rectangular launch without a partial group.
-    group = min(_MAX_GROUP, blocks & -blocks) if prefill else 1
+    group = min(_MAX_GROUP, blocks & -blocks) if prefill or verify_prompt else 1
     _linear[(n // bn * group, blocks // group)](
         x, weight, out, m, n, k, bm, bn, _K, group, num_warps=warps, num_stages=stages
     )
@@ -163,12 +172,73 @@ def _worker_module(name: str) -> ModuleType:
     )
 
 
+def _prompt_tile(m: int, n: int, sms: int) -> tuple[int, int, int, int] | None:
+    """Use grouped prompt tiles only for short grids with little column parallelism."""
+    columns = n // 64
+    if m > _MAX_GROUP * _WIDE_TILE:
+        return None
+    if n % 64 or columns > sms or (columns * 2 > sms and (m % 64 or m > _WIDE_TILE)):
+        return None
+    blocks = triton.cdiv(m, 64) * columns
+    if blocks <= 2 * sms:
+        return 64, 64, 4, 4
+    if blocks <= 4 * sms:
+        return _WIDE_TILE, 64, 4, 3
+    return None
+
+
+def _prompt_probes(n: int, sms: int, limit: int) -> list[int]:
+    """Cover both alignment specializations of every selected row group."""
+    if n % 64 or n // 64 > sms:
+        return []
+    stop = min(limit, _MAX_GROUP * _WIDE_TILE)
+    probes: dict[tuple[int, int, bool, bool], int] = {}
+    for start in range(_VERIFY_ROWS, stop, 64):
+        for rows in (start + 1, start + _ROW_TILE, start + 64):
+            if rows > stop or (tile := _prompt_tile(rows, n, sms)) is None:
+                continue
+            bm = tile[0]
+            blocks = triton.cdiv(rows, bm)
+            group = min(_MAX_GROUP, blocks & -blocks)
+            probes.setdefault((bm, group, rows % _ROW_TILE == 0, rows % bm == 0), rows)
+    return sorted(probes.values())
+
+
+@torch.inference_mode()  # ty: ignore[dynamic-function-decorator-return] -- optional CUDA environment
+def _warm_prompts(model: torch.nn.Module, sms: int, limit: int) -> None:
+    checked: set[tuple[int, int]] = set()
+    for layer in model.modules():
+        method = getattr(layer, "quant_method", None)
+        if type(method) is not _Linear or not method.packed or method.mode != "verify":
+            continue
+        weight = layer.weight
+        n, k = weight.shape
+        if (n, k) in checked:
+            continue
+        checked.add((n, k))
+        sizes = _prompt_probes(n, sms, min(limit, (_INDEX_LIMIT - 1) // max(n, k)))
+        if not sizes:
+            continue
+        generator = torch.Generator(device=weight.device).manual_seed(42)
+        x = torch.randn(
+            (sizes[-1], k), device=weight.device, dtype=weight.dtype, generator=generator
+        )
+        for rows in sizes:
+            actual = _project(x[:rows], weight, verify_prompt=True)
+            expected = linear_batch_invariant(x[:rows], weight)
+            if not torch.equal(actual.view(torch.int16), expected.view(torch.int16)):
+                msg = f"Grouped prompt projection failed the BF16 check at {rows} rows."
+                raise RuntimeError(msg)
+
+
 def _packed(
     x: torch.Tensor, weight: torch.Tensor, buffers: list[torch.Tensor], base: int, mode: str
 ) -> torch.Tensor:
     rows = x.shape[0]
     limit = _VERIFY_ROWS if mode in ("verify", "verify_dense") else _ROW_TILE
     if not 0 < rows <= limit or rows * max(weight.shape) >= _INDEX_LIMIT:
+        if mode == "verify" and rows > limit:
+            return _project(x, weight, verify_prompt=True)
         if mode in ("decode", "verify"):
             return _decode(x, weight)
         return _project(x, weight, prefill=mode == "prefill")
@@ -252,7 +322,12 @@ def _try_packing(layer: torch.nn.Module, sms: int, *, verify_drafts: bool) -> in
     columns, _, _ = _packed_tile(weight.shape[0], sms)
     sizes = (1, _ROW_TILE - 1, _ROW_TILE)
     if verify_drafts:
-        sizes += (_ROW_TILE + 1, _PREFILL_ROWS, _PREFILL_ROWS + 1, _VERIFY_ROWS)
+        # Triton specializes aligned and partial batches separately for each tile height.
+        sizes += tuple(
+            rows
+            for end in range(2 * _ROW_TILE, _VERIFY_ROWS + 1, _ROW_TILE)
+            for rows in (end - _ROW_TILE + 1, end)
+        )
     if sizes[-1] * max(weight.shape) >= _INDEX_LIMIT:
         return 0
     module = _worker_module("hotkernel_packing")
@@ -267,7 +342,10 @@ def _try_packing(layer: torch.nn.Module, sms: int, *, verify_drafts: bool) -> in
     for rows in sizes:
         _, warps, stages = _packed_tile(weight.shape[0], sms, rows)
         expected = linear_batch_invariant(probe[:rows], weight)
-        actual = module.project(probe[:rows], *packed, warps=warps, stages=stages)
+        try:
+            actual = module.project(probe[:rows], *packed, warps=warps, stages=stages)
+        except OutOfResources:
+            return 0
         if not torch.equal(actual.view(torch.int16), expected.view(torch.int16)):
             return 0
     for name, tensor in zip(("hk_mantissas", "hk_codes", "hk_exceptions"), packed[:3], strict=True):
@@ -295,6 +373,7 @@ def _install_packed(
         if p.is_cuda
     )
     layers = used = 0
+    shared: Counter[str] = Counter()
     for layer in model.modules():
         if (
             type(getattr(layer, "quant_method", None)) is not _Linear
@@ -306,7 +385,12 @@ def _install_packed(
         if size := _try_packing(layer, sms, verify_drafts=verify_drafts):
             layers += 1
             used += size
-    return {"packed_layers": layers, "packed_bytes": used}
+            groups = layer.weight.numel() // _K
+            if size < groups * 100:
+                # Report equal units of 4,096 weights for both sharing axes.
+                key = {98: "packed_pair_tiles", 97: "packed_quad_tiles"}[size // groups]
+                shared[key] += groups // _K
+    return {"packed_layers": layers, "packed_bytes": used, **shared}
 
 
 class DenseWorker(Worker):
@@ -367,12 +451,12 @@ class DenseWorker(Worker):
         if enabled:
             self._lookahead = module.install(self.model_runner)
 
-    def lookahead_proposals(self) -> int:
-        """Read the cumulative proposal count outside a timed pass."""
+    def lookahead_counters(self) -> list[int]:
+        """Snapshot proposals and target decisions outside a timed pass."""
         if self._lookahead is None:
             msg = "Lookahead was not installed on this worker."
             raise RuntimeError(msg)
-        return int(self._lookahead.proposals())
+        return [int(n) for n in self._lookahead.counters()]
 
     def _prepare_packing(self, sms: int) -> None:
         free, total = torch.cuda.mem_get_info(self.device)
@@ -387,6 +471,10 @@ class DenseWorker(Worker):
         if not self._packing.get("packed_layers"):
             msg = "No eligible packed BF16 projections."
             raise RuntimeError(msg)
+        if self._decode_only and self._verify_drafts:
+            limit = self.vllm_config.scheduler_config.max_num_batched_tokens
+            _warm_prompts(self.model_runner.get_model(), sms, limit)
+            _launched.clear()
 
     def projection_stats(self) -> dict[str, int]:
         """Report weight layouts actually dispatched, including graph capture."""

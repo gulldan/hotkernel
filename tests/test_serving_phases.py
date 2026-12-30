@@ -199,6 +199,29 @@ def test_adaptive_report_without_a_winner(
         assert diagnosis["comparison"]["failed_checks"] == [expected]
 
 
+@pytest.mark.parametrize("slower", ["trial", "verification", "recheck"])
+def test_tiered_queue_cannot_hide_a_long_prompt_regression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slower: str
+) -> None:
+    result = _adaptive(tmp_path, monkeypatch, first_ms=(20, 20, 10, 10))
+    base, trial = result["trials"][:2]
+    trial["settings"]["additional_config"] = {"hotkernel_queue_policy": "tiered"}
+    for row in (base, base["recheck"], trial, trial["verification"]):
+        row["long_prompts"] = {"input_min": 80, "prompts": 2, "ttft_p95_by_pass_ms": [12, 18]}
+    verdict(trial, base, result["min_speedup"], require_faster_ttft=True)
+    assert trial["status"] == "confirmed"
+    if slower == "recheck":
+        base["recheck"]["long_prompts"]["ttft_p95_by_pass_ms"] = [10, 14]
+    else:
+        row = trial if slower == "trial" else trial["verification"]
+        row["long_prompts"]["ttft_p95_by_pass_ms"] = [19, 25]
+    verdict(trial, base, result["min_speedup"], require_faster_ttft=True)
+    assert trial["status"] == "rejected"
+    assert "Long-prompt" in trial["reason"]
+    verdict(trial, base, result["min_speedup"])
+    assert trial["status"] == "confirmed"
+
+
 @pytest.mark.parametrize("component", ["recheck", "verification"])
 def test_adaptive_requires_response_fingerprints_after_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, component: str

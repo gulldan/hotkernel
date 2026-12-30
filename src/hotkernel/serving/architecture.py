@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from hotkernel.serving.acceptance import acceptance
 from hotkernel.serving.measurement import best_confirmed, phase_metrics, valid_projections
 from hotkernel.serving.plan import (
     DECODE_WORKER,
@@ -32,7 +33,9 @@ _QUEUE_TIE_RATIO = 1.01
 _DECODE_SHARE = 0.5
 _PACKING = "hotkernel_pack_bf16"
 _LOOKAHEAD = "hotkernel_lookahead"
+_QUEUE_POLICY = "hotkernel_queue_policy"
 _PACKED_TILE_BYTES = 16 * 100  # At least 16 output columns, each with 64 BF16 weights.
+_SHARED_TILE_BYTES = {"packed_pair_tiles": 64 * 98, "packed_quad_tiles": 64 * 97}
 
 
 def _device(runtime: Record) -> Record:
@@ -58,19 +61,35 @@ def _priority(metrics: Record) -> str:
     return "decode" if 1 - metrics["first_share"] >= _DECODE_SHARE else "prefill"
 
 
+def _valid_packed_footprint(stats: Record) -> bool:
+    remaining = stats["packed_bytes"]
+    shared = 0
+    for key, tile_bytes in _SHARED_TILE_BYTES.items():
+        count = stats.get(key, 0)
+        if type(count) is not int or count < 0:
+            return False
+        shared += count
+        remaining -= count * tile_bytes
+    return bool(
+        remaining >= 0
+        and remaining % _PACKED_TILE_BYTES == 0
+        and shared + remaining // _PACKED_TILE_BYTES >= stats["packed_layers"]
+        and stats["packed_bytes"]
+        >= (stats["packed_layers"] + stats["packed_shapes"] - 1) * _PACKED_TILE_BYTES
+    )
+
+
 def _check_packing(settings: Record, stats: Record) -> None:
     enabled = settings.get("additional_config", {}).get(_PACKING, False)
     fields = ("packed_layers", "packed_shapes", "packed_bytes")
-    if enabled is False and not any(k in stats for k in fields):
+    if enabled is False and not any(k in stats for k in (*fields, *_SHARED_TILE_BYTES)):
         return
     if (
         enabled is not True
         or not all(type(stats.get(k)) is int for k in fields)
         or not 0 < stats["packed_shapes"] <= stats["launched_shapes"]
         or not stats["packed_shapes"] <= stats["packed_layers"] <= stats["eligible_layers"]
-        or stats["packed_bytes"] % _PACKED_TILE_BYTES
-        or stats["packed_bytes"]
-        < (stats["packed_layers"] + stats["packed_shapes"] - 1) * _PACKED_TILE_BYTES
+        or not _valid_packed_footprint(stats)
     ):
         msg = "Missing or inconsistent packed BF16 execution evidence."
         raise ValueError(msg)
@@ -381,7 +400,10 @@ def _packed_decoder(settings: Record, runtime: Record) -> bool:
 
 def _suffix_fits(settings: Record, tokens: int) -> bool:
     # Each active sequence verifies the current token plus all proposed tokens in one step.
-    rows = settings["max_num_seqs"] * (1 + tokens)
+    concurrency = settings.get("max_num_seqs")
+    if type(concurrency) is not int or concurrency < 1:
+        return False
+    rows = concurrency * (1 + tokens)
     return bool(rows <= min(_MAX_DRAFT_ROWS, settings["max_num_batched_tokens"]))
 
 
@@ -394,7 +416,7 @@ def refine_suffix(trials: list[Record], concurrency: int) -> list[Trial]:
     if (
         not _packed_decoder(settings, best["runtime"])
         or "speculative_config" in settings
-        or settings["max_num_seqs"] != concurrency
+        or settings.get("max_num_seqs") != concurrency
         or not any(_exact_suffix(row) for row in trials)
     ):
         return []
@@ -424,6 +446,18 @@ def refine_lookahead(trials: list[Record]) -> Trial | None:
     if any(t["settings"] == candidate for t in trials):
         return None
     return Trial("vllm", f"{best['name']} · lookahead", candidate)
+
+
+def tiered_queue(trials: list[Record]) -> Trial | None:
+    """Change only the queue on the leading decoder or a stable control."""
+    quality = trials[0]["quality"]
+    if quality["repeatable"] != quality["prompts"]:
+        return None
+    anchor = best_confirmed(trials) or trials[0]
+    settings = anchor["settings"]
+    extra = settings.get("additional_config", {}) | {_QUEUE_POLICY: "tiered"}
+    candidate = settings | {"scheduling_policy": "priority", "additional_config": extra}
+    return Trial("vllm", "Tiered queue", candidate)
 
 
 def _supports_lookahead(runtime: Record) -> bool:
@@ -472,6 +506,13 @@ def check_device(settings: Record, runtime: Record, expected: Record | None) -> 
         if settings.get(key) != runtime.get(key):
             msg = f"Engine changed the requested {key}."
             raise ValueError(msg)
+    policy = settings.get("additional_config", {}).get(_QUEUE_POLICY)
+    if policy != runtime.get("queue_policy") or (
+        policy is not None
+        and (policy != "tiered" or runtime.get("scheduling_policy") != "priority")
+    ):
+        msg = "Missing or inconsistent request queue policy."
+        raise ValueError(msg)
     _check_packed_draft(settings, runtime)
     if worker in PROJECTION_WORKERS and (
         not _dense(device)
@@ -488,6 +529,39 @@ def check_device(settings: Record, runtime: Record, expected: Record | None) -> 
         msg = "QK norm and RoPE fusion setting did not match the trial."
         raise ValueError(msg)
     return device
+
+
+def _check_repeat(row: Record, item: Record, packing: Record | None) -> None:
+    settings, runtime = row["settings"], row["runtime"]
+    if "draft_counts" in runtime:
+        item["draft"]["acceptance"] = acceptance(
+            settings,
+            runtime["draft_counts"],
+            metrics=row["metrics"],
+            proposals=runtime["projections"]["lookahead_proposals"],
+        )
+    repeat = row.get("verification")
+    if repeat is not None and "error" not in repeat and repeat.get("packing") != packing:
+        msg = "Packed BF16 coverage changed after restart."
+        raise ValueError(msg)
+    if repeat is not None and "error" not in repeat:
+        if repeat.get("queue_policy") != runtime.get("queue_policy"):
+            msg = "Request queue policy changed after restart."
+            raise ValueError(msg)
+        count = repeat.get("lookahead_proposals")
+        enabled = settings.get("additional_config", {}).get(_LOOKAHEAD)
+        if ("draft_counts" in runtime) != ("draft_counts" in repeat):
+            msg = "Draft verification evidence changed after restart."
+            raise ValueError(msg)
+        if "draft_counts" in repeat:
+            item["draft"]["restart_acceptance"] = acceptance(
+                settings, repeat["draft_counts"], metrics=repeat["metrics"], proposals=count
+            )
+        if (enabled and (type(count) is not int or count <= 0)) or (
+            not enabled and count is not None
+        ):
+            msg = "Lookahead execution changed after restart."
+            raise ValueError(msg)
 
 
 def _describe(row: Record, device: Record) -> Record:
@@ -515,6 +589,8 @@ def _describe(row: Record, device: Record) -> Record:
     runtime = row["runtime"]
     check_device(settings, runtime, device)
     check_projection(settings, runtime)
+    if policy := runtime.get("queue_policy"):
+        item["queue_policy"] = policy
     packing = packing_evidence(runtime)
     if packing is not None:
         item["packing"] = packing
@@ -526,18 +602,7 @@ def _describe(row: Record, device: Record) -> Record:
             }
             if count := runtime["projections"].get("lookahead_proposals"):
                 item["draft"]["lookahead_proposals"] = count
-    repeat = row.get("verification")
-    if repeat is not None and "error" not in repeat and repeat.get("packing") != packing:
-        msg = "Packed BF16 coverage changed after restart."
-        raise ValueError(msg)
-    if repeat is not None and "error" not in repeat:
-        count = repeat.get("lookahead_proposals")
-        enabled = settings.get("additional_config", {}).get(_LOOKAHEAD)
-        if (enabled and (type(count) is not int or count <= 0)) or (
-            not enabled and count is not None
-        ):
-            msg = "Lookahead execution changed after restart."
-            raise ValueError(msg)
+    _check_repeat(row, item, packing)
     item.update(qk_rope_fusion=runtime["qk_rope_fusion"], phases=phase_metrics(row["metrics"]))
     return item
 

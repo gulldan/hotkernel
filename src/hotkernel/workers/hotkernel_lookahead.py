@@ -23,40 +23,68 @@ if TYPE_CHECKING:
 
 _MATRIX_DIMS = 2
 _SLOTS = (1, 2)
+_COUNTERS = 7
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
-def _fill_suffix(picks, offsets, mapping, owners, sampled, rejected, valid, drafts, temperature, total, rows, capacity, budget, slots: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
-    b = tl.program_id(0).to(tl.int64)
-    req = tl.load(mapping + b).to(tl.int64)
-    if (req < 0) | (req >= capacity):
-        return
-    if (tl.load(temperature + req) != 0.0) | (tl.load(valid + b) != 0):
-        return
+def _count_verification(counters, width, taken):  # noqa: ANN001, ANN202
+    # One token comes from the target even on rejection. The verified prefix
+    # excludes it, and a pair contributes two accepted tokens but only one row.
+    tl.atomic_add(counters + 2, 1, sem="relaxed")
+    if width > 1:
+        tl.atomic_add(counters + 3, width - 1, sem="relaxed")
+    accepted = taken - 1
+    if accepted > 0:
+        tl.atomic_add(counters + 4, accepted, sem="relaxed")
+    if accepted > 1:
+        tl.atomic_add(counters + 5, 1, sem="relaxed")
 
-    # Each request owns [lo, hi). Skip every committed position, including recovery.
+
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
+def _fill_suffix(picks, offsets, mapping, owners, sampled, rejected, valid, drafts, temperature, counters, rows, capacity, budget, slots: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
+    b = tl.program_id(0).to(tl.int64)
+    if b == 0:
+        tl.atomic_add(counters + 1, 1, sem="relaxed")
+    req = tl.load(mapping + b).to(tl.int64)
     lo = tl.load(offsets + b).to(tl.int64)
     hi = tl.load(offsets + b + 1).to(tl.int64)
     take = tl.load(sampled + b).to(tl.int64)
     drop = tl.load(rejected + b).to(tl.int64)
     if (
-        (lo < 0)
+        (req < 0)
+        | (req >= capacity)
+        | (lo < 0)
         | (hi <= lo)
         | (hi > rows)
+        | ((b == 0) & (lo != 0))
+        | ((b == tl.num_programs(0) - 1) & (hi != rows))
         | (hi - lo > slots + 1)
-        | (take < 1)
-        | (drop < 1)
-        | (take + drop != hi - lo)
     ):
+        tl.atomic_add(counters + 6, 1, sem="relaxed")
+        return
+    owned = tl.load(owners + lo) == req
+    for i in tl.static_range(1, slots + 1):
+        owned = owned & (tl.load(owners + lo + i, mask=lo + i < hi, other=req) == req)
+    if ~owned:
+        tl.atomic_add(counters + 6, 1, sem="relaxed")
+        return
+    # Intermediate prefill chunks produce no sampled token and verify no drafts.
+    if (take == 0) & (drop == 0) & (hi - lo == 1):
+        return
+    if (take < 1) | (drop < 0) | (take + drop != hi - lo):
+        tl.atomic_add(counters + 6, 1, sem="relaxed")
+        return
+    _count_verification(counters, hi - lo, take)
+    if (drop == 0) | (budget == 0):
+        return
+    if (tl.load(temperature + req) != 0.0) | (tl.load(valid + b) != 0):
         return
     row = lo + take
     count = tl.minimum(drop, budget)
-    if (tl.load(owners + row) != req) | (tl.load(owners + row + count - 1) != req):
-        return
     lane = tl.arange(0, slots)
     candidates = tl.load(picks + row + lane, mask=lane < count, other=0)
     tl.store(drafts + b * slots + lane, candidates, mask=lane < count)
-    tl.atomic_add(total, count, sem="relaxed")
+    tl.atomic_add(counters, count, sem="relaxed")
 
 
 def _indices(value: Tensor, size: int, device: torch.device) -> bool:
@@ -128,12 +156,20 @@ class Lookahead(SuffixSpeculator):
         """Bind to the worker's own request slots and target temperatures."""
         super().__init__(runner.vllm_config, runner.device, runner.req_states)
         self._temperature = runner.sampler.sampling_states.temperature
-        self._total = torch.zeros((), device=runner.device, dtype=torch.int64)
+        self._counters = torch.zeros(_COUNTERS, device=runner.device, dtype=torch.int64)
         self.pending: tuple[InputBatch, Tensor] | None = None
+
+    def counters(self) -> list[int]:
+        """Snapshot proposals, steps, sampled rows, verified slots, accepted, pairs and errors.
+
+        Verification includes native suffix drafts, before client stop and length limits.
+        A step may consist entirely of partial prefills and have no sampled rows.
+        """
+        return [int(value) for value in self._counters.tolist()]
 
     def proposals(self) -> int:
         """Read the cumulative number of filled slots outside timed passes."""
-        return int(self._total.item())
+        return int(self._counters[0].item())
 
     @override
     def reset_state(self) -> None:
@@ -174,28 +210,35 @@ class Lookahead(SuffixSpeculator):
             *args,
             **kwargs,
         )
-        if (
-            pending is None
-            or pending[0] is not input_batch
-            or args
-            or kwargs.get("dummy_run")
-            or kwargs.get("is_profile")
-        ):
+        if kwargs.get("dummy_run") or kwargs.get("is_profile"):
             return drafts
-        picks = pending[1]
         slots = self.num_speculative_steps
         budget = kwargs.get("num_speculative_tokens", slots)
         size = input_batch.num_reqs
-        device = self._total.device
+        device = self._counters.device
+        if not size:
+            return drafts
+        if pending is None and input_batch.num_draft_tokens == 0:
+            # vLLM bypasses the rejection sampler for ordinary generation and prefill.
+            picks = input_batch.expanded_idx_mapping
+            budget = 0
+        elif pending is not None and pending[0] is input_batch:
+            picks = pending[1]
+        else:
+            self._counters[-1].add_(1)
+            return drafts
         if (
-            type(budget) is int
-            and 0 < budget <= slots
+            not args
+            and type(budget) is int
+            and 0 <= budget <= slots
+            and 0 < size <= self.max_num_reqs
             and drafts.shape == (size, slots)
             and drafts.device == device
             and drafts.dtype == torch.int64
             and drafts.is_contiguous()
             and _indices(input_batch.cu_num_logits, size + 1, device)
             and _indices(input_batch.idx_mapping, size, device)
+            and picks.numel() == size + input_batch.num_draft_tokens
             and _indices(input_batch.expanded_idx_mapping, picks.numel(), device)
             and _indices(num_sampled, size, device)
             and _indices(num_rejected, size, device)
@@ -210,13 +253,15 @@ class Lookahead(SuffixSpeculator):
                 self.num_valid,
                 drafts,
                 self._temperature.gpu,
-                self._total,
+                self._counters,
                 picks.numel(),
                 self.max_num_reqs,
                 budget,
                 slots,
                 num_warps=1,
             )
+        else:
+            self._counters[-1].add_(1)
         return drafts
 
 

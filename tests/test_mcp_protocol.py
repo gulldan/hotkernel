@@ -165,6 +165,23 @@ def test_catalog_matches_execution_and_schema_defaults() -> None:
                 Draft202012Validator(field).validate(field["default"])
 
 
+def test_tiered_queue_schema_requires_a_decode_search() -> None:
+    tools = asyncio.run(server._mcp_server(offline=True).list_tools())
+    serving = next(t for t in tools if t.name == "optimize_serving")
+    validator = Draft202012Validator(serving.input_schema)
+    tiered = {
+        "model": "unused",
+        "workload": "unused",
+        "engines": ["vllm"],
+        "replay": "invariant",
+        "queue_policy": "tiered",
+    }
+    assert not validator.is_valid(tiered)
+    assert not validator.is_valid({**tiered, "experiment": "adaptive"})
+    for mode in ("decode", "full_vocab"):
+        validator.validate({**tiered, "experiment": mode})
+
+
 @pytest.mark.parametrize("version", [_LEGACY, _MODERN])
 def test_stdio_discovery_calls_errors_and_completion(version: str, tmp_path: Path) -> None:
     async def run() -> None:

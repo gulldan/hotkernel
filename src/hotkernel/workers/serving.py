@@ -22,6 +22,7 @@ from typing import Any, NoReturn
 Record = dict[str, Any]
 Query = Callable[[Record, str], Coroutine[Any, Any, Record]]
 _RANGE = "hotkernel:serving"
+_QUEUE_POLICY = "hotkernel_queue_policy"
 
 
 def _launch_nsight(output: Path) -> NoReturn:
@@ -106,11 +107,42 @@ class _Stream:
         }
 
 
+def _request_priority(options: Record) -> Callable[[list[int]], int] | None:
+    """Consume the client-side queue rule before handing the copied options to vLLM."""
+    priority = options.get("scheduling_policy") == "priority"
+    extra = options.get("additional_config", {})
+    if _QUEUE_POLICY not in extra:
+        return len if priority else None
+    if extra.pop(_QUEUE_POLICY) != "tiered" or not priority:
+        msg = "The tiered queue requires the vLLM priority scheduler."
+        raise ValueError(msg)
+    if not extra:
+        del options["additional_config"]
+    budget = options.get("max_num_batched_tokens")
+    width = options.get("max_num_seqs")
+    if type(budget) is not int or budget < 1 or type(width) is not int or width < 1:
+        msg = "Tiered priority requires a positive token budget and sequence count."
+        raise ValueError(msg)
+    quantum = (budget + 4 * width - 1) // (4 * width)
+    arrivals = itertools.count()
+
+    def tiered(prompt: list[int]) -> int:
+        # Lower scores run first. The cost stays below three budgets, so the
+        # increasing submission penalty bounds how many later requests can pass.
+        length = len(prompt)
+        cost = length if 4 * length <= budget else budget + max(0, 2 * budget - length)
+        return next(arrivals) * quantum + cost
+
+    return tiered
+
+
 def _vllm(model: str, eos: int, settings: Record, seed: int = 42) -> tuple[Any, Query]:
     from vllm import SamplingParams  # noqa: PLC0415
     from vllm.engine.arg_utils import AsyncEngineArgs  # noqa: PLC0415
     from vllm.v1.engine.async_llm import AsyncLLM  # noqa: PLC0415
 
+    options = deepcopy(settings)
+    rank = _request_priority(options)
     args = AsyncEngineArgs(
         model=model,
         tokenizer=model,
@@ -120,7 +152,7 @@ def _vllm(model: str, eos: int, settings: Record, seed: int = 42) -> tuple[Any, 
         generation_config="vllm",
         disable_log_stats=True,
         trust_remote_code=False,
-        **deepcopy(settings),
+        **options,
     )
     runtime = AsyncLLM.from_engine_args(args)
 
@@ -137,11 +169,7 @@ def _vllm(model: str, eos: int, settings: Record, seed: int = 42) -> tuple[Any, 
         )
         timings = _Stream()
         final = None
-        priority = (
-            {"priority": len(q["prompt"])}
-            if settings.get("scheduling_policy") == "priority"
-            else {}
-        )
+        priority = {"priority": rank(q["prompt"])} if rank is not None else {}
         async for chunk in runtime.generate(
             {"prompt_token_ids": q["prompt"]}, params, rid, **priority
         ):
@@ -239,12 +267,37 @@ def _prefix(plan: Record) -> bool:
     )
 
 
-async def _proposals(runtime: Any) -> int:  # noqa: ANN401
-    (count,) = await runtime.collective_rpc("lookahead_proposals")
-    if type(count) is not int or count < 0:
-        msg = "Invalid lookahead proposal counter."
+_COUNTERS = (
+    "lookahead_proposals",
+    "steps",
+    "sampled_rows",
+    "verified_slots",
+    "accepted",
+    "accepted_pairs",
+    "invalid",
+)
+
+
+async def _draft_snapshot(runtime: Any) -> dict[str, int]:  # noqa: ANN401
+    (snapshot,) = await runtime.collective_rpc("lookahead_counters")
+    if (
+        not isinstance(snapshot, list)
+        or len(snapshot) != len(_COUNTERS)
+        or any(type(n) is not int or n < 0 for n in snapshot)
+    ):
+        msg = "Invalid draft verification counters."
         raise ValueError(msg)
-    return count
+    return dict(zip(_COUNTERS, snapshot, strict=True))
+
+
+async def _draft_delta(runtime: object, before: dict[str, int]) -> Record:
+    after = await _draft_snapshot(runtime)
+    counts = {k: n - before[k] for k, n in after.items()}
+    if counts.pop("invalid") or min(counts.values()) < 0:
+        msg = "Invalid draft rows or counter reset during a measured pass."
+        raise ValueError(msg)
+    proposals = counts.pop("lookahead_proposals")
+    return {"lookahead_proposals": proposals, "draft_counts": counts}
 
 
 async def _replay(
@@ -266,14 +319,11 @@ async def _replay(
         await asyncio.gather(*(one(warm[i % len(warm)]) for i in range(concurrency)))
         if _prefix(plan):
             await _clear(runtime, plan["engine"], plan["timeout_s"])
-        before = await _proposals(runtime) if lookahead else 0
+        before = await _draft_snapshot(runtime) if lookahead else None
         with _profile_range() if plan.get("nsight") else nullcontext():
             run = await _timed_pass(plan, requests, one)
-        if lookahead:
-            run["lookahead_proposals"] = await _proposals(runtime) - before
-            if run["lookahead_proposals"] < 0:
-                msg = "Lookahead counter reset during the measured pass."
-                raise ValueError(msg)
+        if before is not None:
+            run.update(await _draft_delta(runtime, before))
         if index is not None:
             run["batch"] = index
         runs.append(run)
@@ -384,6 +434,9 @@ async def _measure(
         metadata["projections"] = stats
         if plan["settings"].get("additional_config", {}).get("hotkernel_lookahead"):
             stats["lookahead_proposals"] = sum(r["lookahead_proposals"] for r in runs)
+            metadata["draft_counts"] = {
+                k: sum(r["draft_counts"][k] for r in runs) for k in runs[0]["draft_counts"]
+            }
     if plan.get("adaptive"):
         import torch  # noqa: PLC0415
 
@@ -400,6 +453,8 @@ async def _measure(
         metadata["qk_rope_fusion"] = fusion if isinstance(fusion, bool) else None
         if "scheduling_policy" in plan["settings"]:
             metadata["scheduling_policy"] = runtime.vllm_config.scheduler_config.policy
+            if policy := plan["settings"].get("additional_config", {}).get(_QUEUE_POLICY):
+                metadata["queue_policy"] = policy
         if "speculative_config" in plan["settings"]:
             spec = runtime.vllm_config.speculative_config
             metadata["speculative_config"] = {

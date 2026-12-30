@@ -206,6 +206,7 @@ def _retry(checks: list[str], comparison: Result) -> str:
         "recheck_changed": "Check why the baseline outputs changed on the final run.",
         "recheck_latency": "Inspect slow requests against the repeated baseline.",
         "recheck_ttft": "Compare first-token p95 with the repeated baseline.",
+        "long_ttft": "Check how long the largest prompts waited under tiered priority.",
         "ttft": "Inspect queueing and prompt processing before the first token.",
         "outputs": "Inspect the changed replies before testing further speed improvements.",
         "latency": "Inspect slow requests before increasing throughput.",
@@ -430,6 +431,16 @@ def _packed_summary(row: Result) -> list[str]:
                     f"Lookahead · {count:,} proposals · {again:,} after restart · "
                     "acceptance requires target verification"
                 )
+                if measured := row["runtime"].get("draft_counts"):
+                    restart = row["verification"]["draft_counts"]
+                    steps = measured["steps"] + restart["steps"]
+                    accepted = measured["accepted"] + restart["accepted"]
+                    pairs = measured["accepted_pairs"] + restart["accepted_pairs"]
+                    lines.append(
+                        f"Target accepted {accepted:,} draft tokens over {steps:,} steps · "
+                        f"{accepted / steps:.3f} per step · {pairs:,} pairs · "
+                        "both launches before output limits"
+                    )
     return lines
 
 
@@ -471,6 +482,8 @@ def _adaptive(result: Result, facts: Result) -> list[str]:
             if result.get("experiment") in DECODE_EXPERIMENTS:
                 policy = row["settings"].get("scheduling_policy")
                 order = "short prompts first" if policy == "priority" else "arrival order"
+                if row["runtime"].get("queue_policy") == "tiered":
+                    order = "tiered by prompt cost and submission order"
                 budget = row["settings"]["max_num_batched_tokens"]
                 lines.append(f"Queue · {order} · up to {budget:,} tokens per step")
             if result.get("experiment") == "full_vocab":

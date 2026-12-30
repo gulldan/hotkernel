@@ -4,16 +4,18 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from math import isclose
+from math import isclose, isfinite
 from pathlib import Path
 from statistics import median
 from typing import Any, Literal, get_args
 
 from hotkernel.diagnosis import diagnosis_lines
 from hotkernel.profiling import capture
+from hotkernel.profiling.compute_advice import scheduler_metrics
 from hotkernel.profiling.copy_comparison import compare_copies
 from hotkernel.profiling.labels import nsight_label
 from hotkernel.profiling.opportunities import Analysis, analysis_page, analyze, has_outlier
+from hotkernel.profiling.reports import grid_shortfall
 from hotkernel.results import (
     COUNTERS,
     FULL_WINDOW,
@@ -49,6 +51,8 @@ def _time(us: float) -> str:
 
 
 def _launch_step(row: Result, missing: list[str]) -> str:
+    if "eligible_warps_per_scheduler" in scheduler_metrics(row) and row.get("top_stalls"):
+        return "Use source counters to locate stalls and time the full step without profiling."
     if missing:
         names = {
             "duration_us": "duration",
@@ -62,6 +66,46 @@ def _launch_step(row: Result, missing: list[str]) -> str:
             return "Use source counters to locate the instructions with the most stalls."
         return "Collect warp stall reasons to see why the GPU is waiting."
     return "Check call count and overlap in a warmed Nsight Systems trace."
+
+
+def _scheduler_evidence(rows: list[Result]) -> list[str]:
+    first = rows[0]
+    metrics = first.get("metrics", {})
+    m = scheduler_metrics(first)
+    lines = []
+    if "eligible_warps_per_scheduler" in m:
+        active = m.get("active_warps_per_scheduler")
+        warps = f"{m['eligible_warps_per_scheduler']:g} eligible"
+        if active is not None:
+            warps += f" / {active:g} active"
+        issue = f" · {m['issue_active_pct']:g}% issue activity" if "issue_active_pct" in m else ""
+        lines.append(f"{warps} warps per scheduler per active cycle{issue}")
+    occupancy = [
+        f"{metrics[key]:g}% {label}"
+        for key, label in (
+            ("achieved_occupancy_pct", "achieved"),
+            ("theoretical_occupancy_pct", "theoretical"),
+        )
+        if key in metrics
+    ]
+    if limiter := first.get("occupancy_limiter"):
+        occupancy.append(str(limiter).replace("shared_mem", "shared memory"))
+    if occupancy:
+        lines.append("Occupancy · " + " · ".join(occupancy))
+    launch = []
+    if "grid_blocks" in m and "sm_count" in m:
+        launch.append(f"{m['grid_blocks']:g} blocks for {m['sm_count']:g} SMs")
+    if "waves_per_sm" in m:
+        launch.append(f"{m['waves_per_sm']:g} waves per SM")
+    if launch:
+        lines.append(" · ".join(launch))
+    short = [r for r in rows if grid_shortfall(scheduler_metrics(r))]
+    if short:
+        ids = ", ".join(f"#{r['id']}" for r in short[:5] if r.get("id") is not None)
+        lines.append(
+            f"Fewer blocks than SMs in {len(short)} launches" + (f" · {ids}" if ids else "")
+        )
+    return lines
 
 
 def _compute(rows: list[Result]) -> Result:
@@ -91,9 +135,11 @@ def _compute(rows: list[Result]) -> Result:
         evidence.append(f"{metrics['dram_bytes']:,.0f} bytes transferred")
     if stalls := first.get("top_stalls"):
         top = stalls[0]
-        evidence.append(f"{top['reason']} · {top['share_pct']:g}% of stall cycles")
-    if limiter := first.get("occupancy_limiter"):
-        evidence.append(f"Occupancy limited by {limiter}")
+        rate = f" · {top['warps_per_issue']:g} per issue" if "warps_per_issue" in top else ""
+        evidence.append(f"{top['reason']} · {top['share_pct']:g}% of stall cycles recorded{rate}")
+    evidence.extend(_scheduler_evidence(rows))
+    if "dram_throughput_pct" in missing:
+        limits.append("DRAM throughput was not recorded. Cache counters cannot establish it.")
     if not missing and (hint := first.get("triage", {}).get("next")):
         evidence.append(f"Triage hypothesis: {hint}")
     return {
@@ -110,7 +156,64 @@ def _compute(rows: list[Result]) -> Result:
     }
 
 
-def _systems(data: Result, analysis: Analysis) -> Result:
+def _coverage(t: Result) -> Result:
+    """Estimate optimistic limits from interval unions across the selected streams."""
+    if not t:
+        return {}
+    busy, idle = t["busy_us"], t["idle_us"]
+    span = busy + idle
+    if not span or not isclose(span, t["end_us"] - t["start_us"], abs_tol=1e-9):
+        return {}
+
+    def ideal(remaining: float) -> float | None:
+        ratio = span / remaining if remaining > 0 else None
+        return round(ratio, 6) if ratio is not None and isfinite(ratio) else None
+
+    limits = {"gaps": ideal(busy)}
+    result: Result = {
+        "idle_pct": round(idle / span * 100, 3),
+        "ideal_speedup_x": limits,
+        "scope": "Selected trace window only. Gaps can hide other work. SM utilization is unknown.",
+    }
+    kernel = t.get("kernel_us")
+    if nonnegative(kernel) and kernel <= busy:
+        result["kernel_pct"] = round(kernel / span * 100, 3)
+    copies, overlap = t.get("copy_us"), t["overlap_us"]
+    if nonnegative(copies) and overlap <= copies <= busy:
+        exposed = round(copies - overlap, 6)
+        if "kernel_pct" in result and (overlap > kernel or exposed > round(busy - kernel, 6)):
+            return result
+        result["exposed_copy_us"] = exposed
+        result["exposed_copy_pct"] = round(exposed / span * 100, 3)
+        if exposed and t.get("memset_us", True):
+            result["scope"] += " Copies outside kernels can still overlap memsets."
+        limits["exposed_copies"] = ideal(round(span - exposed, 6))
+        limits["gaps_and_exposed_copies"] = ideal(round(busy - exposed, 6))
+    return result
+
+
+def _coverage_evidence(t: Result, coverage: Result) -> list[str]:
+    if not coverage:
+        return [f"{_time(t['idle_us'])} without recorded work"]
+    parts = [f"Gaps {_time(t['idle_us'])} ({coverage['idle_pct']:g}%)"]
+    if "kernel_pct" in coverage:
+        parts.insert(0, f"Kernels {coverage['kernel_pct']:g}%")
+    limits = coverage["ideal_speedup_x"]
+    ratio = limits["gaps"]
+    target = "gaps" if t["idle_us"] else ""
+    if coverage.get("exposed_copy_us"):
+        parts.append(f"Copies outside kernels {coverage['exposed_copy_pct']:g}%")
+        target = "gaps and exposed copies" if target else "exposed copies"
+        ratio = limits["gaps_and_exposed_copies"]
+    lines = [" · ".join(parts)]
+    if ratio is not None and target:
+        lines.append(
+            f"Ideal trace speedup from removing {target} · {ratio:.4f}\N{MULTIPLICATION SIGN}"
+        )
+    return lines
+
+
+def _systems(data: Result, analysis: Analysis, coverage: Result) -> Result:
     t = data.get("timeline")
     limits = ["Kernel durations can overlap. Their sum is not elapsed time."]
     evidence = []
@@ -140,13 +243,8 @@ def _systems(data: Result, analysis: Analysis) -> Result:
                 f"{first['label']} ran during {100 * first['active_us'] / span:.1f}% of the window"
             )
         scope = f"GPU {data['device']} · {_time(span)} window · {t['event_count']:,} CUDA events"
-        evidence.extend(
-            [
-                f"{_time(t['idle_us'])} without recorded work",
-                f"{_time(t['overlap_us'])} of simultaneous kernels and copies",
-            ]
-        )
-        limits.append("Gaps describe the captured streams, not device-wide idleness.")
+        evidence.extend(_coverage_evidence(t, coverage))
+        limits.append(coverage.get("scope", "Gaps describe only the captured streams."))
         if focus == "gap":
             headline = f"{100 * t['idle_us'] / span:.1f}% of the window has no recorded work"
             if gap := t.get("longest_gap"):
@@ -199,7 +297,7 @@ def _compact(r: Result) -> Result:
     )
     out = {k: r[k] for k in keys if k in r}
     if metrics := r.get("metrics"):
-        out["metrics"] = {k: metrics[k] for k in COUNTERS if k in metrics}
+        out["metrics"] = {k: metrics[k] for k in COUNTERS if k in metrics} | scheduler_metrics(r)
     if stalls := r.get("top_stalls"):
         out["top_stall"] = stalls[0]
     if limiter := r.get("occupancy_limiter"):
@@ -207,11 +305,35 @@ def _compact(r: Result) -> Result:
     return out
 
 
+def _compact_timeline(t: Result, coverage: Result) -> Result:
+    window = {
+        key: t[key]
+        for key in (
+            "start_us",
+            "end_us",
+            "duration_us",
+            "busy_us",
+            "idle_us",
+            "event_count",
+            "kernel_us",
+            "copy_us",
+            "overlap_us",
+            "memset_us",
+            "longest_gap",
+        )
+        if key in t
+    }
+    if coverage:
+        window["coverage"] = coverage
+    return window
+
+
 def brief(data: Result, limit: int = 5) -> Result:
     """Build the same bounded finding for terminal, MCP and the HTML agent view."""
     rows = data["kernels"]
     analysis = analyze(data)
-    d = _compute(rows) if data["tool"] == "ncu" else _systems(data, analysis)
+    coverage = _coverage(data.get("timeline", {}))
+    d = _compute(rows) if data["tool"] == "ncu" else _systems(data, analysis, coverage)
     count = data.get("n_launches", data.get("n_kernels_total", len(rows)))
     if count > len(rows):
         d["limitations"].append(f"Only {len(rows)} of {count} rows are present in this export.")
@@ -239,23 +361,7 @@ def brief(data: Result, limit: int = 5) -> Result:
         out["ranking"] = [_compact(row) for row in rows[:limit]]
     if t := data.get("timeline"):
         out["device"] = data["device"]
-        out["timeline"] = {
-            key: t[key]
-            for key in (
-                "start_us",
-                "end_us",
-                "duration_us",
-                "busy_us",
-                "idle_us",
-                "event_count",
-                "kernel_us",
-                "copy_us",
-                "overlap_us",
-                "memset_us",
-                "longest_gap",
-            )
-            if key in t
-        }
+        out["timeline"] = _compact_timeline(t, coverage)
     if rows and data["tool"] == "ncu":
         peak = max(rows, key=lambda r: r.get("metrics", {}).get("dram_throughput_pct", -1))
         if peak is not rows[0] and "dram_throughput_pct" in peak.get("metrics", {}):
@@ -492,6 +598,8 @@ def inspect_nsight(  # noqa: PLR0913
     stalls with ncu_source=True, or timeline for Systems events. Filter kernels and
     instructions by name. Sort kernels by time, dram, traffic or sm. Diagnosis covers
     the whole selected window. Times in µs start at this device's first event.
+    Systems timeline.coverage gives time shares and ideal speedups within this trace
+    only. Use Compute counters for SM utilization.
     Choose pipeline for possible fusion chains and GPU pre/postprocessing. Same-stream
     order cannot prove data flow. Copy direction alone cannot identify CPU operations.
     Choose opportunities for ranked experiments. Optional reduction_pct models a

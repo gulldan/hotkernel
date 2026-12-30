@@ -64,6 +64,17 @@ _PHASES = _object(
         "measured_gaps": "integer",
     }
 )
+_ACCEPTANCE = _object(
+    {
+        "steps": {"type": "integer", "minimum": 1},
+        "sampled_rows": {"type": "integer", "minimum": 1},
+        "verified_slots": {"type": "integer", "minimum": 0},
+        "accepted": {"type": "integer", "minimum": 0},
+        "accepted_first": {"type": "integer", "minimum": 0},
+        "accepted_pairs": {"type": "integer", "minimum": 0},
+        "accepted_per_step": {"type": "number", "minimum": 0},
+    }
+)
 _GPU_TRIAL = _object(
     {
         "name": "string",
@@ -75,6 +86,7 @@ _GPU_TRIAL = _object(
     {
         "qk_rope_fusion": ["boolean", "null"],
         "phases": _PHASES,
+        "queue_policy": {"const": "tiered"},
         "packing": _object({"layers": "integer", "shapes": "integer", "extra_bytes": "integer"}),
         "draft": _object(
             {
@@ -82,7 +94,11 @@ _GPU_TRIAL = _object(
                 "max_tokens": {"enum": [1, 2]},
                 "request_local": {"const": True},
             },
-            {"lookahead_proposals": {"type": "integer", "minimum": 1}},
+            {
+                "lookahead_proposals": {"type": "integer", "minimum": 1},
+                "acceptance": _ACCEPTANCE,
+                "restart_acceptance": _ACCEPTANCE,
+            },
         ),
     },
 )
@@ -333,6 +349,14 @@ def _serving_options(fields: Schema) -> None:
                 "engines=['vllm'], replay='invariant'."
             ),
         )
+        fields["queue_policy"].update(
+            enum=list(plan.QUEUE_POLICIES),
+            description=(
+                "With decode or full_vocab, tiered adds one trial using prompt cost and "
+                "submission order. With require_faster_ttft, reject long-prompt "
+                "regressions in that trial when a distinct long-input group exists."
+            ),
+        )
         fields["seed"].update(minimum=0, maximum=plan.TOKEN_MAX)
         fields["min_speedup"]["exclusiveMinimum"] = 1
         fields["require_faster_ttft"]["description"] = (
@@ -370,6 +394,18 @@ def constrain_inputs(tool: Tool) -> None:
     if tool.name in {"optimize_serving", "optimize_retrieval"}:
         _serving_options(fields)
     if tool.name == "optimize_serving":
+        tool.parameters["allOf"] = [
+            {
+                "if": {
+                    "required": ["queue_policy"],
+                    "properties": {"queue_policy": {"const": "tiered"}},
+                },
+                "then": {
+                    "required": ["experiment"],
+                    "properties": {"experiment": {"enum": list(plan.DECODE_EXPERIMENTS)}},
+                },
+            }
+        ]
         tool.parameters["if"] = {
             "required": ["experiment"],
             "properties": {"experiment": {"enum": list(plan.GPU_EXPERIMENTS)}},

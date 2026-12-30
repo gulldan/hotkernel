@@ -216,7 +216,14 @@ def test_wider_packed_dispatch_requires_draft_verification(
         _equal_bits(result, linear_batch_invariant(x[:size], layer.weight))
         packed = size <= (16 if depth is None else 64)
         assert bool(dense._packed_launched) == packed
-        assert bool(dense._launched) == (packed or not decode_only)
+        grouped = (
+            verify_drafts
+            and size > 64
+            and sms >= 16
+            and torch.cuda.get_device_properties(0).shared_memory_per_block_optin
+            >= dense._MIN_SHARED
+        )
+        assert bool(dense._launched) == (packed or not decode_only or grouped)
         assert not dense._prefill_launched
 
 
@@ -274,3 +281,278 @@ def test_projection_rejects_inconsistent_packed_buffers_before_launch() -> None:
     for warps, stages in ((0, 4), (3, 4), (16, 4), (4, 0), (4, 6)):
         with pytest.raises(ValueError, match="launch configuration"):
             packing.project(x, *packed, warps=warps, stages=stages)
+
+
+def _palette_weight() -> torch.Tensor:
+    indices = torch.arange(64 * 192, device="cuda", dtype=torch.int32)
+    sign = (indices // 12 % 2) << 15
+    bits = ((110 + indices % 12) << 7) | sign | (indices & 127)
+    return bits.short().view(64, 192).view(torch.bfloat16)
+
+
+@pytest.mark.parametrize(
+    ("rows", "blocks", "depth", "memory", "expected"),
+    [
+        (64, 32, 32, 99_328, 8),
+        (64, 32, 32, 99_327, 7),
+        (32, 32, 32, 99_327, 8),
+        (64, 48, 72, 120_000, 5),
+        (64, 32, 31, 120_000, 5),
+        (64, 32, 72, 64_000, 5),
+    ],
+)
+def test_narrow_grid_pipeline_fits_shared_memory(
+    rows: int, blocks: int, depth: int, memory: int, expected: int
+) -> None:
+    assert packing._byte_stages(rows, 32, depth, memory, underfilled=blocks < 48) == expected
+
+
+@pytest.mark.parametrize(
+    ("rows", "blocks", "depth", "expected"),
+    [(48, 47, 16, 4), (48, 48, 16, 3), (48, 47, 15, 3), (64, 47, 16, 3)],
+)
+def test_wide_pipeline_requires_underfilled_three_tile_grid(
+    rows: int, blocks: int, depth: int, expected: int
+) -> None:
+    assert packing._byte_stages(rows, 64, depth, 98_304, underfilled=blocks < 48) == expected
+
+
+@pytest.mark.parametrize("columns", [32, 64])
+def test_long_reduction_preserves_bf16_across_pipeline_depths(columns: int) -> None:
+    weight = _palette_weight().repeat(5, 17)
+    if not packing._can_permute(weight.device):
+        pytest.skip("High-byte projection requires supported NVIDIA hardware and Triton")
+    packed = packing.pack(weight, columns)
+    assert packed is not None
+    assert packed[-1] >= 256
+    x = torch.randn((64, weight.shape[1]), device="cuda", dtype=weight.dtype)
+    for rows in (17, 32, 33, 39, 47, 48, 49, 64):
+        expected = linear_batch_invariant(x[:rows], weight)
+        _equal_bits(packing.project(x[:rows], *packed, warps=4, stages=3), expected)
+
+
+def test_depth_major_packing_handles_partial_chunks_and_rejects_mixed_layouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weight = _palette_weight().repeat(3, 16)
+    if not packing._can_permute(weight.device):
+        pytest.skip("High-byte projection requires supported NVIDIA hardware and Triton")
+    monkeypatch.setattr(packing, "_CHUNK_ELEMENTS", 2 * 32 * weight.shape[1])
+    packed = packing.pack(weight, 32)
+    assert packed is not None
+    mantissas, codes, exceptions, base = packed
+    assert all(t.transpose(0, 1).is_contiguous() for t in packed[:3])
+    _equal_bits(packing.unpack(*packed), weight)
+    x = torch.randn((64, weight.shape[1]), device=weight.device, dtype=weight.dtype)
+    for rows in (1, 16, 33, 48, 64):
+        expected = linear_batch_invariant(x[:rows], weight)
+        _equal_bits(packing.project(x[:rows], *packed, warps=4, stages=3), expected)
+    assert exceptions.shape == (6, 12, 32, 1)
+    with pytest.raises(ValueError, match="packed"):
+        packing.unpack(mantissas.contiguous(), codes.contiguous(), exceptions.contiguous(), base)
+    with pytest.raises(ValueError, match="packed"):
+        packing.project(x, mantissas, codes.contiguous(), exceptions, base, warps=4, stages=3)
+    with pytest.raises(ValueError, match="packed"):
+        packing.unpack(mantissas.contiguous(), codes, exceptions, base)
+
+
+@pytest.mark.parametrize(
+    ("rows", "columns", "sms", "expected"),
+    [
+        (65, 2048, 48, None),
+        (127, 3072, 48, None),
+        (128, 3072, 48, (64, 64, 4, 4)),
+        (129, 3072, 48, None),
+        (129, 3072, 96, (64, 64, 4, 4)),
+        (384, 1024, 48, (64, 64, 4, 4)),
+        (385, 1024, 48, (128, 64, 4, 3)),
+        (769, 1024, 48, None),
+        (128, 1008, 48, None),
+    ],
+)
+def test_prompt_grid_limits(
+    rows: int, columns: int, sms: int, expected: tuple[int, int, int, int] | None
+) -> None:
+    assert dense._prompt_tile(rows, columns, sms) == expected
+
+
+def test_prompt_tiles_preserve_invariant_logits_at_dispatch_boundaries() -> None:
+    weight = torch.randn((1024, 512), dtype=torch.bfloat16, device="cuda")
+    x = torch.randn((801, 512), dtype=weight.dtype, device=weight.device)
+    for rows in (65, 128, 129, 384, 385, 640, 769):
+        actual = dense._packed(x[:rows], weight, [], 0, "verify")
+        _equal_bits(actual, linear_batch_invariant(x[:rows], weight))
+
+
+@pytest.mark.parametrize(("second", "expected"), [(2, 12), (1, 24)])
+def test_depth_palette_overflow_retries_across_chunks(
+    monkeypatch: pytest.MonkeyPatch, second: int, expected: int
+) -> None:
+    weight = _palette_weight().repeat(2, 8)
+    if not packing._can_permute(weight.device):
+        pytest.skip("High-byte projection requires supported NVIDIA hardware and Triton")
+    monkeypatch.setattr(packing, "_CHUNK_ELEMENTS", 32 * 64 * 4)
+    bits = weight.view(torch.int16)[-1]
+    bits[0:4] = torch.arange(4, device=weight.device, dtype=torch.int16) << 8
+    bits[64 * second] = 4 << 8
+    packed = packing.pack(weight, 32)
+    assert packed is not None
+    assert packed[2].shape[1] == expected
+    _equal_bits(packing.unpack(*packed), weight)
+    x = torch.randn((48, weight.shape[1]), device=weight.device, dtype=weight.dtype)
+    target = linear_batch_invariant(x, weight)
+    _equal_bits(packing.project(x, *packed, warps=4, stages=3), target)
+    monkeypatch.setattr(packing, "_can_permute", lambda _: False)
+    _equal_bits(packing.project(x, *packed, warps=4, stages=3), target)
+
+
+def test_prompt_warmup_covers_groups_and_rejects_drift(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert dense._prompt_probes(1024, 48, 64) == []
+    assert dense._prompt_probes(3072, 48, 640) == [128]
+    assert dense._prompt_probes(1024, 48, 84) == [65, 80]
+    assert dense._prompt_probes(64, 128, 32768)[-1] <= 1024
+    assert dense._prompt_tile(1025, 64, 128) is None
+    assert dense._prompt_probes(1024, 48, 896)[-1] == 768
+    layer = torch.nn.Linear(256, 512, bias=False, device="cuda", dtype=torch.bfloat16)
+    layer.quant_method = UnquantizedLinearMethod()
+    assert dense._install(layer, decode_only=True) == 1
+    assert dense._install_packed(layer, 48, 1 << 20, verify_drafts=True)["packed_layers"] == 1
+    dense._warm_prompts(layer, 48, 128)
+    monkeypatch.setattr(dense, "linear_batch_invariant", lambda x, w: x.new_zeros(len(x), len(w)))
+    with pytest.raises(RuntimeError, match="BF16 check"):
+        dense._warm_prompts(layer, 48, 128)
+
+
+def test_shared_table_worker_reports_real_buffer_size() -> None:
+    weight = _palette_weight().repeat(8, 1)
+    if not packing._can_permute(weight.device):
+        pytest.skip("High-byte projection requires supported NVIDIA hardware and Triton")
+    layer = torch.nn.Linear(192, 512, bias=False, device="cuda", dtype=torch.bfloat16)
+    layer.weight = torch.nn.Parameter(weight)
+    layer.quant_method = UnquantizedLinearMethod()
+    assert dense._install(layer, decode_only=True) == 1
+    stats = dense._install_packed(layer, sms=8, budget=1 << 20, verify_drafts=True)
+    assert stats == {
+        "packed_layers": 1,
+        "packed_bytes": sum(t.nbytes for t in layer.buffers()),
+        "packed_quad_tiles": weight.numel() // (64 * 64),
+    }
+    x = torch.randn((48, 192), device="cuda", dtype=weight.dtype)
+    _equal_bits(layer.quant_method.apply(layer, x), linear_batch_invariant(x, weight))
+
+
+@pytest.mark.parametrize(("columns", "shift", "size"), [(32, 0, 100), (64, 2, 97)])
+def test_high_bytes_and_portable_decoder(
+    monkeypatch: pytest.MonkeyPatch, columns: int, shift: int, size: int
+) -> None:
+    weight = _palette_weight()
+    if not packing._can_permute(weight.device):
+        pytest.skip("High-byte projection requires supported NVIDIA hardware and Triton")
+    weight.view(torch.int16)[0, :4] = torch.tensor(
+        [0, -32768, 256, -32512], device=weight.device, dtype=torch.int16
+    )
+    generator = torch.Generator(device=weight.device).manual_seed(316)
+    x = torch.randn((64, 192), dtype=weight.dtype, device=weight.device, generator=generator)
+    expected = linear_batch_invariant(x, weight)
+    packed = packing.pack(weight, columns)
+    assert packed is not None
+    assert packed[3] == (shift + 1) * packing._HIGH_TAG + 55
+    assert packed[2].shape == (64 // columns, 3, columns >> shift, 1)
+    assert sum(t.nbytes for t in packed[:3]) == size * weight.numel() // 64
+    _equal_bits(packing.unpack(*packed), weight)
+    for rows in (1, 16, 17, 32, 48, 64):
+        actual = packing.project(x[:rows], *packed, warps=4, stages=3)
+        _equal_bits(actual, expected[:rows])
+    monkeypatch.setattr(packing, "_can_permute", lambda _: False)
+    _equal_bits(packing.project(x, *packed, warps=4, stages=3), expected)
+    portable = packing.pack(weight, columns)
+    assert portable is not None
+    assert portable[3] == 110
+    _equal_bits(packing.project(x, *portable, warps=4, stages=3), expected)
+
+
+@pytest.mark.parametrize("columns", [32, 64])
+def test_high_byte_overflow_reencodes_earlier_chunks(
+    monkeypatch: pytest.MonkeyPatch, columns: int
+) -> None:
+    monkeypatch.setattr(packing, "_can_permute", lambda _: True)
+    monkeypatch.setattr(packing, "_CHUNK_ELEMENTS", columns * 64)
+    weight = _palette_weight()
+    narrow = packing.pack(weight, 16)
+    assert narrow is not None
+    assert narrow[3] == 110
+    # Five distinct high bytes fit as three exponents in the original format.
+    weight.view(torch.int16)[-1, -5:] = torch.tensor(
+        [0, -32768, 256, -32512, 512], device=weight.device, dtype=torch.int16
+    )
+    assert list(packing._offsets(weight, columns)) == [packing._HIGH_TAG + 55, 110]
+    packed = packing.pack(weight, columns)
+    assert packed is not None
+    assert packed[3] == 110
+    _equal_bits(packing.unpack(*packed), weight)
+
+
+@pytest.mark.parametrize(("distance", "shift", "size"), [(2, 1, 98), (1, 0, 100)])
+def test_palette_sharing_retries_smaller_groups(
+    monkeypatch: pytest.MonkeyPatch, distance: int, shift: int, size: int
+) -> None:
+    weight = _palette_weight().repeat(2, 1)
+    bits = weight.view(torch.int16)
+    # A fifth distinct exception in the last block breaks only the wider groups.
+    bits[-4, -4:] = torch.tensor([0, -32768, 256, -32512], device="cuda", dtype=torch.int16)
+    bits[-4 + distance, -1] = 512
+    with monkeypatch.context() as patch:
+        patch.setattr(packing, "_can_permute", lambda _: True)
+        patch.setattr(packing, "_CHUNK_ELEMENTS", 64 * 64)
+        packed = packing.pack(weight, 64)
+    assert packed is not None
+    assert packed[3] == (shift + 1) * packing._HIGH_TAG + 55
+    assert packed[2].shape == (2, 3, 64 >> shift, 1)
+    assert sum(t.nbytes for t in packed[:3]) == size * weight.numel() // 64
+    _equal_bits(packing.unpack(*packed), weight)
+    generator = torch.Generator(device="cuda").manual_seed(293)
+    x = torch.randn((48, 192), device="cuda", dtype=weight.dtype, generator=generator)
+    expected = linear_batch_invariant(x, weight)
+    _equal_bits(packing.project(x, *packed, warps=4, stages=3), expected)
+    monkeypatch.setattr(packing, "_can_permute", lambda _: False)
+    _equal_bits(packing.project(x, *packed, warps=4, stages=3), expected)
+
+
+@pytest.mark.parametrize("unavailable", [48, 49])
+def test_packing_skips_unavailable_tile(monkeypatch: pytest.MonkeyPatch, unavailable: int) -> None:
+    layer = torch.nn.Linear(256, 512, bias=False, device="cuda", dtype=torch.bfloat16)
+    layer.quant_method = UnquantizedLinearMethod()
+    assert dense._install(layer, decode_only=True) == 1
+    attempted: list[int] = []
+
+    def limited(x: torch.Tensor, *_args: object, **_kwargs: int) -> torch.Tensor:
+        attempted.append(x.shape[0])
+        if x.shape[0] == unavailable:
+            raise dense.OutOfResources(105472, 98304, "shared memory")
+        return linear_batch_invariant(x, layer.weight)
+
+    monkeypatch.setattr(packing, "project", limited)
+    result = dense._install_packed(layer, sms=8, budget=1 << 20, verify_drafts=True)
+    assert attempted[-1] == unavailable
+    assert result == {"packed_layers": 0, "packed_bytes": 0}
+    assert not layer.quant_method.packed
+    assert not list(layer.buffers())
+
+
+def test_palette_rejects_mismatched_table_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(packing, "_can_permute", lambda _: True)
+    weight = _palette_weight()
+    for columns in (32, 64):
+        packed = packing.pack(weight, columns)
+        assert packed is not None
+        payload, codes, tables, tag = packed
+        for wrong in (
+            (tables, tag + packing._HIGH_TAG),
+            (tables, 245),
+            (tables[:, :, ::2].contiguous(), tag),
+            (tables.repeat_interleave(2, dim=2), tag),
+        ):
+            with pytest.raises(ValueError, match="packed"):
+                packing.unpack(payload, codes, *wrong)
+            with pytest.raises(ValueError, match="packed"):
+                packing.project(weight, payload, codes, *wrong, warps=4, stages=3)

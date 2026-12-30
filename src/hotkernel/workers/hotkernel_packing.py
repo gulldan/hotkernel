@@ -1,21 +1,39 @@
 """Reversible BF16 weight storage for small, batch-independent projections.
 
-Each group of 64 weights uses 64 sign-and-mantissa bytes, 32 exponent-code
-bytes and a four-byte local exception table. The matrix shares one exponent
-offset. All exceptions are restored before multiplication.
+Each group of 64 weights uses 64 payload bytes and 32 bytes of selectors.
+Four more bytes hold exceptions, shared by up to four adjacent groups.
+Offsets 0..244 encode exponents. For high-byte storage the upper byte of
+the offset is one plus the shift used to address the exception table.
+Depth-major buffers share along K. Contiguous buffers share across rows.
 """
 
 from collections.abc import Iterator
+from functools import cache
 
 import torch
 import triton
 import triton.language as tl
+from packaging.version import InvalidVersion, Version
 from torch import Tensor
 
 _GROUP = 64
 _COMMON = 12
 _EXCEPTIONS = 4
 _EXPONENTS = 256
+_HIGH_TAG = 1 << 8
+_BYTE_TILE = 32
+_SHARED_TILE = 64
+_SHARED_SHIFTS = (2, 1, 0)
+_BYTE_WARPS = 4
+_DEFAULT_STAGES = 3
+_BYTE_STAGES = 5
+_DEEP_STAGES = 8
+_MIN_PIPELINE_CYCLES = 4
+_BF16_CAPABILITY = 8
+_MIN_SHARED = 96 * 1024
+_MIN_TRITON = Version("3.8")
+_PER_SIGN = _COMMON // 2
+_SIGN_BIT = 128
 _COLUMNS = (16, 32, 64)
 _MATRIX_DIMS = 2
 _PACKED_DIMS = 4
@@ -40,29 +58,47 @@ def _shape(n: int, k: int, columns: int) -> tuple[int, int, int]:
     return n // columns, k // _GROUP, columns
 
 
+def _shifts(columns: int, base: int) -> tuple[int, ...]:
+    return _SHARED_SHIFTS if columns == _SHARED_TILE and base >= _HIGH_TAG else (0,)
+
+
+def _table_shift(base: int) -> int:
+    return base // _HIGH_TAG - 1 if base >= _HIGH_TAG else 0
+
+
 def _layout(mantissas: Tensor, codes: Tensor, exceptions: Tensor, base: int) -> tuple[int, int]:
     if (
         type(base) is not int
-        or not 0 <= base <= _EXPONENTS - _COMMON
+        or not (
+            0 <= base <= _EXPONENTS - _COMMON
+            or (base >= _HIGH_TAG and base % _HIGH_TAG <= _SIGN_BIT - _PER_SIGN)
+        )
         or not isinstance(mantissas, Tensor)
         or mantissas.ndim != _PACKED_DIMS
     ):
-        msg = "Invalid packed exponent offset or tensor rank."
+        msg = "Invalid packed offset or tensor rank."
         raise ValueError(msg)
     blocks, depth, columns, _ = mantissas.shape
     n, k = int(blocks * columns), int(depth * _GROUP)
     shape = _shape(n, k, columns)
-    for tensor, dtype, width in (
-        (mantissas, torch.int16, _GROUP // 2),
-        (codes, torch.int16, _GROUP // 4),
-        (exceptions, torch.int32, 1),
+    shift = _table_shift(base)
+    depth_major = not mantissas.is_contiguous()
+    allowed = _SHARED_SHIFTS if depth_major else _shifts(columns, base)
+    if shift not in allowed or (depth_major and depth % (1 << shift)):
+        msg = "Invalid packed exception table shift."
+        raise ValueError(msg)
+    tables = (depth >> shift, columns) if depth_major else (depth, columns >> shift)
+    for tensor, dtype, dimensions in (
+        (mantissas, torch.int16, (*shape, _GROUP // 2)),
+        (codes, torch.int16, (*shape, _GROUP // 4)),
+        (exceptions, torch.int32, (blocks, *tables, 1)),
     ):
         if (
             not isinstance(tensor, Tensor)
             or tensor.dtype != dtype
             or tensor.device != mantissas.device
-            or tensor.shape != (*shape, width)
-            or not tensor.is_contiguous()
+            or tensor.shape != dimensions
+            or not (tensor.transpose(0, 1) if depth_major else tensor).is_contiguous()
         ):
             msg = "Expected contiguous packed BF16 tensors with matching shapes and devices."
             raise ValueError(msg)
@@ -71,22 +107,70 @@ def _layout(mantissas: Tensor, codes: Tensor, exceptions: Tensor, base: int) -> 
 
 def unpack(mantissas: Tensor, codes: Tensor, exceptions: Tensor, base: int) -> Tensor:
     """Restore the original row-major matrix, preserving every BF16 bit pattern."""
-    n, k = _layout(mantissas, codes, exceptions, base)
-    signs = mantissas.view(torch.uint8).int()
+    _layout(mantissas, codes, exceptions, base)
+    return _decode_bits(mantissas, codes, exceptions, base)
+
+
+def _decode_bits(mantissas: Tensor, codes: Tensor, exceptions: Tensor, base: int) -> Tensor:
+    blocks, depth, columns, _ = mantissas.shape
+    n, k = blocks * columns, depth * _GROUP
+    payload = mantissas.view(torch.uint8).int()
     pairs = codes.view(torch.uint8)
     code = torch.stack((pairs & 15, pairs >> 4), dim=-1).flatten(-2).int()
+    if shift := _table_shift(base):
+        axis = 1 if exceptions.shape[1] != depth else 2
+        exceptions = exceptions.repeat_interleave(1 << shift, dim=axis)
     other = (exceptions >> ((code & 3) * 8)) & 255
-    exponent = torch.where(code < _COMMON, code + base, other)
-    bits = ((signs & 128) << 8) | (signs & 127) | (exponent << 7)
+    if base >= _HIGH_TAG:
+        offset = base % _HIGH_TAG
+        high = offset + code % _PER_SIGN + (code // _PER_SIGN) * _SIGN_BIT
+        bits = (torch.where(code < _COMMON, high, other) << 8) | payload
+    else:
+        exponent = torch.where(code < _COMMON, code + base, other)
+        bits = ((payload & 128) << 8) | (payload & 127) | (exponent << 7)
     return bits.short().view(torch.bfloat16).transpose(1, 2).reshape(n, k)
 
 
-def _offset(weight: Tensor) -> int:
-    """Use one matrix-wide histogram even when packing multiple chunks."""
-    counts = torch.zeros(_EXPONENTS, device=weight.device, dtype=torch.int64)
+@cache
+def _can_permute(device: torch.device) -> bool:
+    """Guard the NVIDIA PTX specialization without initializing CUDA at import."""
+    if (
+        device.type != "cuda"
+        or not torch.version.cuda
+        or torch.version.hip
+        or not callable(getattr(tl, "inline_asm_elementwise", None))
+        or not callable(getattr(tl, "split", None))
+    ):
+        return False
+    try:
+        if Version(getattr(triton, "__version__", "")) < _MIN_TRITON:
+            return False
+    except InvalidVersion:
+        return False
+    props = torch.cuda.get_device_properties(device)
+    return bool(
+        props.major >= _BF16_CAPABILITY and props.shared_memory_per_block_optin >= _MIN_SHARED
+    )
+
+
+def _offsets(weight: Tensor, columns: int) -> Iterator[int]:
+    """Try a well-covered high-byte palette before the original exponent layout."""
+    use_bytes = columns in (_BYTE_TILE, _SHARED_TILE) and _can_permute(weight.device)
+    bins = 2 * _EXPONENTS if use_bytes else _EXPONENTS
+    counts = torch.zeros(bins, device=weight.device, dtype=torch.int64)
     for bits in weight.view(torch.int16).flatten().split(_CHUNK_ELEMENTS):
-        counts += torch.bincount((bits.int() >> 7) & 255, minlength=_EXPONENTS)
-    return int(counts.unfold(0, _COMMON, 1).sum(1).argmax())
+        counts += torch.bincount((bits.int() >> 7) & (bins - 1), minlength=bins)
+    if use_bytes:
+        signed_high = counts.reshape(2, _SIGN_BIT, 2).sum(2)
+        windows = signed_high.unfold(1, _PER_SIGN, 1).sum(2)
+        coverage = windows.sum(0).masked_fill_(windows.amin(0) == 0, 0)
+        # Limit packing retries when more than four values per group on
+        # average fall outside the palette. Only _encode proves a fit.
+        hits, start = coverage.max(0)
+        if int(hits) * _GROUP >= weight.numel() * (_GROUP - _EXCEPTIONS):
+            yield _HIGH_TAG + int(start)
+        counts = counts.view(2, _EXPONENTS).sum(0)
+    yield int(counts.unfold(0, _COMMON, 1).sum(1).argmax())
 
 
 def _chunks(weight: Tensor, columns: int) -> Iterator[tuple[slice, slice, Tensor]]:
@@ -107,27 +191,70 @@ def _encode(
 ) -> bool:
     blocks, depth, columns, _ = mantissas.shape
     bits = weight.view(torch.int16).view(blocks, columns, depth, _GROUP).transpose(1, 2).int()
-    signs = ((bits & 127) | ((bits >> 8) & 128)).byte()
-    mantissas.copy_(signs.view(torch.int16))
-    exponent = (bits >> 7) & 255
-    code = exponent - base
-    uncommon = (code < 0) | (code >= _COMMON)
+    if base >= _HIGH_TAG:
+        payload = bits.byte()
+        symbol = (bits >> 8) & 255
+        index = (symbol & 127) - (base % _HIGH_TAG)
+        uncommon = (index < 0) | (index >= _PER_SIGN)
+        code = index + (symbol >> 7) * _PER_SIGN
+    else:
+        payload = ((bits & 127) | ((bits >> 8) & 128)).byte()
+        symbol = (bits >> 7) & 255
+        code = symbol - base
+        uncommon = (code < 0) | (code >= _COMMON)
+    mantissas.copy_(payload.view(torch.int16))
+    shift = _table_shift(base)
+    along_k = exceptions.shape[1] != depth
+    if along_k:
+        # Put neighboring K slices of a channel next to each other. The
+        # payload stays in its original order throughout encoding.
+        def group_depth(tensor: Tensor) -> Tensor:
+            return tensor.unflatten(1, (depth >> shift, 1 << shift)).transpose(2, 3)
+
+        symbol, code, uncommon = map(group_depth, (symbol, code, uncommon))
+    groups = (*exceptions.shape[:3], _GROUP << shift)
+    symbol = symbol.reshape(groups)
+    code = code.reshape(groups)
+    uncommon = uncommon.reshape(groups)
     exceptions.zero_()
     for slot in range(_EXCEPTIONS):
-        value = torch.where(uncommon, exponent, _EXPONENTS).amin(-1, keepdim=True)
-        take = uncommon & (exponent == value)
+        value = torch.where(uncommon, symbol, _EXPONENTS).amin(-1, keepdim=True)
+        take = uncommon & (symbol == value)
         code.masked_fill_(take, _COMMON + slot)
         exceptions |= (value & 255) << (8 * slot)
         uncommon &= ~take
     if uncommon.any():
         return False
+    if along_k:
+        code = code.view(blocks, depth >> shift, columns, 1 << shift, _GROUP).transpose(2, 3)
+    code = code.reshape(blocks, depth, columns, _GROUP)
     pairs = (code[..., ::2] | (code[..., 1::2] << 4)).byte()
     codes.copy_(pairs.view(torch.int16))
     return True
 
 
+def _formats(weight: Tensor, columns: int) -> Iterator[tuple[int, bool]]:
+    blocks, depth, _ = _shape(*weight.shape, columns)
+    for base in _offsets(weight, columns):
+        if base >= _HIGH_TAG and blocks > 1 and depth >= _MIN_TILE:
+            sms = torch.cuda.get_device_properties(weight.device).multi_processor_count
+            if columns == _BYTE_TILE or blocks >= sms:
+                for shift in _SHARED_SHIFTS:
+                    if shift and depth % (1 << shift) == 0:
+                        yield base + shift * _HIGH_TAG, True
+        for shift in _shifts(columns, base):
+            yield base + shift * _HIGH_TAG, False
+
+
+def _orient(buffer: Tensor, *, depth_major: bool) -> Tensor:
+    if not depth_major:
+        return buffer
+    blocks, depth, *tail = buffer.shape
+    return buffer.view(depth, blocks, *tail).transpose(0, 1)
+
+
 def pack(weight: Tensor, columns: int) -> _Packed | None:
-    """Encode a dense BF16 matrix, rejecting any group needing a fifth exception."""
+    """Encode a BF16 matrix if every group fits one common layout."""
     if (
         not isinstance(weight, Tensor)
         or weight.ndim != _MATRIX_DIMS
@@ -136,51 +263,164 @@ def pack(weight: Tensor, columns: int) -> _Packed | None:
     ):
         msg = "Expected a contiguous two-dimensional BF16 weight."
         raise ValueError(msg)
-    shape = _shape(*weight.shape, columns)
-    base = _offset(weight)
-    mantissas = torch.empty((*shape, _GROUP // 2), dtype=torch.int16, device=weight.device)
-    codes = torch.empty((*shape, _GROUP // 4), dtype=torch.int16, device=weight.device)
-    exceptions = torch.empty((*shape, 1), dtype=torch.int32, device=weight.device)
-    for blocks, depth, source in _chunks(weight, columns):
-        chunk = (mantissas[blocks, depth], codes[blocks, depth], exceptions[blocks, depth], base)
-        if not _encode(source, *chunk):
-            return None
-        if not torch.equal(unpack(*chunk).view(torch.int16), source.view(torch.int16)):
-            msg = "Packed BF16 weights failed the bitwise round-trip check."
-            raise RuntimeError(msg)
-    return mantissas, codes, exceptions, base
+    blocks, depth, _ = _shape(*weight.shape, columns)
+    shape = (blocks, depth, columns)
+    low = torch.empty((*shape, _GROUP // 2), dtype=torch.int16, device=weight.device)
+    selectors = torch.empty((*shape, _GROUP // 4), dtype=torch.int16, device=weight.device)
+    for base, depth_major in _formats(weight, columns):
+        shift = _table_shift(base)
+        span = shift if depth_major else 0
+        tables = (depth >> shift, columns) if depth_major else (depth, columns >> shift)
+        mantissas = _orient(low, depth_major=depth_major)
+        codes = _orient(selectors, depth_major=depth_major)
+        exceptions = _orient(
+            torch.empty((blocks, *tables, 1), dtype=torch.int32, device=weight.device),
+            depth_major=depth_major,
+        )
+        for block_slice, k_slice, source in _chunks(weight, columns):
+            if source.shape[1] % (_GROUP << span):
+                break
+            palettes = slice(k_slice.start >> span, k_slice.stop >> span)
+            chunk = (
+                mantissas[block_slice, k_slice],
+                codes[block_slice, k_slice],
+                exceptions[block_slice, palettes],
+                base,
+            )
+            if not _encode(source, *chunk):
+                break
+            if not torch.equal(_decode_bits(*chunk).view(torch.int16), source.view(torch.int16)):
+                msg = "Packed BF16 weights failed the bitwise round-trip check."
+                raise RuntimeError(msg)
+        else:
+            return mantissas, codes, exceptions, base
+    return None
 
 
 @triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
-def _packed_linear(x, mantissas, codes, exceptions, y, m, n, k, base, bn: tl.constexpr, common: tl.constexpr, bm: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
+def _interleave(pair, four, table, base, bn: tl.constexpr):  # noqa: ANN001, ANN202
+    # Each register holds four table entries. The fourth register is the
+    # exception table for one or more rows at the current K offset.
+    origin = tl.cast(base, tl.uint32) * 0x01010101
+    bank0 = origin + 0x03020100
+    bank1 = origin + 0x81800504
+    bank2 = origin + 0x85848382
+    lower, upper = tl.split(tl.reshape(pair, (bn, 16, 2)))
+    # The high bit of each selector chooses a bank. The final permutations
+    # interleave four exact low bytes with the selected high bytes.
+    first, last = tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .b32 hidx, sel, lo, hi, e;
+            .reg .b32 pair0;
+            xor.b32 hidx, $4, 0x8888;
+            shr.u32 sel, $4, 1;
+            lop3.b32 sel, sel, 0x4444, 0x3210, 0xea;
+            prmt.b32 lo, $5, $6, $4;
+            prmt.b32 hi, $7, $8, hidx;
+            prmt.b32 e, lo, hi, sel;
+            prmt.b32 pair0, $2, e, 0x5140;
+            prmt.b32 $1, $3, e, 0x7160;
+            mov.b32 $0, pair0;
+        }
+        """,
+        constraints="=r,=r,r,r,r,r,r,r,r",
+        args=[
+            lower.to(tl.uint32),
+            upper.to(tl.uint32),
+            four.to(tl.uint32),
+            bank0,
+            bank1,
+            bank2,
+            table[:, None],
+        ],
+        dtype=(tl.uint32, tl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+    # Narrow the joins before the dot product to preserve its BF16 reduction order.
+    even = tl.reshape(tl.join(first.to(tl.uint16), last.to(tl.uint16)), (bn, 32))
+    odd = tl.reshape(tl.join((first >> 16).to(tl.uint16), (last >> 16).to(tl.uint16)), (bn, 32))
+    return tl.reshape(tl.join(even, odd), (bn, 64))
+
+
+@triton.jit  # ty: ignore[dynamic-function-decorator-return] -- optional GPU dependency
+def _packed_linear(x, mantissas, codes, exceptions, y, m, n, k, base, bn: tl.constexpr, common: tl.constexpr, bm: tl.constexpr, table_shift: tl.constexpr, high_bytes: tl.constexpr, permute: tl.constexpr, strips: tl.constexpr, depth_major: tl.constexpr):  # noqa: ANN001, ANN202, PLR0913, PLR0917, E501  # fmt: skip
     pid = tl.program_id(0)
     rows = tl.arange(0, bm)
     cols = pid * bn + tl.arange(0, bn)
-    src = tl.where(rows < m, rows, 0)
+    # Three row groups share one unpacked weight tile. Only the last can be incomplete.
+    src = rows if strips else tl.where(rows < m, rows, 0)
+    final = tl.where(rows + 2 * bm < m, rows + 2 * bm, 0)
     offsets = tl.arange(0, 64)
     acc = tl.zeros((bm, bn), tl.float32)
+    middle = acc
+    tail = acc
     for i in range(k // 64):
-        line = (pid * (k // 64) + i) * bn + tl.arange(0, bn)
+        if depth_major:
+            line = i * n + cols
+            palette = (i >> table_shift) * n + cols
+        else:
+            line = (pid * (k // 64) + i) * bn + tl.arange(0, bn)
+            palette = line >> table_shift
         a = tl.load(x + src[:, None] * k + i * 64 + offsets[None, :])
         # Byte loads can widen Triton's K lanes and change the accumulation order.
         pair = tl.load(mantissas + line[:, None] * 32 + tl.arange(0, 32)[None, :]).to(tl.uint16)
         four = tl.load(codes + line[:, None] * 16 + tl.arange(0, 16)[None, :]).to(tl.uint16)
-        signs = tl.reshape(
-            tl.join((pair & 255).to(tl.uint16), (pair >> 8).to(tl.uint16)), (bn, 64)
-        ).to(tl.uint32)
-        pair_ids = tl.reshape(
-            tl.join((four & 255).to(tl.uint16), (four >> 8).to(tl.uint16)), (bn, 32)
-        )
-        code = tl.reshape(
-            tl.join((pair_ids & 15).to(tl.uint16), (pair_ids >> 4).to(tl.uint16)), (bn, 64)
-        ).to(tl.uint32)
-        table = tl.load(exceptions + line).to(tl.uint32)
-        other = (table[:, None] >> ((code & 3) * 8)) & 255
-        exponent = tl.where(code < common, code + base, other)
-        bits = ((signs & 128) << 8) | (signs & 127) | (exponent << 7)
+        table = tl.load(exceptions + palette).to(tl.uint32)
+        if permute:
+            bits = _interleave(pair, four, table, base, bn)
+        else:
+            payload = tl.reshape(
+                tl.join((pair & 255).to(tl.uint16), (pair >> 8).to(tl.uint16)), (bn, 64)
+            ).to(tl.uint32)
+            pair_ids = tl.reshape(
+                tl.join((four & 255).to(tl.uint16), (four >> 8).to(tl.uint16)), (bn, 32)
+            )
+            code = tl.reshape(
+                tl.join((pair_ids & 15).to(tl.uint16), (pair_ids >> 4).to(tl.uint16)), (bn, 64)
+            ).to(tl.uint32)
+            other = (table[:, None] >> ((code & 3) * 8)) & 255
+            if high_bytes:
+                # A buffer may have been copied from a PTX-capable device.
+                per_sign = common // 2
+                index = code.to(tl.int32)
+                high = (base + index % per_sign + (index // per_sign) * 128).to(tl.uint32)
+                bits = (tl.where(code < common, high, other) << 8) | payload
+            else:
+                exponent = tl.where(code < common, code + base, other)
+                bits = ((payload & 128) << 8) | (payload & 127) | (exponent << 7)
         w = bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
         acc = tl.dot(a, tl.trans(w), acc)
+        if strips:
+            b = tl.load(x + (rows[:, None] + bm) * k + i * 64 + offsets[None, :])
+            c = tl.load(x + final[:, None] * k + i * 64 + offsets[None, :])
+            middle = tl.dot(b, tl.trans(w), middle)
+            tail = tl.dot(c, tl.trans(w), tail)
     tl.store(y + rows[:, None] * n + cols[None, :], acc, mask=rows[:, None] < m)
+    if strips:
+        tl.store(y + (rows[:, None] + bm) * n + cols[None, :], middle)
+        end = rows[:, None] + 2 * bm
+        tl.store(y + end * n + cols[None, :], tail, mask=end < m)
+
+
+def _byte_stages(
+    rows: int, columns: int, depth: int, shared_bytes: int, *, underfilled: bool
+) -> int:
+    """Overlap more loads when long reductions cannot fill the GPU with independent tiles."""
+    if columns == _SHARED_TILE:
+        if rows != 3 * _MIN_TILE:
+            return _DEFAULT_STAGES
+        baseline, limit = _DEFAULT_STAGES, _DEFAULT_STAGES + 1
+    else:
+        baseline, limit = _BYTE_STAGES, _DEEP_STAGES
+    if not underfilled or depth < limit * _MIN_PIPELINE_CYCLES:
+        return baseline
+    # One BF16 input tile, low bytes, packed selectors and one palette per weight row.
+    per_stage = 2 * rows * _GROUP + columns * (_GROUP + _GROUP // 2 + _EXCEPTIONS)
+    # Leave room for converting the FP32 accumulator layout before storing the result.
+    available = shared_bytes - 4 * rows * columns
+    return max(baseline, min(limit, available // per_stage))
 
 
 def project(  # noqa: PLR0913
@@ -218,6 +458,25 @@ def project(  # noqa: PLR0913
         raise ValueError(msg)
     m = x.shape[0]
     columns = mantissas.shape[2]
+    tile_rows = max(_MIN_TILE, triton.next_power_of_2(m))
+    high_bytes = base >= _HIGH_TAG
+    permute = high_bytes and columns in (_BYTE_TILE, _SHARED_TILE) and _can_permute(x.device)
+    strips = permute and warps == _BYTE_WARPS and 2 * _MIN_TILE < m <= 3 * _MIN_TILE
+    if (
+        permute
+        and (columns == _BYTE_TILE or strips)
+        and m > _MIN_TILE
+        and warps == _BYTE_WARPS
+        and stages == _DEFAULT_STAGES
+    ):
+        device = torch.cuda.get_device_properties(x.device)
+        stages = _byte_stages(
+            3 * _MIN_TILE if strips else tile_rows,
+            columns,
+            k // _GROUP,
+            device.shared_memory_per_block_optin,
+            underfilled=n // columns < device.multi_processor_count,
+        )
     out = x.new_empty((m, n))
     _packed_linear[(n // columns,)](
         x,
@@ -228,10 +487,15 @@ def project(  # noqa: PLR0913
         m,
         n,
         k,
-        base,
+        base % _HIGH_TAG,
         columns,
         _COMMON,
-        max(_MIN_TILE, triton.next_power_of_2(m)),
+        _MIN_TILE if strips else tile_rows,
+        _table_shift(base),
+        high_bytes,
+        permute,
+        strips,
+        not mantissas.is_contiguous(),
         num_warps=warps,
         num_stages=stages,
     )

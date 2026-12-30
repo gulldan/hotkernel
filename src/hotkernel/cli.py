@@ -28,7 +28,7 @@ from hotkernel.report import check_output, render_report, report_results
 from hotkernel.retrieval import optimize_retrieval
 from hotkernel.runtime.process import DEFAULT_TIMEOUT
 from hotkernel.serving import analyze_serving, optimize_serving
-from hotkernel.serving.plan import ENGINES, EXPERIMENTS, REPLAY_MODES
+from hotkernel.serving.plan import ENGINES, EXPERIMENTS, QUEUE_POLICIES, REPLAY_MODES
 from hotkernel.suggestions import Variant, suggest_optimizations
 from hotkernel.targets.scaffold import new_target
 from hotkernel.tensorrt.trtexec import profile_tensorrt
@@ -267,6 +267,12 @@ def _serving_command(
             "with --engines vllm --replay invariant. Use "
             "nsight for profile-guided trials or scheduler for prefill budgets."
         ),
+    )
+    parser.add_argument(
+        "--queue-policy",
+        choices=QUEUE_POLICIES,
+        default="default",
+        help="With decode or full_vocab, test tiered priority on the leading configuration.",
     )
     parser.add_argument("--seed", type=int, default=42, help="Engine and Python hash seed.")
     parser.add_argument(

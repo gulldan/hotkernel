@@ -306,6 +306,25 @@ shorter waiting prompts first. Their token counts are the priorities. Queue
 time counts toward first-token latency. Inspect long prompts separately
 because a priority queue may delay them.
 
+Set `queue_policy="tiered"` in MCP or `--queue-policy tiered` on the CLI with
+`decode` or `full_vocab` to test one additional queue. HotKernel keeps the
+leading configuration fixed, including the token budget and draft method.
+If none passes, it tests the stable control with the new queue. A variable
+control stops this comparison. Selection and restart checks stay the same.
+
+The client sends an integer priority with each request to vLLM's standard
+priority scheduler. Prompts up to a quarter of the step budget get the lowest
+cost. Among larger prompts, longer inputs get a head start up to two budgets.
+Each later submission adds a penalty. After twelve times the sequence limit,
+a later request can no longer outrank an earlier waiting request. This bounds
+overtaking in the queue. Actual wait time still depends on available capacity.
+With `require_faster_ttft=true`, HotKernel rejects the tiered trial if the
+median of its per-pass first-token p95 values for long inputs exceeds either
+control. This check runs again on restart. It applies when the workload
+has a distinct long-input group with at least two prompts.
+The trial appears as
+`Tiered queue` with `architecture.trials[].queue_policy` set to `tiered`.
+
 The per-step budget fits the 95th percentile prompt length and one decode
 slot per client, rounded up to 256 tokens and clamped to 512–4,096. On
 SM 89 and later the search compares native vLLM prompt projections with
@@ -345,15 +364,47 @@ projection that passed the initial checks, even if a scheduler-only trial
 ranked higher. It keeps the scheduler and output head fixed. The packed trial
 must pass the same checks as every other candidate.
 
-For up to 16 input rows, a CUDA kernel restores the
-original BF16 bits in registers before multiplication. Each group of 64 weights
-uses 100 bytes instead of 128. The sign and mantissa are unchanged. Four-bit
-codes select one of 12 consecutive exponents or four group-specific exceptions.
-Layers that need more exceptions or fail the bitwise projection check keep
+The CUDA kernel restores the BF16 bits in registers before multiplication.
+It handles up to 16 rows during ordinary decoding and up to 64 during draft
+verification. Storage uses 97 to 100 bytes per 64 weights. Each exception
+table holds up to four distinct values.
+
+For 32- and 64-column tiles on compatible NVIDIA devices, HotKernel first tries
+storing the low byte intact. Four-bit codes select one of twelve common high
+bytes or a local exception. A byte permutation assembles the original weights.
+This path requires Triton 3.8 or later, compute capability 8.0 or later and
+at least 96 KiB of configurable shared memory per block.
+
+During draft verification, a four-warp byte-permutation kernel handles
+33 to 48 rows as three groups of 16. All three reuse each decoded weight
+tile. When there are fewer blocks than GPU multiprocessors, long reductions
+can overlap up to four load stages for these 64-column tiles or eight for
+32-column tiles. The device's shared memory limit bounds the pipeline depth.
+
+Before enabling a layer, the worker checks both partial and aligned batches
+at every 16-row boundary through 64 rows. This compiles the relevant Triton
+variants before replay. If a projection changes any BF16 bits or Triton
+reports insufficient resources, the layer keeps its original implementation.
+
+One table of rare values can cover four or two consecutive 64-weight groups
+of a channel. The worker lays out neighboring output tiles together at each
+reduction step. It tries this layout with 32 columns or a full grid of 64-column
+tiles, starting at 16 reduction steps. Wider tiles also support sharing across
+adjacent rows. If a table overflows, the entire matrix is retried with another
+layout, down to one table per group. The layouts use 97, 98 or 100 bytes per
+group. Sharing counts are in units of 4,096 weights.
+
+If the high bytes do not fit, HotKernel stores signs and mantissas directly
+and encodes twelve consecutive exponents. Layers that fit neither format keep
 their original path.
 
+During draft verification, the decode worker can reuse 64-column weight tiles
+across groups of prompt rows above 64 tokens. It checks grid width, partial
+tiles and shared memory. It warms up the selected groups with aligned and
+partial inputs for each weight shape and compares BF16 bits against vLLM
+before serving. Large grids keep the engine's persistent kernel.
 The original weights remain available for longer prompts. The packed copy
-adds 78.125% of the weight size of each packed layer. Check
+adds 75.78% to 78.125% of the weight size of each packed layer. Check
 `architecture.trials[].packing` for the layer count, distinct shapes dispatched
 and extra buffer bytes. Shape counts include warmup and graph capture. Use a
 warmed Systems trace to verify `_packed_linear` during the measured pass.
@@ -417,6 +468,18 @@ inside measured passes, excluding warmup. It does not count acceptances.
 The worker must record proposals again on restart. Any changed output
 disqualifies the trial. Recheck the result on a separate workload before
 using the configuration.
+
+For lookahead trials, MCP reports target decisions in
+`architecture.trials[].draft.acceptance` and `restart_acceptance`.
+`accepted_first` counts requests accepting the first proposal in each step.
+`accepted_pairs` counts those accepting both. Their sum is `accepted`.
+`verified_slots` includes proposals discarded after a mismatch.
+
+`accepted_per_step` divides the accepted tokens across all active requests
+by the number of GPU steps, including partial prompt processing. It counts
+all draft sources before client stop rules and output limits. Use output
+tokens per second and client latency to check the actual benefit. Reports
+without verification counters omit these fields.
 
 ## Compare FP8 and NVFP4
 

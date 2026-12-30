@@ -79,6 +79,7 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     *,
     engines: list[str] | None = None,
     experiment: str = "tune",
+    queue_policy: str = "default",
     replay: str = "continuous",
     seed: int = 42,
     sglang_backend: str = "auto",
@@ -124,6 +125,9 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
     On SM120/121, decode can refine a winning decode worker with NVFP4 ranking.
     Use full_vocab to test both queues, reversible packing and request-local
     drafts while scoring the entire vocabulary in BF16 on every step.
+    In either mode, set queue_policy="tiered" to retest the leading configuration
+    with priorities based on prompt cost and submission order. Inspect long-prompt
+    latency across both launches. The default keeps the original queue trials.
     Both decode modes can fill empty suffix slots with previously discarded
     predictions from the same request. The target verifies each guess before use.
     Adaptive and decode can retest the fastest verified projection with reversible
@@ -172,6 +176,7 @@ def optimize_serving(  # noqa: PLR0913 -- explicit MCP fields
             sglang_backend,
             sglang_memory_fraction,
             require_faster_ttft=require_faster_ttft,
+            queue_policy=queue_policy,
         )
         path = Path(model).expanduser().resolve(strict=True)
         if not path.is_dir() or not (path / "config.json").is_file():

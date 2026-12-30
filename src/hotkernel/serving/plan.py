@@ -16,6 +16,7 @@ from hotkernel.serving.prefix import overlaps
 
 ENGINES = ("vllm", "sglang")
 DECODE_EXPERIMENTS = ("decode", "full_vocab")
+QUEUE_POLICIES = ("default", "tiered")
 GPU_EXPERIMENTS = ("adaptive", *DECODE_EXPERIMENTS, "nvfp4")
 EXPERIMENTS = ("tune", "control", "prefix", "kernels", "scheduler", "nsight", *GPU_EXPERIMENTS)
 SGLANG_BACKENDS = (
@@ -225,6 +226,7 @@ class Search:
     sglang_backend: str = "auto"
     sglang_memory_fraction: float | None = None
     require_faster_ttft: bool = False
+    queue_policy: str = "default"
 
     def __post_init__(self) -> None:
         """Validate the common limits before starting any process."""
@@ -269,6 +271,12 @@ class Search:
         if not isinstance(self.require_faster_ttft, bool):
             msg = "Use a boolean for require_faster_ttft."
             raise TypeError(msg)
+        if self.queue_policy not in QUEUE_POLICIES:
+            msg = "Choose default or tiered for queue_policy."
+            raise ValueError(msg)
+        if self.queue_policy == "tiered" and self.experiment not in DECODE_EXPERIMENTS:
+            msg = "Use queue_policy='tiered' with decode or full_vocab."
+            raise ValueError(msg)
         if self.experiment not in EXPERIMENTS:
             msg = f"Choose one of {', '.join(EXPERIMENTS)} for experiment."
             raise ValueError(msg)

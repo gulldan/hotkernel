@@ -310,6 +310,17 @@ def below_target_passes(candidate: Result, baseline: Result, minimum: float) -> 
     ]
 
 
+def _long_wait_increased(candidate: Result, control: Result) -> bool:
+    """Compare the median first-token p95 for the fixed set of long prompts."""
+    queue = candidate["settings"].get("additional_config", {}).get("hotkernel_queue_policy")
+    if queue != "tiered" or "long_prompts" not in control:
+        return False
+    key = "ttft_p95_by_pass_ms"
+    before = control["long_prompts"][key]
+    after = candidate["long_prompts"][key]
+    return bool(statistics.median(after) > statistics.median(before))
+
+
 def _recheck(
     candidate: Result, replay: Result, minimum: float, *, require_faster_ttft: bool
 ) -> dict[str, str]:
@@ -330,6 +341,11 @@ def _recheck(
         and candidate["metrics"]["ttft_p95_ms"] >= replay["metrics"]["ttft_p95_ms"]
     ):
         checks["recheck_ttft"] = "First-token p95 did not beat the repeated baseline"
+    if require_faster_ttft and _long_wait_increased(candidate, replay):
+        checks["long_ttft"] = (
+            "Long-prompt wait for the first token exceeded the repeated baseline "
+            "(median of per-pass p95 values)"
+        )
     return checks
 
 
@@ -355,6 +371,11 @@ def _pass_checks(
         and candidate["metrics"]["ttft_p95_ms"] >= baseline["metrics"]["ttft_p95_ms"]
     ):
         checks["ttft"] = "First-token p95 did not beat the baseline"
+    if require_faster_ttft and _long_wait_increased(candidate, baseline):
+        checks["long_ttft"] = (
+            "Long-prompt wait for the first token exceeded the baseline "
+            "(median of per-pass p95 values)"
+        )
     settings = candidate["settings"]
     if (settings.get("enable_prefix_caching") or settings.get("disable_radix_cache") is False) and (
         candidate.get("runtime", {}).get("cache_enabled") is not True

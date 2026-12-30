@@ -96,9 +96,10 @@ def test_lookahead_counts_only_proposals_made_in_timed_passes() -> None:
     class Runtime:
         proposals = 0
 
-        async def collective_rpc(self, method: str) -> tuple[int]:
-            assert method == "lookahead_proposals"
-            return (self.proposals,)
+        async def collective_rpc(self, method: str) -> tuple[list[int]]:
+            assert method == "lookahead_counters"
+            n = self.proposals
+            return ([n, n, 2 * n, 3 * n, 2 * n, n, 0],)
 
     runtime = Runtime()
 
@@ -108,7 +109,26 @@ def test_lookahead_counts_only_proposals_made_in_timed_passes() -> None:
 
     runs = asyncio.run(serving._replay(plan, workload, query, runtime))
     assert [r["lookahead_proposals"] for r in runs] == [3, 3]
+    assert [r["draft_counts"] for r in runs] == [
+        {"steps": 3, "sampled_rows": 6, "verified_slots": 9, "accepted": 6, "accepted_pairs": 3}
+    ] * 2
     assert runtime.proposals == 56
+
+
+@pytest.mark.parametrize("invalid", [[], [1] * 6, [1] * 8, [True] * 7, [1, 1, 1, 1, 1, 1, -1]])
+def test_draft_snapshot_rejects_bad_counters(invalid: list[int]) -> None:
+    runtime = SimpleNamespace(collective_rpc=AsyncMock(return_value=(invalid,)))
+    with pytest.raises(ValueError, match="counters"):
+        asyncio.run(serving._draft_snapshot(runtime))
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3, 4, 5, 6])
+def test_draft_delta_rejects_resets_and_invalid_rows(index: int) -> None:
+    after = [3] * 7
+    after[index] = 4 if index == 6 else 1
+    runtime = SimpleNamespace(collective_rpc=AsyncMock(return_value=(after,)))
+    with pytest.raises(ValueError, match="counter reset"):
+        asyncio.run(serving._draft_delta(runtime, dict.fromkeys(serving._COUNTERS, 3)))
 
 
 def test_replay_refills_open_slots_and_reverses_order() -> None:
@@ -183,10 +203,70 @@ def test_incomplete_generation_rejected(ids: list[int], reason: str) -> None:
         serving._validate_stop(ids, reason, 2, 7)
 
 
-@pytest.mark.parametrize("policy", [{}, {"scheduling_policy": "priority"}])
+def test_tiered_priority_orders_by_cost_and_bounds_overtaking() -> None:
+    options = {
+        "scheduling_policy": "priority",
+        "additional_config": {"hotkernel_queue_policy": "tiered"},
+        "max_num_batched_tokens": 640,
+        "max_num_seqs": 16,
+    }
+    rank = serving._request_priority(options)
+    assert rank is not None
+    assert "additional_config" not in options
+    assert [rank([1] * n) for n in (160, 161, 640, 1280, 2048)] == [160, 1769, 1300, 670, 680]
+    for budget, width in ((15, 3), (513, 16), (4096, 64)):
+        options.update(
+            additional_config={"hotkernel_queue_policy": "tiered"},
+            max_num_batched_tokens=budget,
+            max_num_seqs=width,
+        )
+        rank = serving._request_priority(options)
+        assert rank is not None
+        first = rank([1] * (budget // 4 + 1))
+        for _ in range(12 * width - 1):
+            rank([1])
+        assert rank([1]) > first
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"scheduling_policy": "fcfs"},
+        {"max_num_batched_tokens": 0},
+        {"max_num_seqs": False},
+        {"additional_config": {"hotkernel_queue_policy": "unknown"}},
+    ],
+)
+def test_invalid_tiered_config_stops_before_launch(changes: Record) -> None:
+    settings = {
+        "scheduling_policy": "priority",
+        "additional_config": {"hotkernel_queue_policy": "tiered"},
+        "max_num_batched_tokens": 512,
+        "max_num_seqs": 16,
+    }
+    with pytest.raises(ValueError, match=r"(?i)tiered"):
+        serving._request_priority(settings | changes)
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        ({}, [{}, {}]),
+        ({"scheduling_policy": "priority"}, [{"priority": 3}, {"priority": 3}]),
+        (
+            {
+                "scheduling_policy": "priority",
+                "max_num_batched_tokens": 8,
+                "additional_config": {"hotkernel_queue_policy": "tiered", "keep": True},
+            },
+            [{"priority": 21}, {"priority": 22}],
+        ),
+    ],
+)
 def test_vllm_uses_stream_timing_and_verifies_prompt(
-    monkeypatch: pytest.MonkeyPatch, policy: Record
+    monkeypatch: pytest.MonkeyPatch, policy: Record, expected: list[Record]
 ) -> None:
+    priorities = iter(expected)
     args, runtime = Mock(), Mock()
     factory = Mock()
     factory.from_engine_args.return_value = runtime
@@ -207,7 +287,7 @@ def test_vllm_uses_stream_timing_and_verifies_prompt(
     ) -> AsyncIterator[SimpleNamespace]:
         assert rid == final.request_id
         assert prompt["prompt_token_ids"] == _PROMPT["prompt"]
-        assert options == ({"priority": len(prompt["prompt_token_ids"])} if policy else {})
+        assert options == next(priorities)
         assert params["seed"] == 91
         assert params["stop_token_ids"] == [7]
         assert params["max_tokens"] == _PROMPT["limit"]
@@ -219,10 +299,14 @@ def test_vllm_uses_stream_timing_and_verifies_prompt(
 
     runtime.generate = generate
     spec = {"method": "ngram_gpu"}
-    settings = {"max_num_seqs": 16, "speculative_config": spec, **policy}
+    settings: Record = {"max_num_seqs": 16, "speculative_config": spec, **policy}
     _, query = serving._vllm("/local", 7, settings, 91)
     args.call_args.kwargs["speculative_config"]["target_model_config"] = object()
     assert spec == {"method": "ngram_gpu"}
+    if "additional_config" in policy:
+        assert args.call_args.kwargs["scheduling_policy"] == "priority"
+        assert args.call_args.kwargs["additional_config"] == {"keep": True}
+        assert settings["additional_config"]["hotkernel_queue_policy"] == "tiered"
     assert args.call_args.kwargs["seed"] == 91
     assert args.call_args.kwargs["max_num_seqs"] == 16
     assert not args.call_args.kwargs["trust_remote_code"]

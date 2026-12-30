@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from hotkernel.results import INPUT_ERRORS, read_json
 from hotkernel.runtime import process, toolchain
+from hotkernel.serving.acceptance import check_passes
 from hotkernel.serving.architecture import (
     adaptive_trials,
     architecture_report,
@@ -27,6 +28,7 @@ from hotkernel.serving.architecture import (
     refine_packing,
     refine_ranking,
     refine_suffix,
+    tiered_queue,
 )
 from hotkernel.serving.measurement import best_confirmed, measure, verdict
 from hotkernel.serving.plan import DECODE_EXPERIMENTS, GPU_EXPERIMENTS, Trial
@@ -201,6 +203,7 @@ class Runner:
         _check_execution(trial, raw)
         if plan.get("adaptive"):
             self._device = check_device(trial.settings, raw["runtime"], self._device)
+            check_passes(raw, trial.settings)
         versions = raw["version"], raw["torch"]
         if self.versions.setdefault(trial.engine, versions) != versions:
             msg = "Engine or PyTorch version changed during the search."
@@ -278,10 +281,14 @@ class Runner:
             )
         except INPUT_ERRORS as exc:
             return {"error": str(exc)}
+        if policy := raw.get("runtime", {}).get("queue_policy"):
+            stats["queue_policy"] = policy
         if packing is not None:
             stats["packing"] = packing
         if count := raw.get("runtime", {}).get("projections", {}).get("lookahead_proposals"):
             stats["lookahead_proposals"] = count
+            if "draft_counts" in raw["runtime"]:
+                stats["draft_counts"] = raw["runtime"]["draft_counts"]
         return stats
 
     def _recheck(self, config: Trial, trials: list[Result]) -> None:
@@ -376,6 +383,8 @@ class Runner:
                 test(probe)
             if extra := refine_lookahead(trials):
                 test(extra)
+            if self.search.queue_policy == "tiered" and (queue := tiered_queue(trials)):
+                test(queue)
 
     def run(self) -> Result:
         """Evaluate a finite set of engine controls and shape-aware alternatives."""

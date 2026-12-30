@@ -22,6 +22,7 @@ from hotkernel.serving.architecture import (
     refine_budget,
     refine_packing,
     refine_suffix,
+    tiered_queue,
 )
 from hotkernel.serving.plan import (
     DECODE_WORKER,
@@ -414,6 +415,29 @@ def test_require_consistent_packing_counters_only_when_enabled() -> None:
             check_projection(settings | _PACKING, {"projections": packed | invalid})
 
 
+def test_shared_bf16_tables_account_for_allocated_bytes() -> None:
+    settings = {"worker_cls": DENSE_WORKER} | _PACKING
+    counts = {
+        "eligible_layers": 4,
+        "launched_shapes": 2,
+        "packed_layers": 3,
+        "packed_shapes": 2,
+        "packed_pair_tiles": 1,
+        "packed_quad_tiles": 2,
+        "packed_bytes": 64 * (98 + 2 * 97) + 1600,
+    }
+    check_projection(settings, {"projections": counts})
+    for changes in (
+        {"packed_bytes": counts["packed_bytes"] - 1},
+        {"packed_pair_tiles": True},
+        {"packed_quad_tiles": -1},
+        {"packed_pair_tiles": 2},
+        {"packed_quad_tiles": 0},
+    ):
+        with pytest.raises(ValueError, match="packed BF16"):
+            check_projection(settings, {"projections": counts | changes})
+
+
 def test_refuse_inconsistent_device_and_fusion() -> None:
     runtime = _baseline()["runtime"]
     assert check_device(_CONTROL.settings, runtime, None) == _DEVICE
@@ -781,6 +805,13 @@ def test_lookahead_must_run_and_preserve_all_outputs(
             attempts += 1
             run["wall"] = 0.11
             runtime["projections"]["lookahead_proposals"] = 0 if failure == "unused" else attempts
+            runtime["draft_counts"] = {
+                "steps": 6,
+                "sampled_rows": 6,
+                "verified_slots": 8,
+                "accepted": 4,
+                "accepted_pairs": 2,
+            }
             if failure == "drift" or (failure == "restart" and attempts > 1):
                 sample["ids"] = [9, 12, 11, 7]
         check_device(settings, runtime, _DEVICE)
@@ -801,6 +832,40 @@ def test_lookahead_must_run_and_preserve_all_outputs(
     assert data["architecture"]["trials"][-1]["draft"]["lookahead_proposals"] == 1
     assert "Lookahead" in data["summary"]
     assert probe["verification"]["lookahead_proposals"] == 2
+    _check_lookahead_restart(data, probe)
+
+
+def _check_lookahead_restart(data: Record, probe: Record) -> None:
+    draft = data["architecture"]["trials"][-1]["draft"]
+    assert draft["acceptance"] == draft["restart_acceptance"]
+    assert draft["acceptance"]["accepted_per_step"] == 4 / 6
+    assert draft["acceptance"]["accepted_first"] == 2
+    assert "Target accepted 8 draft tokens over 12 steps" in data["summary"]
+    # Matching copies of the counters cannot override the observed output lengths.
+    for key, phase in (("acceptance", "runtime"), ("restart_acceptance", "verification")):
+        original = probe[phase]["draft_counts"], draft[key]
+        short = {
+            "steps": 2,
+            "sampled_rows": 2,
+            "verified_slots": 2,
+            "accepted": 2,
+            "accepted_pairs": 1,
+        }
+        probe[phase]["draft_counts"] = short
+        draft[key] = short | {"accepted_first": 1, "accepted_per_step": 1}
+        with pytest.raises(ValueError, match="inconsistent"):
+            validate_serving(data)
+        probe[phase]["draft_counts"], draft[key] = original
+    counts = probe["verification"].pop("draft_counts")
+    with pytest.raises(ValueError, match="inconsistent"):
+        validate_serving(data)
+    # Reports saved before the counters were introduced still describe both launches.
+    initial = probe["runtime"].pop("draft_counts")
+    first, restart = draft.pop("acceptance"), draft.pop("restart_acceptance")
+    validate_serving(data)
+    draft.update(acceptance=first, restart_acceptance=restart)
+    probe["runtime"]["draft_counts"] = initial
+    probe["verification"]["draft_counts"] = counts
     del probe["verification"]["lookahead_proposals"]
     with pytest.raises(ValueError, match="inconsistent"):
         validate_serving(data)
@@ -947,3 +1012,82 @@ def test_verify_top_choice_or_retry_next(
     winner.pop("verification")
     with pytest.raises(ValueError, match="inconsistent"):
         validate_serving(result)
+
+
+def test_tiered_queue_uses_only_a_repeatable_control_or_leader() -> None:
+    with pytest.raises(ValueError, match="queue_policy"):
+        replace(_SEARCH, experiment="adaptive", queue_policy="tiered")
+    with pytest.raises(ValueError, match="queue_policy"):
+        replace(_SEARCH, experiment="decode", queue_policy="unknown")
+    base = {
+        "status": "baseline",
+        "settings": _CONTROL.settings,
+        "quality": {"repeatable": 0, "prompts": 1},
+    }
+    assert tiered_queue([base]) is None
+    base["quality"] = {"repeatable": 1, "prompts": 1}
+    probe = tiered_queue([base])
+    assert probe is not None
+    assert probe.settings == _CONTROL.settings | {
+        "scheduling_policy": "priority",
+        "additional_config": {"hotkernel_queue_policy": "tiered"},
+    }
+
+
+@pytest.mark.parametrize("experiment", ["decode", "full_vocab"])
+@pytest.mark.parametrize("drift", [False, True])
+def test_tiered_candidate_keeps_the_decoder_and_requires_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, experiment: str, *, drift: bool
+) -> None:
+    search = replace(_SEARCH, experiment=experiment, queue_policy="tiered")
+    runner = Runner(tmp_path, _WORK, search, tmp_path)
+    attempts = 0
+
+    def capture(trial: Trial, index: int) -> Record:
+        nonlocal attempts
+        assert index >= 0
+        settings = trial.settings
+        extra = settings.get("additional_config", {})
+        tiered = extra.get("hotkernel_queue_policy") == "tiered"
+        if tiered:
+            attempts += 1
+        raw = _capture(trial, corrupt=tiered and drift and attempts == 2)
+        runtime = raw["runtime"]
+        runtime["cache_enabled"] = False
+        for key in ("scheduling_policy", "speculative_config"):
+            if key in settings:
+                runtime[key] = settings[key]
+        if extra.get("hotkernel_pack_bf16"):
+            raw["runs"][0]["wall"] = 0.16
+        if tiered:
+            runtime["queue_policy"] = "tiered"
+            raw["runs"][0]["wall"] = 0.12
+        check_device(settings, runtime, _DEVICE)
+        return raw
+
+    monkeypatch.setattr(runner, "capture", capture)
+    data = describe_serving(runner.run())
+    validate_serving(data)
+    Draft202012Validator(output_schema(CATALOG["optimize_serving"])).validate(data)
+    assert attempts == 2
+    anchor, probe = data["trials"][-2:]
+    assert probe["name"] == "Tiered queue"
+    assert anchor["settings"]["additional_config"] == {"hotkernel_pack_bf16": True}
+    assert probe["settings"] == anchor["settings"] | {
+        "scheduling_policy": "priority",
+        "additional_config": {"hotkernel_pack_bf16": True, "hotkernel_queue_policy": "tiered"},
+    }
+    assert data["architecture"]["trials"][-1]["queue_policy"] == "tiered"
+    assert probe["verification"]["queue_policy"] == "tiered"
+    if drift:
+        assert probe["status"] == "rejected"
+        assert data["selected"] == anchor["name"]
+    else:
+        assert data["selected"] == probe["name"]
+        assert "Queue · tiered by prompt cost and submission order" in data["summary"]
+        del probe["verification"]["queue_policy"]
+        with pytest.raises(ValueError, match="inconsistent"):
+            validate_serving(data)
+    del probe["runtime"]["queue_policy"]
+    with pytest.raises(ValueError, match="queue policy"):
+        check_device(probe["settings"], probe["runtime"], _DEVICE)

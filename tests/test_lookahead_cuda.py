@@ -150,15 +150,57 @@ def test_lookahead_keeps_native_verification_and_consumes_each_batch_once(
     assert torch.equal(reference.num_sampled, verified.num_sampled)
     assert torch.equal(reference.num_rejected, verified.num_rejected)
     assert verified.num_sampled.tolist() == [1, 2]
+    assert suffix.counters() == [0] * 7
     for i, size in enumerate((1, 2)):
         assert torch.equal(
             reference.sampled_token_ids[i, :size], verified.sampled_token_ids[i, :size]
         )
     expected = [[11], [14]] if slots == 1 else [[11, 12], [15, 14]]
     assert _propose(suffix, batch, verified, num_speculative_tokens=slots).tolist() == expected
+    assert suffix.counters() == [2 * slots - 1, 1, 2, 2 * slots, 1, 0, 0]
     assert _propose(suffix, batch, verified).tolist() == [[10] * slots, [14] * slots]
+    assert suffix.counters() == [2 * slots - 1, 1, 2, 2 * slots, 1, 0, 1]
     assert suffix.pending is None
     assert suffix.proposals() == 2 * slots - 1
+
+
+def test_lookahead_counts_verified_pairs_without_filling_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _runner(monkeypatch)
+    suffix = lookahead.install(runner)
+    batch, logits = _batch()
+    batch.input_ids[1:3] = torch.tensor([10, 11], device=runner.device)
+    batch.input_ids[5] = 14
+    for step in (1, 2):
+        verified = runner.rejection_sampler(logits, batch)
+        assert verified.num_sampled.tolist() == [3, 3]
+        _propose(suffix, batch, verified, num_speculative_tokens=0)
+        assert suffix.counters() == [0, step, 2 * step, 4 * step, 4 * step, 2 * step, 0]
+
+
+@pytest.mark.parametrize("slots", [1, 2])
+def test_lookahead_excludes_partial_prefills_and_dummy_passes(
+    monkeypatch: pytest.MonkeyPatch, slots: int
+) -> None:
+    runner = _runner(monkeypatch, slots)
+    suffix = lookahead.install(runner)
+    batch, _ = _batch(slots)
+    batch.num_draft_tokens = 0
+    batch.cu_num_logits = torch.arange(3, dtype=torch.int32, device=runner.device)
+    batch.expanded_idx_mapping = batch.idx_mapping
+    verified = SimpleNamespace(
+        num_sampled=torch.zeros(2, device=runner.device, dtype=torch.int32),
+        num_rejected=torch.zeros(2, device=runner.device, dtype=torch.int32),
+    )
+    _propose(suffix, batch, verified, dummy_run=True)
+    _propose(suffix, batch, verified, is_profile=True)
+    assert suffix.counters() == [0] * 7
+    _propose(suffix, batch, verified)
+    assert suffix.counters() == [0, 1, 0, 0, 0, 0, 0]
+    verified.num_sampled[1] = 1
+    _propose(suffix, batch, verified)
+    assert suffix.counters() == [0, 2, 1, 0, 0, 0, 0]
 
 
 def test_lookahead_only_fills_empty_greedy_suffixes_within_budget(
@@ -179,6 +221,7 @@ def test_lookahead_only_fills_empty_greedy_suffixes_within_budget(
     assert _propose(suffix, batch, verified).tolist() == [[10, 10], [14, 14]]
     assert suffix.num_valid[:2].tolist() == [1, 0]
     assert suffix.proposals() == 2
+    assert suffix.counters() == [2, 2, 4, 8, 2, 0, 0]
 
 
 def test_lookahead_drops_stale_or_unusable_predictions(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -209,15 +252,18 @@ def test_lookahead_checks_row_boundaries_and_owners(monkeypatch: pytest.MonkeyPa
     batch.expanded_idx_mapping[2] = 0
     batch.cu_num_logits[-1] = logits.shape[0] + 1
     assert _propose(suffix, batch, verified).tolist() == [[10, 10], [14, 14]]
+    assert suffix.counters() == [0, 1, 0, 0, 0, 0, 2]
     batch, logits = _batch()
     verified = runner.rejection_sampler(logits, batch)
     batch.cu_num_logits = batch.cu_num_logits[:-1]
     assert _propose(suffix, batch, verified).tolist() == [[10, 10], [14, 14]]
+    assert suffix.counters() == [0, 1, 0, 0, 0, 0, 3]
     batch, logits = _batch()
     verified = runner.rejection_sampler(logits, batch)
     verified.num_sampled[0] = 0
     verified.num_rejected[1] = 2
     assert _propose(suffix, batch, verified).tolist() == [[10, 10], [14, 14]]
+    assert suffix.counters() == [0, 2, 0, 0, 0, 0, 5]
     assert suffix.proposals() == 0
 
 
